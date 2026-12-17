@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
-from astrbot.api import logger
 from astrbot.api.agents import TextPart
 from astrbot.api.message_components import Image, Plain, Reply
 
@@ -135,6 +134,9 @@ def message_key(event: Any) -> str:
 async def request(memory: Memory, event: Any, req: Any) -> None:
     """Attach only selected temporary parts to the current request, never its history."""
     if not memory.ready or isinstance(event.get_extra(TURN), Turn):
+        memory.activity.debug(
+            "chat skipped reason=%s", "duplicate" if memory.ready else "unavailable"
+        )
         return
     config = memory.config
     if req.func_tool is not None:
@@ -144,12 +146,14 @@ async def request(memory: Memory, event: Any, req: Any) -> None:
     who = await resolve(memory.context, event, req)
     access = await memory.access(who)
     if not access.valid:
+        memory.activity.debug("recall skipped reason=unavailable")
         if req.func_tool is not None:
             for name in TOOLS:
                 req.func_tool.remove_tool(name)
         return
     text = own_text(event)
     if text.startswith(("/", "云笺 ", "yj ", "yunjian ")):
+        memory.activity.debug("chat skipped reason=command")
         return
     key = message_key(event)
     provider = event.get_extra("selected_provider")
@@ -201,27 +205,29 @@ async def request(memory: Memory, event: Any, req: Any) -> None:
     except Exception as exc:
         memory.provider.warn("capture", exc)
     if not text or not access.valid:
+        memory.activity.debug(
+            "recall skipped reason=%s", "empty" if not text else "invalidated"
+        )
         return
     recent = memory.recent.get(who.thread, ())
     if len(text) <= 768 and (collectible(text) or len(text) >= 6):
         memory.recent.put(who.thread, (*recent[-2:], text[:240]))
     if requested is not None or _CORRECTION.search(text) or not config["max_tokens"]:
+        memory.activity.debug(
+            "recall skipped reason=%s",
+            "write_only" if config["max_tokens"] else "disabled",
+        )
         return
     result = await memory.recall(
         access, text, recent=recent, provider=provider, turn=turn.key
     )
-    if not access.valid or not result.get("text"):
+    if not access.valid:
+        memory.activity.debug("recall skipped reason=invalidated")
         return
-    if result["tokens"] > config["max_tokens"]:
-        return
-    parts.append(TextPart(text=result["text"]).mark_as_temp())
-    turn.used = result["tokens"]
-    logger.debug(
-        "YunJian recall selected=%d estimate=%d elapsed_ms=%.1f",
-        len(result["selected"]),
-        turn.used,
-        result["elapsed_ms"],
-    )
+    if result.get("text") and result["tokens"] <= config["max_tokens"]:
+        parts.append(TextPart(text=result["text"]).mark_as_temp())
+        turn.used = result["tokens"]
+    memory.activity.recall("chat", result, injected=turn.used)
 
 
 async def response(memory: Memory, event: Any, resp: Any) -> None:

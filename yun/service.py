@@ -18,7 +18,16 @@ from .db import Database
 from .providers import Providers, active_model
 from .recall import RecallEngine
 from .recall.cache import Cache
-from .records import Row, checked, erase, remember, require_room, source, strengthen
+from .records import (
+    Row,
+    WriteCounts,
+    checked,
+    erase,
+    remember,
+    require_room,
+    source,
+    strengthen,
+)
 from .scheduler import Scheduler
 from .write import clean, collectible, manual
 
@@ -38,10 +47,15 @@ class Memory:
 
     def _generation(self) -> None:
         self.provider = Providers(self.context, self.db, self.config)
+        self.activity = self.provider.activity
         self.backups = Backups(self.db, self.config)
         self.engine = RecallEngine(self.db, self.provider, self.config)
         self.scheduler = Scheduler(
-            self.db, self.provider, self.engine, self.backups, self.config
+            self.db,
+            self.provider,
+            self.engine,
+            self.backups,
+            self.config,
         )
         self.profiles = Cache(
             min(64, self.config["cache_size"]), self.config["cache_ttl"]
@@ -64,6 +78,14 @@ class Memory:
             self.ready = True
             self.scheduler.start()
             logger.info("YunJian storage ready (FTS5=%s)", self.db.fts)
+            self.activity.debug(
+                "activity ready auto_capture=%s batch_messages=%d batch_chars=%d idle_s=%d model_timeout_s=%d",
+                "true" if self.config["auto_capture"] else "false",
+                self.config["batch_messages"],
+                self.config["batch_chars"],
+                self.config["idle_seconds"],
+                self.config["model_timeout"],
+            )
 
     def invalidate(self) -> None:
         """Revoke in-flight grants and purge all transient views on destructive changes."""
@@ -98,22 +120,30 @@ class Memory:
             ):
                 raise ValueError("配置已变化，请刷新后重试")
             old = self.config
-            await self._stop()
+            # Logging-only saves must not cancel a running model request or reset caches.
+            logging_only = {**old, "activity_log": updated["activity_log"]} == updated
+            if not logging_only:
+                await self._stop()
             try:
                 if not await self.native.save_config_async(nested(updated)):
                     raise ValueError("配置已被其他操作更新，请刷新")
-                self.config = updated
+                if logging_only:
+                    old["activity_log"] = updated["activity_log"]
+                    self.activity.level = updated["activity_log"]
+                else:
+                    self.config = updated
             except BaseException:
                 self.native.update(nested(old))
                 raise
             finally:
-                self._generation()
-                self.ready = True
-                self.scheduler.start()
-            logger.info(
-                "YunJian settings updated (embedding change=%s)",
-                old["embedding_provider"] != updated["embedding_provider"],
-            )
+                if not logging_only:
+                    self._generation()
+                    self.ready = True
+                    self.scheduler.start()
+            if old["embedding_provider"] != updated["embedding_provider"]:
+                logger.info("YunJian embedding provider changed")
+            else:
+                self.activity.debug("settings updated")
 
     async def restore(self, name: str) -> None:
         """Quiesce writers and model responses before restoring a verified snapshot."""
@@ -204,14 +234,17 @@ class Memory:
     ) -> bool:
         """Queue the current sender's statements and optional preexisting caption."""
         if not access.valid or not self.config["auto_capture"]:
+            self.activity.debug("capture skipped reason=disabled")
             return False
         pieces = [(text, "user")]
         if self.config["image_captions"] and caption:
             pieces.append((caption, "image"))
         pieces = [(v, role) for v, role in pieces if collectible(v, role)]
         if not pieces:
+            self.activity.debug("capture skipped reason=filtered")
             return False
         now = time.time()
+        progress = queue.CaptureProgress()
 
         def stage(conn: sqlite3.Connection) -> bool:
             if not access.valid:
@@ -228,12 +261,22 @@ class Memory:
                     provider=provider,
                     role=role,
                     reply_to=reply_to,
+                    progress=progress,
                 )
             return accepted
 
         result = await self.db.write(stage, changed=False)
         if result:
             self.scheduler.notify()
+            self.activity.debug(
+                "capture queued=%d pending=%d/%d next_check_s=%d",
+                progress.queued,
+                progress.pending,
+                self.config["batch_messages"],
+                progress.wait_seconds,
+            )
+        else:
+            self.activity.debug("capture skipped reason=not_admitted")
         return result
 
     async def note(
@@ -250,6 +293,8 @@ class Memory:
             raise ValueError("内容为空、过长、包含敏感信息或已暂停记忆")
         who = access.identity
         now = time.time()
+
+        counts = WriteCounts()
 
         def add(conn: sqlite3.Connection) -> int:
             require_room(conn, self.config)
@@ -295,11 +340,13 @@ class Memory:
                 turn=digest(who.thread, message.id),
                 previous=prior,
                 now=now,
+                counts=counts,
             )
 
         result = await self.db.write(add)
         self.invalidate()
         self.scheduler.notify("vector")
+        self.activity.write("manual", counts)
         return result
 
     async def recall(
@@ -370,7 +417,11 @@ class Memory:
         )
         if selected and self.db.version != found_version + int(active_recall):
             return {}
-        return result if access.valid else {}
+        if not access.valid:
+            return {}
+        if tool or active_recall:
+            self.activity.recall("tool" if tool else "command", result)
+        return result
 
     async def enqueue(self, kind: str) -> int:
         """Request a deduplicated administrative task and wake its worker."""

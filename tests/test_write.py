@@ -9,6 +9,7 @@ import pytest
 
 from yun.write import (
     Draft,
+    ExtractionStats,
     Message,
     batch_size,
     clean,
@@ -217,8 +218,10 @@ async def test_invalid_model_output_has_bounded_retries_and_local_fallback(respo
         attempts += 1
         return response
 
-    assert await extract(messages, {}, model) == local_extract(messages)
-    assert attempts == 2
+    stats = ExtractionStats()
+    assert await extract(messages, {}, model, stats=stats) == local_extract(messages)
+    assert stats.model_status == "invalid_response"
+    assert stats.attempts == attempts == 2
 
 
 async def test_provider_failure_is_local_but_cancellation_propagates():
@@ -263,7 +266,10 @@ async def test_unrecognized_statement_can_be_selected_without_conferring_authori
             }
         )
 
-    [fact] = await extract(messages, {}, model)
+    stats = ExtractionStats()
+    [fact] = await extract(messages, {}, model, stats=stats)
+    assert stats.model_status == "ok"
+    assert (stats.local, stats.model_facts, stats.model_filtered) == (0, 2, 1)
     assert fact.evidence_ids == (650,) and fact.kind == "episode" and not fact.pinned
     assert fact.text == messages[0].text.rstrip("。")
 

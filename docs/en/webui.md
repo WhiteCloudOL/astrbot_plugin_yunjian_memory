@@ -78,6 +78,8 @@ All models are optional. Select services already configured in AstrBot and manag
 
 All three share the same identity isolation and joint evidence selection. Presets preserve provider choices, sharing permissions and tool access. They only update the draft. Use **查找设置**, the group selector or **高级参数** to refine it. Press **检查并保存**, review the changes and warnings, then press **确认保存**. Imported settings and restored defaults also require confirmation. Configuration exports contain the active settings and can include private identifiers and sharing rules. On a version conflict, refresh and reapply the intended edits.
 
+Under **记忆采集 → 记忆日志详细程度**, choose Off (关闭), Standard (标准, default) or Detailed (详细). INFO shows committed writes and recall outcomes, including estimated tokens attached to a chat. Detailed adds write categories, candidate counts, budget and retrieval latency. Set the plugin’s log level in AstrBot to DEBUG. Under **数据与日志 → 日志**, search for `YunJian` to see queue progress and retrieval stages or `YunJian model` to isolate model requests. Console and file output also depend on the global log level. Presets leave this choice unchanged.
+
 ### Maintenance and backups · 维护与备份
 
 Check database integrity and index status, retry failed jobs or process pending conversations. Rebuilding the index, processing conversations and retrying jobs can call paid providers. Filter AstrBot logs by the plugin name for further diagnostics. Remove private information before sharing logs.

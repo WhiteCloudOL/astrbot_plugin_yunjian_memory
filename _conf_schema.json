@@ -51,6 +51,17 @@
         "default": true,
         "hint": "仅处理宿主已提供的文字说明，不保存图片。"
       },
+      "activity_log": {
+        "description": "记忆日志详细程度",
+        "type": "string",
+        "default": "标准",
+        "options": [
+          "关闭",
+          "标准",
+          "详细"
+        ],
+        "hint": "标准在 INFO 显示写入和召回结果。详细增加写入分类、候选数与预算。排队、模型调用与检索阶段在 DEBUG 显示，可在 AstrBot 实时日志搜索 YunJian model。关闭不影响警告与错误。"
+      },
       "batch_messages": {
         "description": "每批有效消息数",
         "type": "int",

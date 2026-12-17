@@ -478,6 +478,7 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   host,
 }) => {
   host.settings.values.model_timeout = 132
+  host.settings.values.activity_log = '关闭'
   const f = await host.open()
   const original = structuredClone(host.settings.values)
   await navigate(f, '设置', '.config')
@@ -512,10 +513,26 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   })
   expect(host.settings.values).toMatchObject({
     embedding_provider: 'bge-text',
+    activity_log: '关闭',
     deny_users: ['private-demo'],
     tool_evidence: true,
   })
   await expect(review).toBeDisabled()
+})
+
+test('activity logging can be changed without a model or access warning', async ({ host }) => {
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  await f.getByLabel('查找设置').fill('记忆日志')
+  const level = f.locator('[data-setting=activity_log] select')
+  await expect(level).toHaveValue('标准')
+  await level.selectOption('详细')
+  await button(f, '检查并保存').click()
+  await expect(f.locator('dialog')).toContainText('记忆日志详细程度')
+  await expect(f.locator('dialog')).not.toContainText('模型调用费用')
+  await button(f, '确认保存').click()
+  await expect(f.locator('dialog')).toHaveCount(0)
+  expect(host.settings.values.activity_log).toBe('详细')
 })
 
 test('configuration validation, file preview and replacing the draft with defaults', async ({
@@ -541,7 +558,9 @@ test('configuration validation, file preview and replacing the draft with defaul
   const input = f.locator('input[type=file]')
   await input.setInputFiles(upload(JSON.stringify({ ...raw, extra: true })))
   await expect(f.getByRole('alert')).toContainText('未知字段')
-  await input.setInputFiles(upload(JSON.stringify({ ...raw, deny_users: ['other-demo'] })))
+  const oldValues = { ...raw, deny_users: ['other-demo'] }
+  delete oldValues.activity_log
+  await input.setInputFiles(upload(JSON.stringify(oldValues)))
   await expect(f.locator('dialog')).toContainText('other-demo')
   await expect(f.locator('dialog')).toContainText('访问范围或工具权限')
   await button(f, '返回编辑').click()

@@ -4,7 +4,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Iterable, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import date
 from typing import Any
 
@@ -222,6 +222,15 @@ def _candidates(
     return list(prior.values())
 
 
+@dataclass(slots=True)
+class WriteCounts:
+    """Count outcomes within one transaction. Report them only after commit."""
+
+    added: int = 0
+    revised: int = 0
+    merged: int = 0
+
+
 def remember(
     conn: sqlite3.Connection,
     who: Identity,
@@ -233,6 +242,7 @@ def remember(
     now: float | None = None,
     turn: str = "",
     previous: Row | None = None,
+    counts: WriteCounts | None = None,
 ) -> int:
     """Commit an evidence-backed proposal within exactly one origin and audience.
 
@@ -246,6 +256,7 @@ def remember(
         now: Processing time. Effective time is independent of processing time.
         turn: Digest of the original turn for reinforcement deduplication.
         previous: Current verified row when a user edits an existing record.
+        counts: Optional transaction-local totals for operational logs.
 
     Returns:
         The surviving record ID, including when an exact duplicate is folded.
@@ -405,6 +416,13 @@ def remember(
             if other != mid
         ),
     )
+    if counts is not None:
+        if duplicate:
+            counts.merged += 1
+        elif obsolete:
+            counts.revised += 1
+        else:
+            counts.added += 1
     return mid
 
 

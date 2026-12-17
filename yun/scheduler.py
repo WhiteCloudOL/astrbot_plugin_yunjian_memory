@@ -5,16 +5,14 @@ import sqlite3
 import time
 from typing import Any
 
-from astrbot.api import logger
-
 from . import queue
 from .backup import Backups
 from .db import Database
 from .maintenance import inspect_storage, maintain
 from .providers import Providers
 from .recall.schema import rebuild_text
-from .records import Config, Row
-from .write import extract
+from .records import Config, Row, WriteCounts
+from .write import ExtractionStats, extract
 
 
 class Scheduler:
@@ -30,6 +28,7 @@ class Scheduler:
     ) -> None:
         self.db, self.provider, self.engine = db, provider, engine
         self.backups, self.config = backups, config
+        self.activity = provider.activity
         self._tasks: list[asyncio.Task[None]] = []
         self._signals = {
             key: asyncio.Event() for key in ("extract", "maintenance", "vector")
@@ -126,6 +125,13 @@ class Scheduler:
         kind = job["kind"]
         if kind == "extract":
             who = job["identity"]
+            started = time.perf_counter()
+            stats = ExtractionStats()
+            self.activity.debug(
+                "extract started fragments=%d attempt=%d",
+                len(job["messages"]),
+                job["attempts"],
+            )
 
             async def generate(prompt: str) -> str:
                 return await self.provider.complete(
@@ -140,11 +146,29 @@ class Scheduler:
                         job["messages"],
                         self.config,
                         generate if self.config["use_llm"] else None,
+                        stats=stats,
                     )
-            await self.db.write(
-                lambda c: queue.commit_batch(c, job, proposals, self.config)
+            counts = WriteCounts()
+            applied = await self.db.write(
+                lambda c: queue.commit_batch(
+                    c, job, proposals, self.config, counts=counts
+                )
             )
             self.notify("vector")
+            self.activity.write("automatic", counts)
+            self.activity.debug(
+                "extract finished fragments=%d local=%d model_attempts=%d model_status=%s "
+                "model_facts=%d model_filtered=%d proposed=%d applied=%d elapsed_ms=%.1f",
+                len(job["messages"]),
+                stats.local,
+                stats.attempts,
+                stats.model_status,
+                stats.model_facts,
+                stats.model_filtered,
+                len(proposals),
+                applied,
+                (time.perf_counter() - started) * 1000,
+            )
             return
         if kind == "backup":
             await self.backups.create()
@@ -177,4 +201,4 @@ class Scheduler:
         else:
             raise ValueError("Invalid maintenance task")
         await self.db.write(lambda c: queue.finish(c, job), changed=False)
-        logger.info("YunJian maintenance completed (%s)", kind)
+        self.activity.debug("maintenance completed (%s)", kind)

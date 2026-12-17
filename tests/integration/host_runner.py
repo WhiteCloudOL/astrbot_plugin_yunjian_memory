@@ -65,6 +65,7 @@ async def check(
     from astrbot.core.agent.tool import ToolSet
     from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
     from astrbot.core.conversation_mgr import ConversationManager
+    from astrbot.core.log import LogBroker, LogManager
     from astrbot.core.persona_mgr import PersonaManager
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
     from astrbot.core.platform.message_type import MessageType
@@ -179,6 +180,9 @@ async def check(
         }
         assert not any(empty["providers"].values())
 
+        broker = LogBroker()
+        LogManager.set_queue_handler(instance.logger, broker)
+        LogManager.set_plugin_log_level(NAME, "INFO")
         prompt_event = event("云笺 记住 我喜欢喝奶茶")
         origin = prompt_event.unified_msg_origin
         await conversations.new_conversation(origin, "adapter")
@@ -199,6 +203,15 @@ async def check(
         assert len(req.extra_user_content_parts) == 1
         part = req.extra_user_content_parts[0]
         assert "奶茶" in part.text and part._no_save
+        active = [e for e in broker.log_cache if e["plugin_name"] == NAME]
+        assert any(e["body"].startswith("YunJian write source=manual") for e in active)
+        assert any(
+            e["body"].startswith(
+                "YunJian recall source=chat hits=1 injected_est_tokens="
+            )
+            for e in active
+        )
+        assert {e["level"] for e in active} == {"INFO"}
         await instance.before_chat(ev, req)
         assert len(req.extra_user_content_parts) == 1
         wrong = event("我喜欢喝什么？", user="another")
@@ -299,7 +312,22 @@ async def check(
                 encoding="utf8",
                 newline="\n",
             )
+        LogManager.set_plugin_log_level(NAME, "DEBUG")
         await probe(instance.memory)
+        calls = [
+            e["body"]
+            for e in broker.log_cache
+            if e["plugin_name"] == NAME
+            and e["level"] == "DEBUG"
+            and e["body"].startswith("YunJian model ")
+        ]
+        assert sum("model started" in line for line in calls) == 5
+        assert sum("outcome=ok" in line for line in calls) == 5
+        assert "task=extract reason=quota" in calls[-1]
+        LogManager.set_plugin_log_level(NAME, None)
+        print(
+            "Dashboard broker: INFO recalls and writes, DEBUG provider calls and quota skips: OK"
+        )
         initial = await post("overview")
         identity = initial["identities"][0]
         assert (await post("detail", {"id": initial["recent"][0]["id"]}))["evidence"][
@@ -355,6 +383,20 @@ async def check(
             expected=400,
         )
         settings = await post("settings")
+        assert settings["values"]["activity_log"] == "标准"
+        scheduler = instance.memory.scheduler
+        for level in ("关闭", "详细"):
+            settings = await post(
+                "configure",
+                {
+                    "values": {**settings["values"], "activity_log": level},
+                    "version": settings["version"],
+                    "confirm": True,
+                },
+            )
+            assert instance.memory.scheduler is scheduler
+            assert settings["values"]["activity_log"] == level
+        print("Logging updates preserve running workers: OK")
         for preset, values in settings["presets"].items():
             settings = await post(
                 "configure",
@@ -365,6 +407,7 @@ async def check(
                 },
             )
             assert settings["values"]["max_tokens"] == values["max_tokens"], preset
+            assert settings["values"]["activity_log"] == "详细", preset
             same = await post(
                 "lab",
                 {
@@ -468,6 +511,7 @@ async def check(
         success, error = await manager.reload(NAME)
         assert success, error
         assert not instance.memory.ready and len(context.registered_web_apis) == 1
+        assert (await post("settings"))["values"]["activity_log"] == "详细"
         assert (
             len([t for t in llm_tools.func_list if t.name.startswith("yunjian_")]) == 4
         )

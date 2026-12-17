@@ -35,7 +35,7 @@
 
 ## 设置与维护
 
-- `settings` {} → {schema,values,version:string,models:Model[],presets}。presets 的 light、balanced、deep 分别给出可合并到 values 的局部配置，选中后预览，调用 configure 保存。切换预设不改模型选择，也不改共享规则。schema 从 AstrBot 的 _conf_schema.json 提取，所有键为扁平字段，另有 groups:[{key,title,keys:string[],advanced:string[]}] 与 bounds:Record<string,[number,number]>。使用 schema 中的 description、hint、type、options、_special、default 渲染，type 取 int/float/string/text/bool/list。模型 _special 为 select_provider/select_provider_embedding/select_provider_rerank。
+- `settings` {} → {schema,values,version:string,models:Model[],presets}。presets 的 light、balanced、deep 分别给出可合并到 values 的局部配置，选中后预览，调用 configure 保存。切换预设保留模型选择、共享规则和日志档位。`activity_log` 的取值是 `关闭`、`标准`（默认）和 `详细`。schema 从 AstrBot 的 _conf_schema.json 提取，所有键为扁平字段，另有 groups:[{key,title,keys:string[],advanced:string[]}] 与 bounds:Record<string,[number,number]>。使用 schema 中的 description、hint、type、options、_special、default 渲染，type 取 int/float/string/text/bool/list。模型 _special 为 select_provider/select_provider_embedding/select_provider_rerank。
 - `configure` {values,version,confirm:true} → 同 settings。版本不一致需刷新再改。配置文件在浏览器本地做 JSON 导入导出，先预览并校验再保存。
 - `maintenance` {action: backup|restore|remove_backup|reindex|maintain|summarize|check|retry, name?:string,id?:number,confirm?} → {message:string}。restore/remove_backup/reindex 需确认，备份名只能取下面的列表，retry 需失败任务 id。恢复会先备份现状并执行删除保护。
 - `diagnostics` {} → {index:Index,jobs:Job[],backups:[{name,bytes,created_at}],db_bytes,queue,fts:boolean,schema_version:number,integrity:string,warnings:string[]}。

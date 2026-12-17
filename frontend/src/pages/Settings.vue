@@ -86,7 +86,7 @@ const changedKeys = computed(() =>
 const warnings = computed(() => {
   if (!changedKeys.value.length) return []
   const groups = data.value.groups
-    .filter((g) => g.keys.some((k) => changedKeys.value.includes(k)))
+    .filter((g) => g.keys.some((k) => k !== 'activity_log' && changedKeys.value.includes(k)))
     .map((g) => g.key)
   const messages = []
   if (groups.includes('privacy') || groups.includes('tools'))

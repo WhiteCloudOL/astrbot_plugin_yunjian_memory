@@ -1,0 +1,105 @@
+"""Guard transaction accuracy, message-level noise and plugin logging boundaries."""
+
+import asyncio
+import sqlite3
+
+import pytest
+
+from yun import activity
+from yun.access import Identity
+from yun.config import DEFAULTS, nested
+from yun.service import Memory
+
+ORIGIN = Identity(
+    "demo", "app", "bot", "secret-persona", "secret-account", "", "c", "s"
+)
+
+
+@pytest.fixture
+async def observed(tmp_path, monkeypatch):
+    recorded = asyncio.Event()
+
+    class Sink:
+        def info(self, template, *args):
+            line = template % args
+            assert "secret-" not in line and "乌龙茶" not in line
+            info.append(line)
+            recorded.set()
+
+        def debug(self, template, *args):
+            line = template % args
+            assert "secret-" not in line and "乌龙茶" not in line
+            debug.append(line)
+
+    info, debug = [], []
+    monkeypatch.setattr(activity, "logger", Sink())
+    config = nested({**DEFAULTS, "batch_messages": 2, "use_llm": False})
+    del config["capture"]["activity_log"]
+    memory = Memory(None, config, tmp_path)
+    await memory.open()
+    try:
+        yield memory, info, debug, recorded
+    finally:
+        await memory.close()
+
+
+async def test_capture_is_not_a_write_and_one_batch_has_one_summary(observed):
+    memory, info, debug, recorded = observed
+    access = await memory.access(ORIGIN)
+    assert await memory.capture(access, "a", "我喜欢喝乌龙茶")
+    assert not info
+    assert any("pending=1/2" in line for line in debug)
+    assert await memory.capture(access, "b", "我喜欢吃苹果")
+    async with asyncio.timeout(5):
+        await recorded.wait()
+    assert info == ["YunJian write source=automatic applied=2"]
+    assert any("extract finished" in line for line in debug)
+    info.clear()
+    result = await memory.recall(
+        access, "我喜欢喝什么？", explicit=True, active_recall=True
+    )
+    assert len(result["selected"]) == 1
+    assert info == ["YunJian recall source=command hits=1"]
+
+
+async def test_rolled_back_record_cannot_emit_success(observed):
+    memory, info, _, _ = observed
+
+    def fail_at_commit(conn):
+        conn.execute(
+            "CREATE TABLE guard (ref INTEGER REFERENCES memories(id) DEFERRABLE INITIALLY DEFERRED)"
+        )
+        conn.execute(
+            "CREATE TRIGGER block AFTER INSERT ON memories BEGIN INSERT INTO guard VALUES(-1); END"
+        )
+
+    await memory.db.write(fail_at_commit)
+    access = await memory.access(ORIGIN)
+    with pytest.raises(sqlite3.IntegrityError):
+        await memory.note(access, "我喜欢喝乌龙茶", key="a")
+    assert not info
+    assert not await memory.db.read(
+        lambda c: c.execute("SELECT 1 FROM memories").fetchone()
+    )
+
+
+async def test_detailed_counts_merge_and_silent_mode_keeps_writing(observed):
+    memory, info, debug, _ = observed
+    memory.activity.level = "详细"
+    for key in ("first", "repeat"):
+        await memory.note(await memory.access(ORIGIN), "我喜欢喝乌龙茶", key=key)
+    assert "added=1 revised=0 merged=0" in info[0]
+    assert "added=0 revised=0 merged=1" in info[1]
+    access = await memory.access(ORIGIN)
+    result = await memory.recall(access, "晚安")
+    memory.activity.recall("chat", result)
+    assert len(info) == 2
+    assert any("recall skipped" in line for line in debug)
+    memory.activity.level = "关闭"
+    info.clear()
+    debug.clear()
+    assert await memory.note(access, "我喜欢吃苹果", key="b")
+    result = await memory.recall(
+        await memory.access(ORIGIN), "我喜欢喝什么？", tool=True
+    )
+    assert result["selected"] and not info and not debug

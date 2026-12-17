@@ -14,6 +14,7 @@ from typing import Any
 from astrbot.api import logger
 
 from .access import digest
+from .activity import ActivityLog
 from .db import Database
 from .recall.text import count_tokens
 from .records import Config, insert, require_room
@@ -63,6 +64,8 @@ class Providers:
 
     def __init__(self, context: Any, db: Database, config: Config) -> None:
         self.context, self.db, self.config = context, db, config
+        self.activity = ActivityLog(config["activity_log"])
+        self._call_number = 0
         self._slots = asyncio.Semaphore(config["model_concurrency"])
         self._warned: dict[str, float] = {}
         self._retry_at: dict[str, float] = {}
@@ -199,14 +202,31 @@ class Providers:
                 == 1
             )
 
-        async with asyncio.timeout(self.config["model_timeout"]), self._slots:
+        timeout = self.config["model_timeout"]
+        async with asyncio.timeout(timeout) as deadline, self._slots:
             if time.monotonic() < self._retry_at.get(provider_id, 0):
+                self.activity.debug("model skipped task=%s reason=backoff", task)
                 raise ProviderBackoff("Provider temporarily rate-limited")
             if self.closed or not await self.db.write(reserve, changed=False):
+                self.activity.debug(
+                    "model skipped task=%s reason=%s",
+                    task,
+                    "closed" if self.closed else "quota",
+                )
                 raise RuntimeError("Model quota exhausted or provider suspended")
+            self._call_number += 1
+            number = self._call_number
+            self.activity.debug(
+                "model started task=%s call=%d estimated_input=%d timeout_s=%d lab=%s",
+                task,
+                number,
+                predicted,
+                timeout,
+                "true" if lab else "false",
+            )
             start = time.perf_counter()
             report: dict[str, int] = {"estimated_input": predicted}
-            ok = False
+            outcome = "error"
             try:
                 response = await run()
                 if task in ("extract", "deep"):
@@ -220,13 +240,19 @@ class Providers:
                         "estimated_output": count_tokens(text),
                     }
                     response = text
-                ok = True
+                outcome = "ok"
                 return response
+            except asyncio.CancelledError:
+                outcome = "timeout" if deadline.expired() else "cancelled"
+                raise
             except Exception as exc:
+                if isinstance(exc, TimeoutError):
+                    outcome = "timeout"
                 if (
                     getattr(exc, "status_code", None) == 429
                     or getattr(exc, "status", None) == 429
                 ):
+                    outcome = "rate_limited"
                     headers = (
                         getattr(getattr(exc, "response", None), "headers", {}) or {}
                     )
@@ -247,16 +273,24 @@ class Providers:
                     self.warn(task, exc)
                 raise RuntimeError("Model request failed") from None
             finally:
+                elapsed = (time.perf_counter() - start) * 1000
+                self.activity.debug(
+                    "model finished task=%s call=%d outcome=%s elapsed_ms=%.1f",
+                    task,
+                    number,
+                    outcome,
+                    elapsed,
+                )
                 if not lab:
                     await self.record(
                         task,
                         persona_id,
                         model,
                         **report,
-                        success=int(ok),
-                        degraded=int(not ok),
+                        success=int(outcome == "ok"),
+                        degraded=int(outcome != "ok"),
                         calls=1,
-                        elapsed_ms=(time.perf_counter() - start) * 1000,
+                        elapsed_ms=elapsed,
                     )
 
     async def complete(
@@ -277,6 +311,11 @@ class Providers:
         )
         found = self._get("llm", pid)
         if not found or not self.config["use_llm"] and task == "extract":
+            self.activity.debug(
+                "model skipped task=%s reason=%s",
+                task,
+                "unavailable" if not found else "disabled",
+            )
             raise RuntimeError("No extraction model available")
         model, llm = found
         output_limit = 768 if task == "deep" else 2048
@@ -337,6 +376,10 @@ class Providers:
         pid = self.config["embedding_provider"]
         selected = self._get("embedding", pid)
         if not selected or not texts:
+            self.activity.debug(
+                "model skipped task=embedding reason=%s",
+                "unavailable" if not selected else "empty",
+            )
             raise RuntimeError("No embedding model available")
         model, provider = selected
         raw = getattr(provider, "provider_config", {})
@@ -381,6 +424,7 @@ class Providers:
         pid = self.config["rerank_provider"]
         selected = self._get("rerank", pid)
         if not selected:
+            self.activity.debug("model skipped task=rerank reason=unavailable")
             raise RuntimeError("No reranker available")
         model, provider = selected
         raw = getattr(provider, "provider_config", {})

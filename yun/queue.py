@@ -4,10 +4,10 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .access import Identity, digest
-from .records import Config, Row, remember, require_room, source
+from .records import Config, Row, WriteCounts, remember, require_room, source
 from .write import Draft, Message, batch_size, collectible, trigger
 
 ADMIN_JOBS = ("reindex", "maintain", "backup", "check", "summarize")
@@ -54,6 +54,15 @@ def enqueue(conn: sqlite3.Connection, kind: str, config: Config, now: float) -> 
     )
 
 
+@dataclass(slots=True)
+class CaptureProgress:
+    """Per-request queue progress, without persistent IDs or message bodies."""
+
+    pending: int = 0
+    queued: int = 0
+    wait_seconds: int = 0
+
+
 def schedule(
     conn: sqlite3.Connection,
     thread: str,
@@ -61,6 +70,7 @@ def schedule(
     config: Config,
     *,
     force: bool = False,
+    progress: CaptureProgress | None = None,
 ) -> bool:
     """Seal one homogeneous prefix and keep an idle timer for the remaining tail."""
     messages = [
@@ -81,6 +91,9 @@ def schedule(
     )
     delay = now + 60 if ready else messages[-1].at + config["idle_seconds"]
     sealed = False
+    if progress is not None:
+        progress.pending = len(messages)
+        progress.wait_seconds = max(0, round(delay - now))
     if ready and _available(conn, config):
         batch = messages[: batch_size(messages, config)]
         job_id = conn.execute(
@@ -91,6 +104,10 @@ def schedule(
             "UPDATE evidence SET job_id=? WHERE id=?", ((job_id, m.id) for m in batch)
         )
         sealed = True
+        if progress is not None:
+            progress.queued += len(batch)
+            progress.pending -= len(batch)
+            progress.wait_seconds = 0
         if len(batch) == len(messages) and len(messages) < 33:
             conn.execute("DELETE FROM buffers WHERE thread=?", (thread,))
             return True
@@ -113,6 +130,7 @@ def capture(
     provider: str = "",
     role: str = "user",
     reply_to: str = "",
+    progress: CaptureProgress | None = None,
 ) -> bool:
     """Admit an informative user fragment, enforcing opt-out even on a queued write."""
     if (
@@ -142,7 +160,7 @@ def capture(
     )
     if message is None:
         return False
-    schedule(conn, who.thread, at, config)
+    schedule(conn, who.thread, at, config, progress=progress)
     return True
 
 
@@ -237,6 +255,7 @@ def commit_batch(
     config: Config,
     *,
     now: float | None = None,
+    counts: WriteCounts | None = None,
 ) -> int:
     """Commit a completed batch only if every source still exists and the lease is live."""
     if not conn.execute(
@@ -292,6 +311,7 @@ def commit_batch(
             draft,
             config,
             source_kind=source_kind,
+            counts=counts,
             turn=digest(who.thread, ref.id),
             now=now,
         )

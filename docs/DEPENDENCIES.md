@@ -1,6 +1,6 @@
 # 依赖与许可
 
-云笺记忆 1.0.0 的原创代码采用 [GNU AGPL 第 3 版](../LICENSE)，标识为 `AGPL-3.0-only`。完整对应源码含 [前端](../frontend)、[后端](../yun) 和 [构建脚本](../scripts/package.py)，可从 [公开仓库](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory) 克隆。安装 ZIP 为运行子集。重新分发或提供修改版的网络服务时请保留许可证、第三方声明和对应源码获取方式。
+云笺记忆的原创代码采用 [GNU AGPL 第 3 版](../LICENSE)，标识为 `AGPL-3.0-only`。完整对应源码含 [前端](../frontend)、[后端](../yun) 和 [构建脚本](../scripts/package.py)，可从 [公开仓库](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory) 克隆。安装 ZIP 为运行子集。重新分发或提供修改版的网络服务时请保留许可证、第三方声明和对应源码获取方式。
 
 ## 运行环境
 

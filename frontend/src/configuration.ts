@@ -52,7 +52,10 @@ export function invalid(key: string, v: unknown, settings: Settings) {
 
 export function validateFile(raw: unknown, settings: Settings): Values {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('配置必须是 JSON 对象。')
-  const values = raw as Values
+  const values = { ...(raw as Values) }
+  // Older exports lack the activity setting. Preserve the current log preference.
+  if (settings.schema.activity_log && !Object.hasOwn(values, 'activity_log'))
+    values.activity_log = settings.values.activity_log
   const keys = Object.keys(settings.schema)
   if (Object.keys(values).length !== keys.length || keys.some((k) => !Object.hasOwn(values, k)))
     throw new Error('文件含未知字段或缺少必要字段。请使用当前版本的设置导出文件。')

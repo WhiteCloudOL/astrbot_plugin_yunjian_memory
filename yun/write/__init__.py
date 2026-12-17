@@ -5,13 +5,14 @@ from .extract import extract
 from .lifecycle import activity, half_life, lifecycle, reinforce
 from .local import local_extract, manual
 from .quality import batch_size, clean, collectible, trigger
-from .types import HALF_LIVES, KINDS, Draft, Message
+from .types import HALF_LIVES, KINDS, Draft, ExtractionStats, Message
 from .versions import decide, dedup_key
 
 __all__ = [
     "HALF_LIVES",
     "KINDS",
     "Draft",
+    "ExtractionStats",
     "Message",
     "activity",
     "batch_size",

@@ -12,6 +12,7 @@ from ..recall import match_text
 from ..records import (
     Config,
     Row,
+    WriteCounts,
     checked,
     erase,
     erase_staged,
@@ -162,6 +163,7 @@ def save(
     config: Config,
     *,
     importing: bool = False,
+    counts: WriteCounts | None = None,
 ) -> Row:
     """Create an authored note or a new version, preserving real source attribution."""
     if not access.admin or not access.valid:
@@ -225,13 +227,19 @@ def save(
         scope=item.scope,
         now=now,
         previous=old,
+        counts=counts,
         source_kind="import" if importing else "admin",
     )
     return {"memory": present(checked(conn, access, mid), config)}
 
 
 def load_items(
-    conn: sqlite3.Connection, access: Access, data: f.Import, config: Config
+    conn: sqlite3.Connection,
+    access: Access,
+    data: f.Import,
+    config: Config,
+    *,
+    counts: WriteCounts | None = None,
 ) -> Row:
     """Import at most 100 current authored records through the ordinary write policy."""
     if not data.confirm:
@@ -243,12 +251,17 @@ def load_items(
         identity = f.Origin(**{k: payload.pop(k) for k in IDENTITY})
         payload.pop("state")
         item = f.Save(identity=identity, confirm=True, **payload)
-        save(conn, access, item, config, importing=True)
+        save(conn, access, item, config, importing=True, counts=counts)
     return {"count": len(data.items)}
 
 
 def _merge(
-    conn: sqlite3.Connection, access: Access, rows: list[Row], text: str, config: Config
+    conn: sqlite3.Connection,
+    access: Access,
+    rows: list[Row],
+    text: str,
+    config: Config,
+    counts: WriteCounts | None,
 ) -> None:
     first = rows[0]
     if len(rows) < 2 or any(
@@ -272,7 +285,7 @@ def _merge(
         event_at=first["event_at"],
         confirm=True,
     )
-    new = save(conn, access, item, config)["memory"]["id"]
+    new = save(conn, access, item, config, counts=counts)["memory"]["id"]
     now = time.time()
     for record in rows:
         conn.execute(
@@ -296,7 +309,12 @@ def _merge(
 
 
 def batch(
-    conn: sqlite3.Connection, access: Access, data: f.Batch, config: Config
+    conn: sqlite3.Connection,
+    access: Access,
+    data: f.Batch,
+    config: Config,
+    *,
+    counts: WriteCounts | None = None,
 ) -> Row:
     """Check every target before applying the first mutation of a batch."""
     if not access.admin or not access.valid:
@@ -309,7 +327,7 @@ def batch(
     if data.action == "delete":
         erase(conn, ids)
     elif data.action == "merge" and data.text:
-        _merge(conn, access, rows, data.text, config)
+        _merge(conn, access, rows, data.text, config, counts)
     else:
         for row in rows:
             if row["state"] in {"superseded", "expired"}:

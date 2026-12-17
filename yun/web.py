@@ -12,7 +12,7 @@ from .access import Access, Identity, digest
 from .admin import forms as f
 from .admin import library, people, stats
 from .config import BOUNDS, FIELDS, GROUPS, PRESETS, version
-from .records import Row
+from .records import Row, WriteCounts
 from .service import Memory
 
 _HEADERS = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
@@ -268,15 +268,17 @@ class Dashboard:
                 lambda c: library.purge(c, access, data), changed=False
             )
 
+        counts = WriteCounts()
+
         def update(conn: Any) -> Row:
             if not access.valid:
                 raise PermissionError
             if isinstance(data, f.Save):
-                return library.save(conn, access, data, cfg)
+                return library.save(conn, access, data, cfg, counts=counts)
             if isinstance(data, f.Batch):
-                return library.batch(conn, access, data, cfg)
+                return library.batch(conn, access, data, cfg, counts=counts)
             if isinstance(data, f.Import):
-                return library.load_items(conn, access, data, cfg)
+                return library.load_items(conn, access, data, cfg, counts=counts)
             if isinstance(data, f.Profile):
                 return people.profile(conn, access, data, cfg)
             if isinstance(data, f.Purge):
@@ -286,6 +288,7 @@ class Dashboard:
         result = await db.write(update)
         mem.invalidate()
         mem.scheduler.notify("vector")
+        mem.activity.write("dashboard", counts)
         return result
 
     async def _maintenance(self, data: f.Operation) -> Row:

@@ -25,6 +25,17 @@ HALF_LIVES = {
 KINDS = tuple(HALF_LIVES)
 
 
+@dataclass(slots=True)
+class ExtractionStats:
+    """One batch's local and model candidate counts before database admission."""
+
+    local: int = 0
+    attempts: int = 0
+    model_status: str = "not_permitted"
+    model_facts: int = 0
+    model_filtered: int = 0
+
+
 @dataclass(slots=True, frozen=True)
 class Message:
     """A source fragment, identified by the local evidence row."""
