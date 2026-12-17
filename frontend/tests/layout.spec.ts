@@ -1,0 +1,212 @@
+import { expect, test, type Frame } from '@playwright/test'
+import { resolve } from 'node:path'
+import { readFileSync, mkdirSync } from 'node:fs'
+import { Sandbox, navigate } from './host'
+import { sample } from './examples'
+
+async function inspectAccessibility(frame: Frame, tag: string) {
+  const failures = await frame.evaluate(async () => {
+    const axe = (window as unknown as { axe: typeof import('axe-core') }).axe
+    const report = await axe.run(document, {
+      runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21aa'] },
+    })
+    return report.violations.map((v) => [
+      v.id,
+      v.nodes.map((n) => [n.target, n.failureSummary]).slice(0, 3),
+    ])
+  })
+  expect.soft(failures, tag).toEqual([])
+}
+
+const views = [
+  ['记忆管理', '.entries'],
+  ['人物', '.profiles'],
+  ['图谱', '.node'],
+  ['召回实验室', '.controls'],
+  ['生命周期', '.forecast'],
+  ['用量', '.model-panel'],
+  ['设置', '.config'],
+]
+const sizes = [
+  [1920, 1080],
+  [1440, 900],
+  [1280, 720],
+  [768, 1024],
+  [390, 844],
+]
+async function verifyLayout(frame: Frame, tag: string) {
+  await frame.evaluate(
+    () =>
+      new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  )
+  const problems = await frame.evaluate(() => {
+    const doc = document.documentElement
+    const result: string[] = []
+    if (doc.scrollWidth > doc.clientWidth + 1)
+      result.push('document width ' + doc.scrollWidth + ' > ' + doc.clientWidth)
+    for (const el of document.querySelectorAll<HTMLElement>(
+      'button,select,input,textarea,h1,h2,h3,.panel,.panel-head,.badge,dialog,svg[viewBox]',
+    )) {
+      const box = el.getBoundingClientRect()
+      if (!box.width || !box.height || el.closest('.map-svg g')) continue
+      const label =
+        el.className + ' ' + (el.getAttribute('aria-label') || el.textContent?.trim().slice(0, 24))
+      if (box.left < -1 || box.right > doc.clientWidth + 1)
+        result.push('outside ' + label + ' ' + box.left + '..' + box.right)
+      if (el.tagName === 'DIALOG' && (box.top < -1 || box.bottom > innerHeight + 1))
+        result.push('dialog height ' + label)
+      if (el.matches('.panel,button,.badge,.dialog-content') && el.scrollWidth > el.clientWidth + 2)
+        result.push('overflow ' + label + ' ' + el.scrollWidth + ' > ' + el.clientWidth)
+    }
+    return result
+  })
+  expect.soft(problems, tag).toEqual([])
+}
+
+for (const [width, height] of sizes) {
+  test('responsive ' + width + ' × ' + height, async ({ page }) => {
+    await page.setViewportSize({ width, height })
+    const host = new Sandbox(page)
+    host.large = true
+    host.rows[0].text = '超长的中文记忆'.repeat(240)
+    host.rows[1].text = 'VeryLongEnglishWord'.repeat(100)
+    const frame = await host.open()
+    await expect(frame.locator('.trends')).toBeVisible()
+    for (const theme of ['light', 'dark']) {
+      await frame.getByLabel('显示主题').selectOption(theme)
+      await expect(frame.locator('html')).toHaveAttribute('data-mode', theme)
+      await verifyLayout(frame, theme + ' home')
+      await frame.getByRole('button', { name: '新建记忆' }).click()
+      await verifyLayout(frame, theme + ' create')
+      await frame.getByRole('button', { name: '取消', exact: true }).click()
+      for (const [label, ready] of views) {
+        await navigate(frame, label, ready)
+        await verifyLayout(frame, theme + ' ' + label)
+        if (label === '记忆管理') {
+          await frame.locator('button.columns').nth(1).click()
+          await expect(frame.locator('.body-text')).toBeVisible()
+          await verifyLayout(frame, theme + ' record')
+          await frame.getByRole('button', { name: '关闭', exact: true }).click()
+          await frame.getByRole('button', { name: '筛选', exact: true }).click()
+          await verifyLayout(frame, theme + ' filters')
+          await frame.getByLabel('每页条数').selectOption('100')
+          await expect(frame.locator('article.entry')).toHaveCount(100)
+        }
+      }
+      await frame.getByRole('button', { name: '维护与备份' }).click()
+      await expect(frame.getByRole('button', { name: '立即备份' })).toBeVisible()
+      await verifyLayout(frame, theme + ' maintenance')
+      await navigate(frame, '概览', '.trends')
+    }
+    expect(host.errors).toEqual([])
+  })
+}
+
+test('screenshots with demonstration data @screenshot', async ({ page }, info) => {
+  const host = new Sandbox(page)
+  host.rows = Array.from({ length: 852 }, (_, i) => sample(i))
+  const frame = await host.open()
+  await expect(frame.locator('.trends')).toBeVisible()
+  const folder = process.env.YUNJIAN_DOCS === '1' ? resolve('../docs/images') : info.outputDir
+  mkdirSync(folder, { recursive: true })
+  const capture = async (name: string) => {
+    await frame.evaluate(() => window.scrollTo(0, 0))
+    await frame.evaluate(() => document.fonts.ready.then(() => undefined))
+    await page.waitForTimeout(160)
+    await page.screenshot({ path: resolve(folder, name + '.png'), animations: 'disabled' })
+  }
+  await capture('overview')
+  await navigate(frame, '记忆管理', '.entries')
+  await capture('memories')
+  await frame.locator('button.columns').first().click()
+  await expect(frame.locator('.body-text')).toBeVisible()
+  await capture('detail')
+  await frame.getByRole('button', { name: '关闭', exact: true }).click()
+  await navigate(frame, '人物', '.profiles')
+  await capture('people')
+  await navigate(frame, '图谱', '.node')
+  await capture('graph')
+  await frame.getByLabel('显示主题').selectOption('dark')
+  await capture('graph-dark')
+  await navigate(frame, '生命周期', '.forecast')
+  await capture('lifecycle-dark')
+  await navigate(frame, '用量', '.model-panel')
+  await capture('usage-dark')
+  await navigate(frame, '设置', '.config')
+  await capture('settings-dark')
+  await frame.getByLabel('显示主题').selectOption('light')
+  await navigate(frame, '召回实验室', '.controls')
+  await frame.getByLabel('模拟消息').fill('我最近喜欢喝什么？')
+  await frame.getByRole('button', { name: '运行实验' }).click()
+  await expect(frame.locator('.summary')).toBeVisible()
+  await capture('lab')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await navigate(frame, '概览', '.trends')
+  await capture('mobile')
+  expect(host.errors).toEqual([])
+})
+
+test('accessible controls and light/dark text contrast', async ({ page }) => {
+  test.setTimeout(100000)
+  const host = new Sandbox(page)
+  const frame = await host.open()
+  await expect(frame.locator('.trends')).toBeVisible()
+  await frame.addScriptTag({ content: readFileSync('./node_modules/axe-core/axe.min.js', 'utf8') })
+  for (const theme of ['light', 'dark']) {
+    await frame.getByLabel('显示主题').selectOption(theme)
+    for (const [label, ready] of [['概览', '.trends'], ...views]) {
+      if (label !== '概览' || theme === 'dark') await navigate(frame, label, ready)
+      await inspectAccessibility(frame, theme + ' ' + label)
+    }
+  }
+  expect(host.errors).toEqual([])
+})
+
+test('narrow dialogs and advanced settings keep controls reachable and labels accessible', async ({
+  page,
+}) => {
+  test.setTimeout(90000)
+  await page.setViewportSize({ width: 390, height: 720 })
+  const host = new Sandbox(page)
+  host.rows[0].user_id = '户'.repeat(255)
+  host.rows[0].persona_id = 'P'.repeat(255)
+  host.rows[0].source_session_id = 'session'.repeat(35)
+  host.user.name = '名字'.repeat(40)
+  host.user.aliases = ['VeryLongNickname'.repeat(5)]
+  const f = await host.open()
+  await expect(f.locator('.trends')).toBeVisible()
+  await f.addScriptTag({ content: readFileSync('./node_modules/axe-core/axe.min.js', 'utf8') })
+  await f.getByLabel('显示主题').selectOption('dark')
+  await f.getByRole('button', { name: '新建记忆' }).click()
+  await f.getByLabel('记忆类型').selectOption('plan')
+  await f.getByLabel('记忆范围').selectOption('group')
+  await f.getByRole('button', { name: '添加实体' }).click()
+  await verifyLayout(f, 'mobile plan and entity editor')
+  await inspectAccessibility(f, 'mobile plan and entity editor')
+  await f.getByRole('button', { name: '取消', exact: true }).click()
+  await verifyLayout(f, 'nested dirty editor confirmation')
+  await f.getByRole('button', { name: '舍弃' }).click()
+  await navigate(f, '人物', '.profiles')
+  await f.locator('.profile').first().click()
+  await f.getByRole('button', { name: '编辑档案' }).click()
+  await verifyLayout(f, 'long user handles and profile')
+  await inspectAccessibility(f, 'profile dialog')
+  await f.getByRole('button', { name: '取消', exact: true }).click()
+  await f.getByRole('button', { name: '关闭', exact: true }).click()
+  await navigate(f, '设置', '.choices')
+  await f.getByLabel('设置分组').selectOption('privacy')
+  await f.locator('.config summary').click()
+  await verifyLayout(f, 'advanced settings')
+  await inspectAccessibility(f, 'advanced settings')
+  const rules = f.locator('[data-setting=custom_rules]')
+  await rules.getByLabel('选择共享来源').selectOption('0')
+  await rules.getByLabel('选择授权对象').selectOption('1')
+  await rules.getByRole('button', { name: '加入' }).click()
+  await verifyLayout(f, 'pending changes')
+  await f.getByRole('button', { name: '检查并保存' }).click()
+  await verifyLayout(f, 'rule changes')
+  await inspectAccessibility(f, 'rule changes')
+  await expect(f.locator('dialog .diff')).toContainText('P'.repeat(255))
+  expect(host.requests('configure')).toHaveLength(0)
+  expect(host.errors).toEqual([])
+})

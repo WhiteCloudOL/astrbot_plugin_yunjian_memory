@@ -1,0 +1,431 @@
+"""AstrBot provider selection, quotas and redacted usage accounting."""
+
+import asyncio
+import copy
+import math
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from contextvars import ContextVar
+from datetime import date
+from functools import partial
+from types import SimpleNamespace
+from typing import Any
+
+from astrbot.api import logger
+
+from .access import digest
+from .db import Database
+from .recall.text import count_tokens
+from .records import Config, insert, require_room
+
+active_model: ContextVar[str] = ContextVar("yunjian_chat_model", default="")
+TASKS = ("recall", "extract", "embedding", "rerank", "deep", "chat", "tool")
+_TYPES = {
+    "llm": "get_all_providers",
+    "embedding": "get_all_embedding_providers",
+    "rerank": "get_all_rerank_providers",
+}
+
+
+def token_report(response: Any) -> dict[str, int]:
+    """Read only numeric host usage. An absent cache breakdown stays unavailable."""
+    usage = getattr(response, "usage", None)
+    if not usage:
+        return {}
+    other = getattr(usage, "input_other", None)
+    cached = getattr(usage, "input_cached", None)
+    output = getattr(usage, "output", None)
+    if (
+        type(other) is not int
+        or type(cached) is not int
+        or type(output) is not int
+        or min(other, cached, output) < 0
+    ):
+        return {}
+    report = {"input": int(other) + int(cached), "output": int(output)}
+    provider_usage = getattr(getattr(response, "raw_completion", None), "usage", None)
+    details = getattr(provider_usage, "prompt_tokens_details", None)
+    if (
+        cached
+        or getattr(details, "cached_tokens", None) is not None
+        or getattr(provider_usage, "cache_read_input_tokens", None) is not None
+    ):
+        report.update(cache_read=int(cached), cache_miss=int(other))
+    return report
+
+
+class ProviderBackoff(RuntimeError):
+    """A recent 429 suspended this instance before quota or network use."""
+
+
+class Providers:
+    """Use only selected, live provider instances belonging to this AstrBot host."""
+
+    def __init__(self, context: Any, db: Database, config: Config) -> None:
+        self.context, self.db, self.config = context, db, config
+        self._slots = asyncio.Semaphore(config["model_concurrency"])
+        self._warned: dict[str, float] = {}
+        self._retry_at: dict[str, float] = {}
+        self.closed = False
+
+    def _instances(self, kind: str) -> list[tuple[str, str, Any]]:
+        result = []
+        for item in getattr(self.context, _TYPES[kind])():
+            try:
+                meta = item.meta()
+                raw = getattr(item, "provider_config", {})
+                name = (
+                    getattr(meta, "model", None)
+                    or raw.get("embedding_model")
+                    or raw.get("rerank_model")
+                    or raw.get("model")
+                    or ""
+                )
+                if isinstance(meta.id, str) and isinstance(name, str):
+                    result.append((meta.id, name, item))
+            except (AttributeError, ValueError, TypeError, KeyError):
+                continue
+        return result
+
+    def models(self) -> list[dict[str, str]]:
+        """List safe selector labels; connection settings and keys never leave the host."""
+        return [
+            {"id": pid, "model": model, "type": kind}
+            for kind in _TYPES
+            for pid, model, _ in self._instances(kind)
+        ]
+
+    def _get(self, kind: str, pid: str) -> tuple[str, Any] | None:
+        if pid and not self.closed:
+            for key, model, provider in self._instances(kind):
+                if key == pid:
+                    return model, provider
+        return None
+
+    def _fingerprint(self, kind: str) -> str:
+        pid = self.config[kind + "_provider"]
+        found = self._get(kind, pid)
+        if not found:
+            return ""
+        model, provider = found
+        raw = getattr(provider, "provider_config", {})
+        keys = (
+            "type",
+            "embedding_model",
+            "model",
+            "rerank_model",
+            "embedding_dimensions",
+            "embedding_dimensions_mode",
+            "revision",
+            "api_base",
+            "base_url",
+            "api_version",
+            "embedding_api_base",
+            "rerank_api_base",
+            "embedding_model_version",
+        )
+        return digest(
+            kind,
+            pid,
+            model,
+            [str(raw.get(k, "")) for k in keys],
+            self.config["embedding_revision"],
+            self.config["query_prefix"],
+            self.config["document_prefix"],
+            "text",
+            "cosine-l2-v1",
+        )
+
+    def fingerprint(self) -> str:
+        """Identify the selected embedding space independently of output length."""
+        return self._fingerprint("embedding")
+
+    def rerank_fingerprint(self) -> str:
+        """Identify the selected document scoring model."""
+        return self._fingerprint("rerank")
+
+    async def record(
+        self, task: str, persona_id: str, model: str = "", **values: Any
+    ) -> None:
+        """Persist only aggregate counts and timings. No prompt is stored."""
+        if self.closed:
+            return
+        try:
+
+            def append(conn: Any) -> None:
+                require_room(conn, self.config)
+                insert(
+                    conn,
+                    "usage",
+                    {
+                        "at": time.time(),
+                        "task": task,
+                        "persona_id": persona_id,
+                        "model": model[:256],
+                        **values,
+                    },
+                )
+
+            await self.db.write(append, changed=False)
+        except Exception as exc:
+            self.warn("accounting", exc)
+
+    def warn(self, stage: str, exc: BaseException) -> None:
+        """Throttle by fixed stage names and suppress provider error bodies."""
+        now = time.monotonic()
+        if now >= self._warned.get(stage, 0):
+            self._warned[stage] = now + 60
+            logger.warning("YunJian %s degraded (%s)", stage, type(exc).__name__)
+
+    async def _call(
+        self,
+        task: str,
+        persona_id: str,
+        model: str,
+        predicted: int,
+        run: Callable[[], Awaitable[Any]],
+        *,
+        lab: bool,
+        provider_id: str,
+    ) -> Any:
+        def reserve(conn: Any) -> bool:
+            limit = self.config["daily_calls"]
+            return (
+                conn.execute(
+                    "INSERT INTO quotas VALUES (?,1) ON CONFLICT(day) DO UPDATE "
+                    "SET calls=calls+1 WHERE ?=0 OR calls<?",
+                    (date.today().isoformat(), limit, limit),
+                ).rowcount
+                == 1
+            )
+
+        async with asyncio.timeout(self.config["model_timeout"]), self._slots:
+            if time.monotonic() < self._retry_at.get(provider_id, 0):
+                raise ProviderBackoff("Provider temporarily rate-limited")
+            if self.closed or not await self.db.write(reserve, changed=False):
+                raise RuntimeError("Model quota exhausted or provider suspended")
+            start = time.perf_counter()
+            report: dict[str, int] = {"estimated_input": predicted}
+            ok = False
+            try:
+                response = await run()
+                if task in ("extract", "deep"):
+                    if getattr(response, "role", None) != "assistant":
+                        raise ValueError("Invalid assistant response")
+                    text = response.completion_text
+                    if not isinstance(text, str) or len(text) > 65536:
+                        raise ValueError("Invalid completion size")
+                    report = token_report(response) or {
+                        "estimated_input": predicted,
+                        "estimated_output": count_tokens(text),
+                    }
+                    response = text
+                ok = True
+                return response
+            except Exception as exc:
+                if (
+                    getattr(exc, "status_code", None) == 429
+                    or getattr(exc, "status", None) == 429
+                ):
+                    headers = (
+                        getattr(getattr(exc, "response", None), "headers", {}) or {}
+                    )
+                    try:
+                        delay = float(headers.get("retry-after", 30))
+                    except (TypeError, ValueError):
+                        delay = 30
+                    if not math.isfinite(delay) or delay <= 0:
+                        delay = 30
+                    if len(self._retry_at) >= 128 and provider_id not in self._retry_at:
+                        self._retry_at.pop(next(iter(self._retry_at)))
+                    self._retry_at[provider_id] = max(
+                        self._retry_at.get(provider_id, 0),
+                        time.monotonic() + min(3600, delay),
+                    )
+                    self.warn(task + "-rate-limit", exc)
+                else:
+                    self.warn(task, exc)
+                raise RuntimeError("Model request failed") from None
+            finally:
+                if not lab:
+                    await self.record(
+                        task,
+                        persona_id,
+                        model,
+                        **report,
+                        success=int(ok),
+                        degraded=int(not ok),
+                        calls=1,
+                        elapsed_ms=(time.perf_counter() - start) * 1000,
+                    )
+
+    async def complete(
+        self,
+        prompt: str,
+        *,
+        persona_id: str,
+        provider: str = "",
+        task: str = "extract",
+        lab: bool = False,
+    ) -> str:
+        """Request a bounded JSON response without a chat session, tools or history."""
+        pid = (
+            (self.config["deep_provider"] if task == "deep" else "")
+            or self.config["extract_provider"]
+            or provider
+            or active_model.get()
+        )
+        found = self._get("llm", pid)
+        if not found or not self.config["use_llm"] and task == "extract":
+            raise RuntimeError("No extraction model available")
+        model, llm = found
+        output_limit = 768 if task == "deep" else 2048
+        # The native OpenAI adapter reads generation options from its instance
+        # config. Keep per-call limits isolated from the shared chat provider.
+        raw = getattr(llm, "provider_config", {})
+        if raw.get("type") == "openai_chat_completion" and hasattr(
+            getattr(llm, "client", None), "with_options"
+        ):
+            llm = copy.copy(llm)
+            llm.client = llm.client.with_options(
+                timeout=float(self.config["model_timeout"]), max_retries=0
+            )
+            extra = dict(raw.get("custom_extra_body") or {})
+            field = (
+                "max_completion_tokens"
+                if "max_completion_tokens" in extra
+                else "max_tokens"
+            )
+            if (
+                type(extra.get(field)) is not int
+                or not 0 < extra[field] <= output_limit
+            ):
+                extra[field] = output_limit
+            llm.provider_config = {**raw, "custom_extra_body": extra}
+        if count_tokens(prompt) > (24000 if task == "deep" else 48000):
+            raise ValueError("Extraction prompt too large")
+        return await self._call(
+            task,
+            persona_id,
+            model or pid,
+            count_tokens(prompt),
+            lambda: llm.text_chat(
+                prompt=prompt,
+                contexts=[],
+                request_max_retries=1,
+                max_tokens=output_limit,
+            ),
+            lab=lab,
+            provider_id=pid,
+        )
+
+    async def deep(self, prompt: str, *, persona_id: str, lab: bool = False) -> str:
+        """Run at most the explicitly enabled verification step."""
+        if not self.config["deep_llm"]:
+            raise RuntimeError("Deep verification disabled")
+        return await self.complete(prompt, persona_id=persona_id, task="deep", lab=lab)
+
+    async def embed(
+        self,
+        texts: list[str],
+        *,
+        query: bool,
+        persona_id: str,
+        lab: bool = False,
+    ) -> list[list[float]]:
+        """Call the native ordered embedding API with model-specific prefixes."""
+        pid = self.config["embedding_provider"]
+        selected = self._get("embedding", pid)
+        if not selected or not texts:
+            raise RuntimeError("No embedding model available")
+        model, provider = selected
+        raw = getattr(provider, "provider_config", {})
+        if raw.get("type") in {"openai_embedding", "volcengine_embedding"} and hasattr(
+            getattr(provider, "client", None), "with_options"
+        ):
+            provider = copy.copy(provider)
+            provider.client = provider.client.with_options(
+                timeout=float(self.config["model_timeout"]), max_retries=0
+            )
+        prefix = self.config["query_prefix" if query else "document_prefix"]
+        inputs = [prefix + text for text in texts]
+
+        async def run() -> list[list[float]]:
+            if query and len(inputs) == 1:
+                vectors = [await provider.get_embedding(inputs[0])]
+            else:
+                vectors = await provider.get_embeddings(inputs)
+            if len(vectors) != len(inputs):
+                raise ValueError("Incomplete embedding batch")
+            return vectors
+
+        return await self._call(
+            "embedding",
+            persona_id,
+            model or pid,
+            sum(map(count_tokens, inputs)),
+            run,
+            lab=lab,
+            provider_id=pid,
+        )
+
+    async def rerank(
+        self,
+        query: str,
+        documents: list[str],
+        *,
+        persona_id: str,
+        lab: bool = False,
+    ) -> list[float]:
+        """Restore input order and reject incomplete or ambiguous reranker responses."""
+        pid = self.config["rerank_provider"]
+        selected = self._get("rerank", pid)
+        if not selected:
+            raise RuntimeError("No reranker available")
+        model, provider = selected
+        raw = getattr(provider, "provider_config", {})
+        session = getattr(provider, "client", None)
+        if (
+            raw.get("type")
+            in {"vllm_rerank", "tei_rerank", "bailian_rerank", "nvidia_rerank"}
+            and session is not None
+            and not session.closed
+        ):
+            # These native adapters make POST requests through one shared
+            # aiohttp session. Override only this call's total timeout.
+            provider = copy.copy(provider)
+            provider.client = SimpleNamespace(
+                closed=False,
+                post=partial(session.post, timeout=float(self.config["model_timeout"])),
+            )
+
+        async def run() -> list[float]:
+            rows = await provider.rerank(query, documents, top_n=len(documents))
+            scores = [math.nan] * len(documents)
+            for row in rows:
+                if isinstance(row, Mapping):
+                    idx, score = row["index"], row["relevance_score"]
+                else:
+                    idx, score = row.index, row.relevance_score
+                if (
+                    type(idx) is not int
+                    or not 0 <= idx < len(scores)
+                    or type(score) not in (int, float)
+                    or not math.isfinite(score)
+                    or math.isfinite(scores[idx])
+                ):
+                    raise ValueError("Invalid reranker response")
+                scores[idx] = float(score)
+            if not all(map(math.isfinite, scores)):
+                raise ValueError("Incomplete reranker response")
+            return scores
+
+        return await self._call(
+            "rerank",
+            persona_id,
+            model or pid,
+            count_tokens(query) + sum(map(count_tokens, documents)),
+            run,
+            lab=lab,
+            provider_id=pid,
+        )

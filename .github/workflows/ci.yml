@@ -1,0 +1,128 @@
+name: YunJian checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: '1'
+  TZ: Asia/Shanghai
+
+jobs:
+  core:
+    name: Core ${{ matrix.os }} Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.12', '3.13', '3.14']
+        include:
+          - os: ubuntu-24.04-arm
+            python: '3.12'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install and test without an inference runtime
+        shell: bash
+        run: |
+          uv venv
+          uv pip install -r requirements.txt 'pytest>=8.4' 'pytest-asyncio>=1.1' ruff==0.15.22
+          uv run --no-project ruff format --check .
+          uv run --no-project ruff check .
+          uv run --no-project python -m pytest -q
+          uv run --no-project python benchmarks/evaluate.py
+          uv run --no-project python benchmarks/evaluate.py --holdout
+          git archive --format=zip --prefix=astrbot_plugin_yunjian_memory-main/ HEAD -o export.zip
+          uv run --no-project python scripts/package.py --source --check-export export.zip
+
+  host:
+    name: AstrBot ${{ matrix.ref }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            ref: v4.30.5
+            browser: true
+          - os: windows-latest
+            ref: v4.30.5
+            browser: false
+          - os: ubuntu-latest
+            ref: stable
+            browser: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Choose the latest published stable host
+        if: matrix.ref == 'stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/AstrBotDevs/AstrBot/releases/latest --jq '.tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "STABLE=$tag" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+        with:
+          repository: AstrBotDevs/AstrBot
+          ref: ${{ env.STABLE || matrix.ref }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          path: data/plugins/astrbot_plugin_yunjian_memory
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: '3.12'
+      - name: Install the host and plugin requirements
+        run: |
+          uv sync --no-dev --no-install-project
+          uv pip install -r data/plugins/astrbot_plugin_yunjian_memory/requirements.txt
+      - uses: pnpm/action-setup@v6.1.1
+        if: matrix.browser
+        with:
+          version: 12.16.1
+      - uses: actions/setup-node@v7
+        if: matrix.browser
+        with:
+          node-version: '24'
+      - name: Test the UI with the official bridge
+        if: matrix.browser
+        working-directory: data/plugins/astrbot_plugin_yunjian_memory/frontend
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          git diff --exit-code -- ../views/dashboard
+          pnpm exec playwright install --with-deps chromium
+          pnpm test
+      - name: Install Python browser runner
+        if: matrix.browser
+        run: |
+          uv pip install playwright
+          uv run --no-sync python -m playwright install chromium
+      - name: Check types and exercise the packaged plugin
+        working-directory: data/plugins/astrbot_plugin_yunjian_memory
+        env:
+          BROWSER: ${{ matrix.browser }}
+        run: |
+          python_path="$(uv run --no-sync python -c 'import sys; print(sys.executable)')"
+          uvx pyright -p pyrightconfig.json --pythonpath "$python_path"
+          uv run --no-sync python scripts/package.py
+          flags=()
+          if [[ "$BROWSER" = true ]]; then flags+=(--browser); fi
+          uv run --no-sync python tests/integration/host_runner.py --archive dist/astrbot_plugin_yunjian_memory-*.zip "${flags[@]}"

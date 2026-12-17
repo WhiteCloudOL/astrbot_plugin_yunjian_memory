@@ -1,0 +1,137 @@
+"""Ordered, transactional schema upgrades for authoritative local data."""
+
+import sqlite3
+
+VERSION = 2
+ORIGIN = """
+    platform_id TEXT NOT NULL, adapter_id TEXT NOT NULL, bot_id TEXT NOT NULL,
+    persona_id TEXT NOT NULL, user_id TEXT NOT NULL, group_id TEXT NOT NULL DEFAULT '',
+    conversation_id TEXT NOT NULL DEFAULT '', source_session_id TEXT NOT NULL DEFAULT '',
+    owner_id TEXT NOT NULL
+"""
+BASE = f"""
+CREATE TABLE memories(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid TEXT NOT NULL UNIQUE, family TEXT NOT NULL, {ORIGIN},
+    scope TEXT NOT NULL, visibility TEXT NOT NULL, audience TEXT NOT NULL,
+    text TEXT NOT NULL, kind TEXT NOT NULL, subject TEXT NOT NULL DEFAULT 'self',
+    attribute TEXT NOT NULL DEFAULT '', value TEXT NOT NULL DEFAULT '',
+    polarity INTEGER NOT NULL DEFAULT 1 CHECK(polarity IN (-1,1)),
+    plan_status TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'active',
+    pinned INTEGER NOT NULL DEFAULT 0, importance REAL NOT NULL CHECK(importance BETWEEN 0 AND 1),
+    confidence REAL NOT NULL CHECK(confidence BETWEEN 0 AND 1),
+    event_at REAL NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    valid_from REAL NOT NULL, valid_to REAL,
+    reinforced_at REAL NOT NULL, stability REAL NOT NULL DEFAULT 1,
+    reinforcements INTEGER NOT NULL DEFAULT 0, last_round TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL, supersedes INTEGER REFERENCES memories(id) ON DELETE SET NULL,
+    revision INTEGER NOT NULL DEFAULT 1, dedup_key TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '', recalled_at REAL,
+    manual_archive INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX memory_access ON memories(audience, state, event_at DESC);
+CREATE INDEX memory_slot ON memories(audience, owner_id, subject, attribute, valid_from DESC);
+CREATE INDEX memory_hash ON memories(audience, owner_id, dedup_key, valid_from DESC);
+CREATE INDEX memory_family ON memories(family, valid_from DESC);
+CREATE INDEX memory_owner ON memories(owner_id, persona_id, updated_at DESC);
+CREATE INDEX memory_user ON memories(user_id, updated_at DESC);
+CREATE INDEX memory_bot ON memories(platform_id,adapter_id,bot_id,persona_id,scope);
+CREATE INDEX memory_persona ON memories(persona_id, updated_at DESC);
+CREATE INDEX memory_thread ON memories(source_session_id,conversation_id);
+CREATE INDEX memory_updated ON memories(updated_at DESC);
+CREATE INDEX memory_created ON memories(created_at DESC);
+CREATE INDEX memory_state ON memories(state, updated_at DESC);
+CREATE INDEX memory_plan ON memories(audience,plan_status,event_at DESC);
+CREATE INDEX memory_expiry ON memories(valid_to) WHERE valid_to IS NOT NULL;
+CREATE TABLE entities(
+    memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    name TEXT NOT NULL, kind TEXT NOT NULL, relation TEXT NOT NULL,
+    PRIMARY KEY(memory_id, name, kind, relation)
+);
+CREATE INDEX entity_lookup ON entities(name, memory_id);
+CREATE TABLE connections(
+    first_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    second_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    reason TEXT NOT NULL, PRIMARY KEY(first_id,second_id)
+);
+CREATE INDEX related_reverse ON connections(second_id);
+CREATE INDEX memory_prior ON memories(supersedes);
+CREATE TABLE jobs(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, thread TEXT NOT NULL DEFAULT '',
+    state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL, updated_at REAL NOT NULL, ready_at REAL NOT NULL,
+    error TEXT NOT NULL DEFAULT '', ticket TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX jobs_available ON jobs(state,ready_at);
+CREATE INDEX jobs_thread ON jobs(thread,state);
+CREATE TABLE evidence(
+    id INTEGER PRIMARY KEY AUTOINCREMENT, uid TEXT NOT NULL UNIQUE, {ORIGIN},
+    message_id TEXT NOT NULL, text TEXT NOT NULL, sender TEXT NOT NULL, at REAL NOT NULL,
+    role TEXT NOT NULL, reply_to TEXT NOT NULL DEFAULT '', thread TEXT NOT NULL,
+    job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    processed INTEGER NOT NULL DEFAULT 0, provider TEXT NOT NULL DEFAULT '',
+    UNIQUE(thread,message_id,role)
+);
+CREATE INDEX evidence_queue ON evidence(thread,processed,job_id,at);
+CREATE INDEX evidence_owner ON evidence(owner_id,persona_id,at);
+CREATE INDEX evidence_job ON evidence(job_id);
+CREATE INDEX evidence_age ON evidence(at);
+CREATE TABLE memory_evidence(
+    memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+    evidence_id INTEGER NOT NULL REFERENCES evidence(id) ON DELETE CASCADE,
+    PRIMARY KEY(memory_id,evidence_id)
+);
+CREATE TABLE profiles(
+    owner_id TEXT NOT NULL, persona_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT '',
+    aliases TEXT NOT NULL DEFAULT '[]', binding TEXT NOT NULL DEFAULT '',
+    platform_id TEXT NOT NULL, adapter_id TEXT NOT NULL, bot_id TEXT NOT NULL, user_id TEXT NOT NULL,
+    PRIMARY KEY(owner_id, persona_id)
+);
+CREATE INDEX profile_binding ON profiles(binding,persona_id);
+CREATE TABLE pauses(owner_id TEXT PRIMARY KEY, at REAL NOT NULL);
+CREATE TABLE erasures(kind TEXT NOT NULL, key TEXT NOT NULL, at REAL NOT NULL,
+    PRIMARY KEY(kind,key));
+"""
+OPERATIONS = """
+CREATE TABLE buffers(thread TEXT PRIMARY KEY, ready_at REAL NOT NULL);
+CREATE INDEX buffers_ready ON buffers(ready_at);
+CREATE TABLE usage(
+    id INTEGER PRIMARY KEY, at REAL NOT NULL, persona_id TEXT NOT NULL, task TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '', input INTEGER NOT NULL DEFAULT 0,
+    output INTEGER NOT NULL DEFAULT 0, estimated_input INTEGER NOT NULL DEFAULT 0,
+    estimated_output INTEGER NOT NULL DEFAULT 0, injected INTEGER NOT NULL DEFAULT 0,
+    cache_read INTEGER, cache_miss INTEGER, cache_hits INTEGER NOT NULL DEFAULT 0,
+    cache_checks INTEGER NOT NULL DEFAULT 0, elapsed_ms REAL NOT NULL DEFAULT 0,
+    success INTEGER NOT NULL DEFAULT 1, degraded INTEGER NOT NULL DEFAULT 0,
+    calls INTEGER NOT NULL DEFAULT 0, hits INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX usage_time ON usage(at);
+CREATE INDEX usage_task ON usage(task, at);
+CREATE TABLE quotas(day TEXT PRIMARY KEY, calls INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE maintenance(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE decisions(
+    token TEXT PRIMARY KEY, owner_id TEXT NOT NULL, thread TEXT NOT NULL,
+    action TEXT NOT NULL, targets TEXT NOT NULL, expires REAL NOT NULL
+);
+CREATE INDEX decision_owner ON decisions(owner_id);
+CREATE TABLE activity_days(
+    owner_id TEXT NOT NULL, persona_id TEXT NOT NULL, day TEXT NOT NULL, count INTEGER NOT NULL,
+    last_at REAL NOT NULL, PRIMARY KEY(owner_id,persona_id,day)
+);
+"""
+
+
+def migrate(conn: sqlite3.Connection, previous: int) -> None:
+    """Apply missing steps inside the caller's transaction.
+
+    Args:
+        conn: An exclusive writer, with foreign keys enabled.
+        previous: Last committed schema revision.
+    """
+    for number, script in enumerate((BASE, OPERATIONS), 1):
+        if previous >= number:
+            continue
+        for sql in script.split(";"):
+            if sql.strip():
+                conn.execute(sql)
+        conn.execute(f"PRAGMA user_version={number}")

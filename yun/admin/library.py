@@ -1,0 +1,390 @@
+"""Dashboard library queries and atomic, version-checked mutations."""
+
+import hashlib
+import json
+import sqlite3
+import time
+import uuid
+from dataclasses import replace
+
+from ..access import IDENTITY, Access, Identity
+from ..recall import match_text
+from ..records import (
+    Config,
+    Row,
+    checked,
+    erase,
+    erase_staged,
+    present,
+    remember,
+    require_room,
+    rescope,
+    source,
+    stage_erasure,
+)
+from ..write import Draft, clean, local_extract
+from . import forms as f
+
+
+def listing(
+    conn: sqlite3.Connection,
+    access: Access,
+    request: f.Filters,
+    config: Config,
+    *,
+    fts: bool,
+    semantic_ids: list[int] | None = None,
+) -> Row:
+    """Apply scope and metadata filters to either ranked IDs or a local term search."""
+    clause, args = access.sql()
+    conditions = [clause]
+    for key in (*IDENTITY, "kind", "state", "scope", "visibility"):
+        if value := getattr(request, key):
+            conditions.append(f"m.{key}=?")
+            args.append(value)
+    for value, expr in (
+        (request.start, "event_at>=?"),
+        (request.end, "event_at<?"),
+        (request.pinned, "pinned=?"),
+        (request.min_importance or None, "importance>=?"),
+    ):
+        if value is not None:
+            conditions.append("m." + expr)
+            args.append(value)
+    for ids in (request.ids, semantic_ids):
+        if ids is not None:
+            conditions.append(f"m.id IN ({','.join('?' for _ in ids) or 'NULL'})")
+            args.extend(ids)
+    if request.q and semantic_ids is None:
+        match, params = match_text(request.q, fts)
+        conditions.append(match)
+        args.extend(params)
+    where = " AND ".join(conditions)
+    total = conn.execute(
+        f"SELECT count(*) FROM memories m WHERE {where}", args
+    ).fetchone()[0]
+    order = f"m.{request.sort} {request.order},m.id {request.order}"
+    if semantic_ids:
+        order = (
+            "CASE m.id "
+            + " ".join(f"WHEN ? THEN {i}" for i in range(len(semantic_ids)))
+            + " END"
+        )
+        args.extend(semantic_ids)
+    rows = conn.execute(
+        f"SELECT m.* FROM memories m WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
+        [*args, request.size, (request.page - 1) * request.size],
+    )
+    now = time.time()
+    items = [present(r, config, now) for r in rows if access.allows(r)]
+    return {"items": items, "total": total, "size": request.size, "page": request.page}
+
+
+def detail(conn: sqlite3.Connection, access: Access, mid: int, config: Config) -> Row:
+    """Collect linked records and separately authorized raw evidence for one drawer."""
+    record = checked(conn, access, mid)
+    clause, args = access.sql()
+    versions = [
+        present(r, config)
+        for r in conn.execute(
+            f"SELECT m.* FROM memories m WHERE {clause} AND m.family=? AND m.id<>? "
+            "ORDER BY m.valid_from DESC,m.id DESC LIMIT 80",
+            [*args, record["family"], mid],
+        )
+        if access.allows(r)
+    ]
+    entities = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT name,kind,relation FROM entities WHERE memory_id=? ORDER BY kind,name",
+            (mid,),
+        )
+    ]
+    refs = []
+    if access.allows_raw(record):
+        raw, params = access.raw_sql("e")
+        refs = [
+            {
+                k: r[k]
+                for k in (
+                    "id",
+                    "message_id",
+                    "text",
+                    "sender",
+                    "at",
+                    "role",
+                    "reply_to",
+                    "source_session_id",
+                )
+            }
+            for r in conn.execute(
+                f"SELECT e.* FROM memory_evidence a JOIN evidence e ON e.id=a.evidence_id "
+                f"WHERE a.memory_id=? AND {raw} ORDER BY e.at DESC LIMIT 30",
+                [mid, *params],
+            )
+            if access.allows_raw(r)
+        ]
+    related = [
+        present(r, config)
+        for r in conn.execute(
+            "WITH neighbors(id) AS (SELECT second_id FROM connections WHERE first_id=? "
+            "UNION SELECT first_id FROM connections WHERE second_id=? "
+            "UNION SELECT b.memory_id FROM entities a JOIN entities b ON a.name=b.name AND a.kind=b.kind "
+            "WHERE a.memory_id=? LIMIT 100) "
+            f"SELECT m.* FROM memories m JOIN neighbors n ON n.id=m.id WHERE {clause} "
+            "AND m.family<>? AND m.owner_id=? AND m.persona_id=? ORDER BY updated_at DESC LIMIT 12",
+            [
+                mid,
+                mid,
+                mid,
+                *args,
+                record["family"],
+                record["owner_id"],
+                record["persona_id"],
+            ],
+        )
+        if access.allows(r)
+    ]
+    return {
+        "memory": present(record, config),
+        "versions": versions,
+        "related": related,
+        "reason": record["reason"],
+        "entities": entities,
+        "evidence": refs,
+    }
+
+
+def save(
+    conn: sqlite3.Connection,
+    access: Access,
+    item: f.Save,
+    config: Config,
+    *,
+    importing: bool = False,
+) -> Row:
+    """Create an authored note or a new version, preserving real source attribution."""
+    if not access.admin or not access.valid:
+        raise PermissionError
+    require_room(conn, config)
+    who = item.identity.identity_value()
+    old = checked(conn, access, item.id) if item.id else None
+    if old and (old["revision"] != item.revision or Identity.from_row(old) != who):
+        raise ValueError("来源身份或记录版本已变化，请刷新详情")
+    if (
+        item.scope not in ("session", "persona_user")
+        or (old and old["scope"] != item.scope)
+    ) and not item.confirm:
+        raise ValueError("调整共享范围前需要确认")
+    if who.source_session_id in config["isolated_sessions"] and item.scope != "session":
+        raise ValueError("该来源会话已强制隔离")
+    if old and old["scope"] != item.scope:
+        # An edited text may be shared deliberately. Never widen the old version.
+        rescope(
+            conn,
+            old,
+            "session" if old["scope"] == "session" else "persona_user",
+            config,
+        )
+    now = time.time()
+    msg = source(
+        conn, who, uuid.uuid4().hex, item.text, now, role="manual", processed=True
+    )
+    if msg is None:
+        raise ValueError("无法保存正文，请检查是否有敏感信息")
+    known = local_extract([replace(msg, role="user")])
+    base = (
+        known[0]
+        if len(known) == 1 and known[0].kind != "summary"
+        else Draft(item.text, item.kind, (msg.id,))
+    )
+    tags = []
+    for node in item.entities:
+        if not clean(node.name) or (node.relation and not clean(node.relation)):
+            raise ValueError("实体名称或关系包含不支持的内容")
+        tags.append((node.name.strip(), node.kind, node.relation.strip()))
+    draft = replace(
+        base,
+        text=item.text,
+        kind=item.kind,
+        evidence_ids=(msg.id,),
+        valid_from=now,
+        valid_to=None,
+        importance=item.importance,
+        pinned=item.pinned,
+        confidence=1.0,
+        event_at=item.event_at or now,
+        plan_status=(item.plan_status or "unknown") if item.kind == "plan" else "",
+        entities=tuple(tags) if "entities" in item.model_fields_set else base.entities,
+    )
+    mid = remember(
+        conn,
+        who,
+        draft,
+        config,
+        scope=item.scope,
+        now=now,
+        previous=old,
+        source_kind="import" if importing else "admin",
+    )
+    return {"memory": present(checked(conn, access, mid), config)}
+
+
+def load_items(
+    conn: sqlite3.Connection, access: Access, data: f.Import, config: Config
+) -> Row:
+    """Import at most 100 current authored records through the ordinary write policy."""
+    if not data.confirm:
+        raise ValueError("导入前需要确认")
+    for portable in data.items:
+        if portable.state not in {"active", "fading", "dormant"}:
+            raise ValueError("导入只接受当前有效且未归档的记录")
+        payload = portable.model_dump()
+        identity = f.Origin(**{k: payload.pop(k) for k in IDENTITY})
+        payload.pop("state")
+        item = f.Save(identity=identity, confirm=True, **payload)
+        save(conn, access, item, config, importing=True)
+    return {"count": len(data.items)}
+
+
+def _merge(
+    conn: sqlite3.Connection, access: Access, rows: list[Row], text: str, config: Config
+) -> None:
+    first = rows[0]
+    if len(rows) < 2 or any(
+        row["audience"] != first["audience"]
+        or row["owner_id"] != first["owner_id"]
+        or Identity.from_row(row).principal != Identity.from_row(first).principal
+        or row["state"] in ("expired", "superseded")
+        for row in rows
+    ):
+        raise ValueError("合并需要至少两条同身份、同范围的当前记录")
+    item = f.Save(
+        identity=f.Origin(**{key: first[key] for key in IDENTITY}),
+        text=text,
+        kind=first["kind"],
+        scope=first["scope"],
+        id=first["id"],
+        revision=first["revision"],
+        importance=max(r["importance"] for r in rows),
+        pinned=any(r["pinned"] for r in rows),
+        plan_status=first["plan_status"],
+        event_at=first["event_at"],
+        confirm=True,
+    )
+    new = save(conn, access, item, config)["memory"]["id"]
+    now = time.time()
+    for record in rows:
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_evidence SELECT ?,evidence_id FROM memory_evidence "
+            "WHERE memory_id=?",
+            (new, record["id"]),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO entities SELECT ?,name,kind,relation FROM entities WHERE memory_id=?",
+            (new, record["id"]),
+        )
+        if record["id"] != first["id"]:
+            conn.execute(
+                "UPDATE memories SET family=? WHERE family=?",
+                (first["family"], record["family"]),
+            )
+            conn.execute(
+                "UPDATE memories SET state='superseded',valid_to=?,updated_at=?,revision=revision+1 WHERE id=?",
+                (now, now, record["id"]),
+            )
+
+
+def batch(
+    conn: sqlite3.Connection, access: Access, data: f.Batch, config: Config
+) -> Row:
+    """Check every target before applying the first mutation of a batch."""
+    if not access.admin or not access.valid:
+        raise PermissionError
+    if data.action in ("scope", "merge", "delete") and not data.confirm:
+        raise ValueError("该操作需要明确确认")
+    ids = list(dict.fromkeys(data.ids))
+    rows = [checked(conn, access, i) for i in ids]
+    now = time.time()
+    if data.action == "delete":
+        erase(conn, ids)
+    elif data.action == "merge" and data.text:
+        _merge(conn, access, rows, data.text, config)
+    else:
+        for row in rows:
+            if row["state"] in {"superseded", "expired"}:
+                raise ValueError("不能修改已失效的历史版本")
+            match data.action:
+                case "scope" if data.scope:
+                    rescope(conn, row, data.scope, config)
+                    continue
+                case "importance" if data.importance is not None:
+                    fields, params = "importance=?", [data.importance]
+                case "pin" | "unpin":
+                    fields, params = "pinned=?", [int(data.action == "pin")]
+                case "archive":
+                    fields, params = "state='archived',manual_archive=1", []
+                case "restore":
+                    if (
+                        row["state"] != "archived"
+                        and present(row, config, now)["state"] != "archived"
+                    ):
+                        raise ValueError("仅能恢复归档的记忆")
+                    fields, params = (
+                        "state='active',manual_archive=0,reinforced_at=?",
+                        [now],
+                    )
+                case _:
+                    raise ValueError("缺少操作参数")
+            conn.execute(
+                f"UPDATE memories SET {fields},updated_at=?,revision=revision+1 WHERE id=?",
+                [*params, now, row["id"]],
+            )
+    return {"count": len(ids)}
+
+
+def purge(conn: sqlite3.Connection, access: Access, data: f.Purge) -> Row:
+    """Preview and recheck an exact destructive scope, including unprocessed evidence."""
+    if not access.admin or not access.valid:
+        raise PermissionError
+    if not any((data.user_id, data.persona_id, data.source_session_id)):
+        raise ValueError("请至少指定用户、人格或来源会话")
+    keys = [k for k in IDENTITY if getattr(data, k)]
+    clause = " AND ".join(k + "=?" for k in keys)
+    args = [getattr(data, k) for k in keys]
+    stage_erasure(
+        conn,
+        (r[0] for r in conn.execute(f"SELECT id FROM memories WHERE {clause}", args)),
+        (r[0] for r in conn.execute(f"SELECT id FROM evidence WHERE {clause}", args)),
+    )
+    if not any((data.group_id, data.conversation_id, data.source_session_id)):
+        conn.execute(
+            "INSERT OR IGNORE INTO wipe_profiles SELECT owner_id,persona_id "
+            f"FROM profiles WHERE {clause}",
+            args,
+        )
+    fingerprint = hashlib.sha256(json.dumps([keys, args]).encode())
+    report: Row = {}
+    for key, sql in (
+        ("count", "SELECT uid,revision FROM memories WHERE id IN wipe ORDER BY id"),
+        (
+            "evidence_count",
+            "SELECT uid FROM evidence WHERE id IN fragments ORDER BY id",
+        ),
+        (
+            "profile_count",
+            "SELECT * FROM profiles WHERE (owner_id,persona_id) IN wipe_profiles "
+            "ORDER BY owner_id,persona_id",
+        ),
+    ):
+        report[key] = 0
+        fingerprint.update(key.encode())
+        for row in conn.execute(sql):
+            report[key] += 1
+            fingerprint.update(json.dumps(tuple(row)).encode())
+    report["snapshot"] = fingerprint.hexdigest()
+    if data.confirm:
+        if any(getattr(data, key) != v for key, v in report.items()):
+            raise ValueError("待删除内容已变化，请重新预览")
+        erase_staged(conn)
+    return report

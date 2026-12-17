@@ -1,0 +1,38 @@
+{
+  "astrbot": "4.30.5",
+  "python": "3.12.16",
+  "os": "Windows AMD64",
+  "network": false,
+  "records": 1,
+  "samples_per_case": 100,
+  "warmup": 5,
+  "scenarios": {
+    "chat": {
+      "text": "晚安",
+      "calls": 0,
+      "p50_ms": 2.982,
+      "p95_ms": 3.517,
+      "p99_ms": 3.724,
+      "mean_injection_bytes": 0.0,
+      "search_tool_schema_bytes": 267
+    },
+    "unrelated": {
+      "text": "跟我讲个笑话吧",
+      "calls": 0,
+      "p50_ms": 3.052,
+      "p95_ms": 3.573,
+      "p99_ms": 3.825,
+      "mean_injection_bytes": 0.0,
+      "search_tool_schema_bytes": 267
+    },
+    "recall": {
+      "text": "我喜欢喝什么？",
+      "calls": 0,
+      "p50_ms": 4.55,
+      "p95_ms": 5.561,
+      "p99_ms": 6.505,
+      "mean_injection_bytes": 85.0,
+      "search_tool_schema_bytes": 267
+    }
+  }
+}

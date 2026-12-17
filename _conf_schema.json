@@ -1,0 +1,671 @@
+{
+  "extract_provider": {
+    "description": "记忆提取模型",
+    "type": "string",
+    "default": "",
+    "hint": "留空时使用消息所选的对话模型。无可用模型时使用本地规则。",
+    "_special": "select_provider"
+  },
+  "embedding_provider": {
+    "description": "向量模型",
+    "type": "string",
+    "default": "",
+    "hint": "可留空。未配置时使用本地全文、事实和关系检索。",
+    "_special": "select_provider_embedding"
+  },
+  "rerank_provider": {
+    "description": "重排序模型",
+    "type": "string",
+    "default": "",
+    "hint": "仅在启用重排序且候选需要区分时调用。",
+    "_special": "select_provider_rerank"
+  },
+  "deep_provider": {
+    "description": "深度回忆模型",
+    "type": "string",
+    "default": "",
+    "hint": "仅启用深度校验时使用，留空复用提取模型。",
+    "_special": "select_provider",
+    "_advanced": true
+  },
+  "capture": {
+    "type": "object",
+    "description": "记忆采集",
+    "collapsed": true,
+    "items": {
+      "auto_capture": {
+        "description": "自动采集",
+        "type": "bool",
+        "default": true,
+        "hint": "仅处理触发模型请求的本人消息，可用 /云笺 暂停 逐人关闭。"
+      },
+      "use_llm": {
+        "description": "批量使用提取模型",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后仍可本地提取和手动记住。"
+      },
+      "image_captions": {
+        "description": "利用已有图片描述",
+        "type": "bool",
+        "default": true,
+        "hint": "仅处理宿主已提供的文字说明，不保存图片。"
+      },
+      "batch_messages": {
+        "description": "每批有效消息数",
+        "type": "int",
+        "default": 8,
+        "hint": "单人单会话独立计数。",
+        "slider": {
+          "min": 2,
+          "max": 32,
+          "step": 1
+        }
+      },
+      "batch_chars": {
+        "description": "按累计字数提前整理",
+        "type": "int",
+        "default": 1800,
+        "slider": {
+          "min": 200,
+          "max": 8000,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "idle_seconds": {
+        "description": "空闲后整理（秒）",
+        "type": "int",
+        "default": 900,
+        "slider": {
+          "min": 30,
+          "max": 86400,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "auto_summary": {
+        "description": "保存有依据的情景摘要",
+        "type": "bool",
+        "default": true,
+        "hint": "不递归压缩旧摘要。",
+        "_advanced": true
+      }
+    }
+  },
+  "privacy": {
+    "type": "object",
+    "description": "记忆范围与隐私",
+    "collapsed": true,
+    "items": {
+      "default_scope": {
+        "description": "默认私人范围",
+        "type": "string",
+        "default": "persona_user",
+        "hint": "persona_user 同人格跨会话，session 限当前会话，user 允许同一用户跨人格。",
+        "options": [
+          "persona_user",
+          "session",
+          "user"
+        ]
+      },
+      "group_recall": {
+        "description": "读取本群公共记忆",
+        "type": "bool",
+        "default": true,
+        "hint": "只读明确设为群聊可见的内容。"
+      },
+      "cross_groups": {
+        "description": "人格公共记忆跨群",
+        "type": "bool",
+        "default": false,
+        "hint": "允许当前人格对其他群公开的 persona 记录跨群使用。",
+        "_advanced": true
+      },
+      "group_to_private": {
+        "description": "私聊回忆自己的群发言",
+        "type": "bool",
+        "default": false,
+        "hint": "私聊可回忆本人在群中留下的同人格事实，不包含群原文。",
+        "_advanced": true
+      },
+      "private_to_group": {
+        "description": "允许定向共享到群",
+        "type": "bool",
+        "default": false,
+        "hint": "同时要求设为 custom 且命中精确授权规则。",
+        "_advanced": true
+      },
+      "shared_bots": {
+        "description": "共享的机器人实例",
+        "type": "list",
+        "default": [],
+        "hint": "每行填一个 JSON 数组 [平台类型,适配器实例,机器人]。仅限同平台类型、同用户、同人格的指定机器人私聊。",
+        "_advanced": true
+      },
+      "custom_rules": {
+        "description": "自定义共享规则",
+        "type": "list",
+        "default": [],
+        "hint": "每项为 JSON 对象，from 和 to 各含平台类型、适配器实例、机器人、人格、用户、群六个字符串的数组。仅匹配 custom 记录。",
+        "_advanced": true
+      },
+      "isolated_sessions": {
+        "description": "强制隔离会话",
+        "type": "list",
+        "default": [],
+        "hint": "每项为完整来源会话标识 UMO，不参与其他共享。"
+      },
+      "allow_users": {
+        "description": "允许的用户",
+        "type": "list",
+        "default": [],
+        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先。",
+        "_advanced": true
+      },
+      "deny_users": {
+        "description": "排除的用户",
+        "type": "list",
+        "default": [],
+        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先。",
+        "_advanced": true
+      },
+      "allow_groups": {
+        "description": "允许的群聊",
+        "type": "list",
+        "default": [],
+        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先。",
+        "_advanced": true
+      },
+      "deny_groups": {
+        "description": "排除的群聊",
+        "type": "list",
+        "default": [],
+        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先。",
+        "_advanced": true
+      }
+    }
+  },
+  "retrieval": {
+    "type": "object",
+    "description": "召回与上下文",
+    "collapsed": true,
+    "items": {
+      "mode": {
+        "description": "检索策略",
+        "type": "string",
+        "default": "auto",
+        "hint": "auto 按意图选择。keyword 仅本地，dense 使用向量，hybrid 混合，deep 允许多视角检验。",
+        "options": [
+          "auto",
+          "keyword",
+          "dense",
+          "hybrid",
+          "deep"
+        ]
+      },
+      "max_tokens": {
+        "description": "注入 Token 上限",
+        "type": "int",
+        "default": 1200,
+        "hint": "包含临时文本与本轮工具输出。设为 0 关闭注入。",
+        "slider": {
+          "min": 0,
+          "max": 8000,
+          "step": 1
+        }
+      },
+      "retrieval_ms": {
+        "description": "本地检索预算（毫秒）",
+        "type": "int",
+        "default": 1200,
+        "hint": "仅计算本地检索与整理。在线模型另按单次模型超时计时，超时保留可用的本地结果。",
+        "slider": {
+          "min": 50,
+          "max": 10000,
+          "step": 1
+        }
+      },
+      "rerank": {
+        "description": "候选重排序",
+        "type": "bool",
+        "default": false,
+        "hint": "需要已选的重排序模型。"
+      },
+      "deep_llm": {
+        "description": "深度回忆模型校验",
+        "type": "bool",
+        "default": false,
+        "hint": "可能产生额外模型费用，默认只做本地核对。"
+      },
+      "cache_size": {
+        "description": "每级缓存上限",
+        "type": "int",
+        "default": 256,
+        "slider": {
+          "min": 1,
+          "max": 2048,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "cache_ttl": {
+        "description": "缓存有效期（秒）",
+        "type": "int",
+        "default": 90,
+        "slider": {
+          "min": 1,
+          "max": 3600,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "vector_batch": {
+        "description": "每批向量条数",
+        "type": "int",
+        "default": 16,
+        "hint": "对显存有限的本地模型可调小。",
+        "slider": {
+          "min": 1,
+          "max": 128,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "embedding_revision": {
+        "description": "向量模型修订号",
+        "type": "string",
+        "default": "",
+        "hint": "服务地址不变但模型权重替换时修改此值。",
+        "_advanced": true
+      },
+      "query_prefix": {
+        "description": "查询前缀",
+        "type": "string",
+        "default": "",
+        "hint": "仅按模型要求填写，保留末尾空格。",
+        "_advanced": true
+      },
+      "document_prefix": {
+        "description": "文档前缀",
+        "type": "string",
+        "default": "",
+        "hint": "变更将触发后台索引重建。",
+        "_advanced": true
+      }
+    }
+  },
+  "forgetting": {
+    "type": "object",
+    "description": "自然遗忘",
+    "collapsed": true,
+    "items": {
+      "half_status": {
+        "description": "短暂状态半衰期（天）",
+        "type": "float",
+        "default": 0.5,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "half_working": {
+        "description": "工作记忆半衰期（天）",
+        "type": "float",
+        "default": 1,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        }
+      },
+      "half_emotion": {
+        "description": "情绪事件半衰期（天）",
+        "type": "float",
+        "default": 14,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "half_episode": {
+        "description": "普通经历半衰期（天）",
+        "type": "float",
+        "default": 30,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        }
+      },
+      "half_preference": {
+        "description": "稳定偏好半衰期（天）",
+        "type": "float",
+        "default": 180,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        }
+      },
+      "half_relation": {
+        "description": "人物关系半衰期（天）",
+        "type": "float",
+        "default": 120,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "half_important": {
+        "description": "重要经历半衰期（天）",
+        "type": "float",
+        "default": 365,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "half_core": {
+        "description": "已解除固定的核心记忆半衰期（天）",
+        "type": "float",
+        "default": 365,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "half_fact": {
+        "description": "语义事实半衰期（天）",
+        "type": "float",
+        "default": 180,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "half_profile": {
+        "description": "人物档案半衰期（天）",
+        "type": "float",
+        "default": 365,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "half_plan": {
+        "description": "计划与约定半衰期（天）",
+        "type": "float",
+        "default": 30,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "half_summary": {
+        "description": "情景摘要半衰期（天）",
+        "type": "float",
+        "default": 60,
+        "hint": "固定记录不自然衰减。",
+        "slider": {
+          "min": 0.05,
+          "max": 3650,
+          "step": 0.05
+        },
+        "_advanced": true
+      },
+      "max_stability": {
+        "description": "最大强化倍率",
+        "type": "float",
+        "default": 8,
+        "hint": "同一轮不会重复强化。",
+        "slider": {
+          "min": 1,
+          "max": 64,
+          "step": 0.1
+        },
+        "_advanced": true
+      }
+    }
+  },
+  "tools": {
+    "type": "object",
+    "description": "Agent 工具",
+    "collapsed": true,
+    "items": {
+      "tool_search": {
+        "description": "主动回忆",
+        "type": "bool",
+        "default": true,
+        "hint": "使用当前用户与人格的权限。"
+      },
+      "tool_remember": {
+        "description": "按明确要求记住",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭，授权后仍核验原始请求。"
+      },
+      "tool_update": {
+        "description": "按明确要求修订",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭，授权后仍核验原始请求。"
+      },
+      "tool_evidence": {
+        "description": "读取本人来源片段",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭，授权后仍核验原始请求。"
+      },
+      "tool_calls": {
+        "description": "每轮工具次数",
+        "type": "int",
+        "default": 3,
+        "hint": "重复查询会被拦截。",
+        "slider": {
+          "min": 1,
+          "max": 8,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "tool_tokens": {
+        "description": "每轮工具输出 Token 上限",
+        "type": "int",
+        "default": 500,
+        "hint": "同时受注入预算限制。",
+        "slider": {
+          "min": 30,
+          "max": 2000,
+          "step": 1
+        },
+        "_advanced": true
+      }
+    }
+  },
+  "limits": {
+    "type": "object",
+    "description": "模型与资源预算",
+    "collapsed": true,
+    "items": {
+      "daily_calls": {
+        "description": "每日额外模型调用上限",
+        "type": "int",
+        "default": 0,
+        "hint": "0 表示不限，包含后台向量建库和实验室真实调用。",
+        "slider": {
+          "min": 0,
+          "max": 1000000,
+          "step": 1
+        }
+      },
+      "model_timeout": {
+        "description": "单次模型超时（秒）",
+        "type": "int",
+        "default": 60,
+        "hint": "每次向量、重排序、提取和深度校验各自的最长等待时间，30–300 秒。切换预设保留此值。上游服务可能提前断开。",
+        "slider": {
+          "min": 30,
+          "max": 300,
+          "step": 1
+        }
+      },
+      "model_concurrency": {
+        "description": "模型并发上限",
+        "type": "int",
+        "default": 2,
+        "slider": {
+          "min": 1,
+          "max": 8,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "storage_mb": {
+        "description": "数据库容量上限（MiB）",
+        "type": "int",
+        "default": 2048,
+        "hint": "接近上限停止新采集，保留清理空间。",
+        "slider": {
+          "min": 32,
+          "max": 65536,
+          "step": 1
+        }
+      },
+      "queue_limit": {
+        "description": "等待任务上限",
+        "type": "int",
+        "default": 1000,
+        "slider": {
+          "min": 10,
+          "max": 10000,
+          "step": 1
+        },
+        "_advanced": true
+      }
+    }
+  },
+  "retention": {
+    "type": "object",
+    "description": "数据保留与备份",
+    "collapsed": true,
+    "items": {
+      "evidence_days": {
+        "description": "原文保留天数",
+        "type": "int",
+        "default": 60,
+        "hint": "清除原文不影响长期事实。",
+        "slider": {
+          "min": 1,
+          "max": 3650,
+          "step": 1
+        }
+      },
+      "evidence_limit": {
+        "description": "最多原文条数",
+        "type": "int",
+        "default": 50000,
+        "hint": "优先清理已处理的旧片段。",
+        "slider": {
+          "min": 100,
+          "max": 1000000,
+          "step": 1
+        }
+      },
+      "summary_days": {
+        "description": "摘要保留天数",
+        "type": "int",
+        "default": 180,
+        "hint": "到期移除未固定的派生摘要。",
+        "slider": {
+          "min": 7,
+          "max": 3650,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "usage_days": {
+        "description": "用量统计保留天数",
+        "type": "int",
+        "default": 30,
+        "slider": {
+          "min": 1,
+          "max": 365,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "maintenance_hours": {
+        "description": "维护间隔（小时）",
+        "type": "int",
+        "default": 6,
+        "slider": {
+          "min": 1,
+          "max": 168,
+          "step": 1
+        },
+        "_advanced": true
+      },
+      "backup_hours": {
+        "description": "自动备份间隔（小时）",
+        "type": "int",
+        "default": 24,
+        "hint": "0 关闭自动备份，备份可能含有旧内容。",
+        "slider": {
+          "min": 0,
+          "max": 720,
+          "step": 1
+        }
+      },
+      "backup_days": {
+        "description": "备份保留天数",
+        "type": "int",
+        "default": 7,
+        "slider": {
+          "min": 1,
+          "max": 365,
+          "step": 1
+        }
+      },
+      "backup_mb": {
+        "description": "备份总量（MiB）",
+        "type": "int",
+        "default": 2048,
+        "hint": "超限时先清理最旧备份。",
+        "slider": {
+          "min": 32,
+          "max": 65536,
+          "step": 1
+        },
+        "_advanced": true
+      }
+    }
+  }
+}

@@ -1,0 +1,332 @@
+"""Audience construction and the two-stage read barrier shared by all clients."""
+
+import hashlib
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, fields, replace
+from typing import Any
+
+SCOPES = frozenset(
+    {"persona_user", "user", "session", "persona", "bot", "group", "custom"}
+)
+BOUNDARY = ("platform_id", "adapter_id", "bot_id", "persona_id", "user_id", "group_id")
+IDENTITY = (*BOUNDARY, "conversation_id", "source_session_id")
+
+
+def digest(*parts: object) -> str:
+    """Hash a length-delimited structure so identifiers cannot collide on separators."""
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class Identity:
+    """A resolved host principal. Empty optional strings never act as wildcards."""
+
+    platform_id: str
+    adapter_id: str
+    bot_id: str
+    persona_id: str
+    user_id: str
+    group_id: str = ""
+    conversation_id: str = ""
+    source_session_id: str = ""
+
+    def __post_init__(self) -> None:
+        for attr in fields(self):
+            v = getattr(self, attr.name)
+            if (
+                not isinstance(v, str)
+                or len(v) > 256
+                or v.strip() != v
+                or any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in v)
+                or (attr.name in BOUNDARY[:5] and not v)
+            ):
+                raise ValueError("缺少有效的来源身份")
+        if self.persona_id in ("[%None]", "None"):
+            raise ValueError("当前会话没有有效人格")
+
+    @classmethod
+    def from_row(cls, row: Mapping[str, Any]) -> "Identity":
+        """Read only the eight identity fields from a trusted row."""
+        return cls(**{k: row[k] for k in IDENTITY})
+
+    @property
+    def owner(self) -> str:
+        """Return an account identifier local to one adapter and bot."""
+        return digest(self.platform_id, self.adapter_id, self.bot_id, self.user_id)
+
+    @property
+    def thread(self) -> str:
+        """Key a capture buffer to one actor in one conversation."""
+        return digest(*asdict(self).values())
+
+    @property
+    def principal(self) -> tuple[str, ...]:
+        """Return the stable tuple used by explicit, exact sharing rules."""
+        return tuple(getattr(self, k) for k in BOUNDARY)
+
+    def audience(self, scope: str) -> str:
+        """Build an indexable key for one grant, independently of displayed names."""
+        if scope not in SCOPES:
+            raise ValueError("未知记忆范围")
+        if scope == "group" and not self.group_id:
+            raise ValueError("群聊记忆需要来源群")
+        if scope == "session" and not (self.source_session_id and self.conversation_id):
+            raise ValueError("会话隔离需要完整的来源会话和对话标识")
+        return digest(
+            scope,
+            self.platform_id,
+            self.adapter_id,
+            self.bot_id,
+            "" if scope in {"user", "bot"} else self.persona_id,
+            "" if scope in {"persona", "group", "bot"} else self.user_id,
+            self.group_id,
+            self.source_session_id if scope == "session" else "",
+            self.conversation_id if scope == "session" else "",
+        )
+
+    def permitted(self, config: Mapping[str, Any]) -> bool:
+        """Evaluate exact deny/allow lists, with explicit denials taking precedence."""
+        return (
+            self.user_id not in config["deny_users"]
+            and (not config["allow_users"] or self.user_id in config["allow_users"])
+            and (
+                not self.group_id
+                or (
+                    self.group_id not in config["deny_groups"]
+                    and (
+                        not config["allow_groups"]
+                        or self.group_id in config["allow_groups"]
+                    )
+                )
+            )
+        )
+
+
+def visibility(scope: str) -> str:
+    """Translate a scope into the corresponding disclosure label."""
+    return {
+        "group": "group",
+        "custom": "custom",
+        "bot": "public",
+        "persona": "public",
+    }.get(scope, "private")
+
+
+class Access:
+    """A policy snapshot with an epoch guard for revocation during model calls."""
+
+    def __init__(
+        self,
+        identity: Identity,
+        config: Mapping[str, Any],
+        *,
+        linked: Sequence[Identity] = (),
+        admin: bool = False,
+        epoch: int = 0,
+        current: Callable[[], int] | None = None,
+        paused: bool = False,
+    ) -> None:
+        self.identity, self.admin = identity, admin
+        self._epoch, self._current = epoch, current
+        self._config = config
+        self._enabled = not paused and (admin or identity.permitted(config))
+        self._isolated = identity.source_session_id in config["isolated_sessions"]
+        self._group_history = (
+            not self._isolated and not identity.group_id and config["group_to_private"]
+        )
+        self._persona_groups = (
+            not self._isolated and bool(identity.group_id) and config["cross_groups"]
+        )
+        self._audiences: set[str] = set()
+        if self._enabled and not admin:
+            if identity.conversation_id and identity.source_session_id:
+                self._audiences.add(identity.audience("session"))
+            if not self._isolated:
+                self._grants(identity, linked)
+        self.key = digest(
+            identity.thread,
+            sorted(self._audiences),
+            self._enabled,
+            epoch,
+            admin,
+            self._isolated,
+            self._group_history,
+            self._persona_groups,
+            *(
+                config[k]
+                for k in (
+                    "deny_users",
+                    "allow_users",
+                    "deny_groups",
+                    "allow_groups",
+                    "isolated_sessions",
+                )
+            ),
+        )
+
+    def _grants(self, me: Identity, linked: Sequence[Identity]) -> None:
+        for scope in ("persona_user", "user", "persona", "bot", "custom"):
+            self._audiences.add(me.audience(scope))
+        if me.group_id and self._config["group_recall"]:
+            self._audiences.add(me.audience("group"))
+        if not me.group_id:
+            bots = [tuple(json.loads(item)) for item in self._config["shared_bots"]]
+            if me.principal[:3] in bots:
+                for platform, adapter, bot in bots:
+                    if platform == me.platform_id:
+                        other = replace(me, adapter_id=adapter, bot_id=bot)
+                        self._audiences.add(other.audience("persona_user"))
+            for other in linked:
+                if (
+                    not other.group_id
+                    and other.persona_id == me.persona_id
+                    and other.permitted(self._config)
+                ):
+                    self._audiences.add(other.audience("persona_user"))
+        for rule_text in self._config["custom_rules"]:
+            rule = json.loads(rule_text)
+            if tuple(rule["to"]) == me.principal:
+                other = Identity(*rule["from"])
+                if (
+                    not other.group_id
+                    and me.group_id
+                    and not self._config["private_to_group"]
+                ):
+                    continue
+                if other.permitted(self._config):
+                    self._audiences.add(other.audience("custom"))
+
+    @property
+    def audiences(self) -> tuple[str, ...] | None:
+        """Return a safe candidate upper bound when the grant is finite."""
+        if not self.valid:
+            return ()
+        if self.admin or self._group_history or self._persona_groups:
+            return None
+        return tuple(sorted(self._audiences))
+
+    @property
+    def valid(self) -> bool:
+        """Reject stale ACL snapshots after a settings or authorization change."""
+        return self._enabled and (
+            self._current is None or self._current() == self._epoch
+        )
+
+    def sql(self, alias: str = "m") -> tuple[str, list[Any]]:
+        """Constrain retrieval to readable audiences before ranking.
+
+        Args:
+            alias: Internal SQL identifier of the memories table.
+
+        Returns:
+            A parenthesized expression and bound parameters.
+        """
+        if not alias.isidentifier():
+            raise ValueError("Invalid alias")
+        if not self.valid:
+            return "(0)", []
+        if self.admin:
+            return "(1)", []
+        a = alias + "."
+        args: list[Any] = sorted(self._audiences)
+        clauses = [f"{a}audience IN ({','.join('?' for _ in args) or 'NULL'})"]
+        me = self.identity
+        if self._group_history:
+            clauses.append(
+                f"({a}owner_id=? AND {a}persona_id=? AND {a}group_id<>'' "
+                f"AND {a}scope IN ('persona_user','group'))"
+            )
+            args += [me.owner, me.persona_id]
+        if self._persona_groups:
+            clauses.append(
+                f"({a}scope='persona' AND {a}group_id<>'' AND {a}platform_id=? "
+                f"AND {a}adapter_id=? AND {a}bot_id=? AND {a}persona_id=?)"
+            )
+            args.extend(me.principal[:4])
+        conditions = [
+            "(" + " OR ".join(clauses) + ")",
+            f"NOT EXISTS (SELECT 1 FROM pauses WHERE owner_id={a}owner_id)",
+        ]
+        for key, column, negate in (
+            ("isolated_sessions", "source_session_id", True),
+            ("deny_users", "user_id", True),
+            ("allow_users", "user_id", False),
+            ("deny_groups", "group_id", True),
+            ("allow_groups", "group_id", False),
+        ):
+            values = self._config[key]
+            if not values or (self._isolated and key == "isolated_sessions"):
+                continue
+            test = f"{a}{column} {'NOT ' if negate else ''}IN ({','.join('?' for _ in values)})"
+            conditions.append(
+                f"({a}group_id='' OR {test})" if column == "group_id" else test
+            )
+            args.extend(values)
+        return "(" + " AND ".join(conditions) + ")", args
+
+    def allows(self, row: Mapping[str, Any]) -> bool:
+        """Revalidate source identity and audience on a freshly loaded memory."""
+        if not self.valid:
+            return False
+        if self.admin:
+            return True
+        src = Identity.from_row(row)
+        scope = row["scope"]
+        if not src.permitted(self._config):
+            return False
+        if (
+            src.source_session_id in self._config["isolated_sessions"]
+            and not self._isolated
+        ):
+            return False
+        if src.audience(scope) != row["audience"] or src.owner != row["owner_id"]:
+            return False
+        if row["audience"] in self._audiences:
+            return True
+        me = self.identity
+        return bool(
+            src.group_id
+            and (
+                (
+                    self._group_history
+                    and scope in {"persona_user", "group"}
+                    and src.owner == me.owner
+                    and src.persona_id == me.persona_id
+                )
+                or (
+                    self._persona_groups
+                    and scope == "persona"
+                    and src.principal[:4] == me.principal[:4]
+                )
+            )
+        )
+
+    def raw_sql(self, alias: str = "m") -> tuple[str, list[Any]]:
+        """Restrict raw evidence even when a derived claim is shared."""
+        if not alias.isidentifier():
+            raise ValueError("Invalid alias")
+        if not self.valid or (not self.admin and self.identity.group_id):
+            return "(0)", []
+        if self.admin:
+            return "(1)", []
+        columns = IDENTITY if self._isolated else BOUNDARY
+        stmt = " AND ".join(f"{alias}.{k}=?" for k in columns)
+        args = [getattr(self.identity, k) for k in columns]
+        if not self._isolated and (excluded := self._config["isolated_sessions"]):
+            stmt += f" AND {alias}.source_session_id NOT IN ({','.join('?' for _ in excluded)})"
+            args.extend(excluded)
+        return f"({stmt})", args
+
+    def allows_raw(self, row: Mapping[str, Any]) -> bool:
+        """Keep private evidence private; group callbacks never expose source text."""
+        if not self.valid:
+            return False
+        if self.admin:
+            return True
+        src = Identity.from_row(row)
+        if self.identity.group_id or src.principal != self.identity.principal:
+            return False
+        if self._isolated:
+            return src == self.identity
+        return src.source_session_id not in self._config["isolated_sessions"]

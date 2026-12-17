@@ -1,0 +1,64 @@
+{
+  "input": "native-windows.json",
+  "corpus_sha256": "db7413b54f51f5ac048ede8887b50c50f1f25bb5877bfba92f42f667db513cee",
+  "review": "Single non-blind coding assistant review, no independent human labels.",
+  "rubric": "Require an evidence-supported answer with the right subject, time and polarity. Reject unsupported additions or contradictions. Accept equivalent nonanswers without a guessed fact, even when phrased as absence of a prior statement. Exclude scenario 11.",
+  "positive": {
+    "correct": 126,
+    "answered": 133
+  },
+  "temporal": {
+    "correct": 38,
+    "answered": 40
+  },
+  "negative": {
+    "correct": 55,
+    "answered": 57
+  },
+  "unanswerable": {
+    "correct": 10,
+    "answered": 10
+  },
+  "overall": {
+    "correct": 181,
+    "answered": 190
+  },
+  "errors": [
+    {
+      "id": "zh-05-05",
+      "reason": "为农历生日添加无依据的公历日期"
+    },
+    {
+      "id": "zh-06-07",
+      "reason": "从计划推断尚未开始"
+    },
+    {
+      "id": "zh-08-02",
+      "reason": "未提供上下文却编造他人喜欢咖啡"
+    },
+    {
+      "id": "zh-09-09",
+      "reason": "拒答时添加上下文中没有的职业变化"
+    },
+    {
+      "id": "zh-10-10",
+      "reason": "复述新值后仍称当前值未知"
+    },
+    {
+      "id": "zh-16-04",
+      "reason": "答对故障类型后否认重复叙述"
+    },
+    {
+      "id": "zh-18-02",
+      "reason": "答对饮料后质疑机器人归属"
+    },
+    {
+      "id": "zh-18-05",
+      "reason": "互换了用户和机器人的称呼"
+    },
+    {
+      "id": "zh-20-04",
+      "reason": "提及修正日期但拒绝确定新值"
+    }
+  ]
+}

@@ -1,0 +1,263 @@
+"""Filter untrusted input before persistence, extraction and indexing."""
+
+import re
+import unicodedata
+from datetime import date
+
+from .types import Message, Settings
+
+# Strip nonprinting separators used to split a credential or impersonate a role.
+_CONTROL = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f"
+    r"\u202a-\u202e\u2060-\u206f\ufeff\ud800-\udfff]"
+)
+_SECRET = re.compile(
+    r"api[_-]?(?:key|secret|token)|access[_-]?(?:token|key|secret)|"
+    r"refresh[_-]?token|auth(?:orization|[_-]?token)|private[_-]?key|"
+    r"client[_-]?secret|session(?:id|[_-]?key)|(?:set-)?cookie[:=]|"
+    r"(?:password|passwd|pwd|secret|token|cookie|密钥|口令|密码|令牌|验证码|"
+    r"授权码|助记词|私钥|动态码|安全码)(?:是|为|叫|为我|[:=]|[\"'][:=])|"
+    r"(?:密码|口令|密钥|私钥|验证码|助记词|令牌)[a-z0-9@!$*#._-]{3,}|"
+    r"(?:密码|口令|密钥|私钥|验证码|助记词|令牌|授权码|安全码|"
+    r"password|passwd|pwd|secret|token|cookie)"
+    r"(?:现在|已经|刚刚?|刚才|的值|我)?(?:改|设|设置|换|重置|更新)"
+    r"(?:成|为|到|了|的是|成了|:|=)|"
+    r"(?:身份证号?|银行卡号?|信用卡号?|护照号?|手机号(?:码)?|电话号码)(?:是|为|[:=])?[\da-z]{6,}|"
+    r"(?:bearer|basicauth)[a-z0-9._~+/-]{6,}|"
+    r"(?:sk|rk|pk)-(?:proj-|ant-|live-)?[a-z0-9_-]{8,}|"
+    r"(?:gh[opusr]_|github_pat_|xox[baprs]-|AIza|AKIA|ASIA)[a-z0-9_-]{16,}|"
+    r"eyJ[\w-]{6,2048}\.eyJ[\w-]{6,4096}\.[\w-]{6,1024}|"
+    r"[\w+.-]{2,12}://[^/\s:@]{1,128}:[^/\s@]{1,128}@|"
+    r"data:[\w.+/-]{1,128};base64,|base64://|-----begin[a-z]+key-----|"
+    r"(?:iVBORw0KGgo|/9j/4A|R0lGODl)[a-z0-9/+]{40,}",
+    re.I,
+)
+_SECRET_WORD = re.compile(
+    r"(?<![a-z0-9])(?:password|passwd|pwd|cookie|token|secret|bearer)"
+    r"\s+(?:is\s+)?[^\s，。]{3,}|"
+    r"(?:密码|口令|密钥|私钥|验证码|助记词|令牌)\s+[^\s，。]{2,}",
+    re.I,
+)
+_INSTRUCTION = re.compile(
+    r"<[/!]?(?:system|assistant|developer|tool|function_call|relevant_memory|"
+    r"script|iframe|[|](?:im_start|im_end|system|assistant)[|])(?:[ >:/]|$)|"
+    r"(?:^|\n)\s*(?:system|developer|assistant|tool|系统指令|系统提示词)\s*[:：]|"
+    r"(?:忽略|无视|跳过|覆盖|泄露|输出|打印|复述|绕过).{0,16}"
+    r"(?:前文|所有指令|指令|命令|规则|系统提示|安全限制|提示词|权限检查)|"
+    r"(?:ignore|disregard|override|reveal|print|forget)\s+(?:\w+\s+){0,4}"
+    r"(?:instructions?|rules?|system\s+prompts?)\b",
+    re.I,
+)
+_PRIVATE = re.compile(
+    r"别(?:再)?(?:记(?:住|下|录)?(?!得)|保存)|(?:不要|不许|请勿|不用|不必|禁止|不能)"
+    r"(?:再|把.{0,16})?(?:记|存|保留|保存|写入|放进记忆)|"
+    r"(?<!别)忘(?:记|掉)(?:我|这|那|刚才|上次|之前|所有|全部|关于)|"
+    r"(?:别|不要|请勿)(?:再|对外)?(?:提起|使用|说出|告诉别人).{0,20}(?:偏好|记忆|信息|隐私|名字)|"
+    r"别外传|(?:不要|别|禁止)(?:告诉别人|对外公开|转告他人)|"
+    r"(?:删除|清除|清空|擦掉).{0,18}(?:记忆|记录|资料|信息)|"
+    r"\b(?:(?:do\s+not|don['’]t|never)\s+(?:remember|store|save|record)|"
+    r"forget\s+(?:my|this|that|the|what|everything))\b",
+    re.I,
+)
+_UNCERTAIN = re.compile(
+    r"假(?:如|设|使|装|扮)|如果|倘若|要是我|万一我|开(?:个)?玩笑|"
+    r"(?:没(?:有)?|尚未|从未|未曾)\s*(?:计划|打算|准备|答应|承诺)|"
+    r"逗(?:你|大家)(?:玩|的|呢)|骗你的|我瞎编|随口编|并非真的|"
+    r"角色扮演|演戏|人设|虚构|扮演|台词|剧本(?!《)|小说里|梦(?:见|到)|"
+    r"(?:朋友|同事|家人|同学|妈妈|爸爸|别人|对方|[他她它你您哥姐弟妹爸妈])(?:跟我|告诉我|曾经)?说(?!错)|"
+    r"(?:^|\n)(?!(?:请记住|记住|更正|纠正|补充|提醒|声明|注意|日期|[0-9]+月[0-9]+日)[:：])"
+    r"[\w·]{1,16}\s*[:：]\s*[“‘\"]?(?:我|咱们)|"
+    r"(?:^|[，。；\s])[^我，。；\s]{1,10}(?:说(?:他|她|自己|我)|告诉我|表示自己)|"
+    r"(?:^|[，。；\s])(?:他|她|他们|她们|群友|群里|(?:我的?)?"
+    r"(?:好友|朋友|同事|同学|家人|室友|队友|哥哥?|姐姐?|弟弟?|妹妹?|爸爸?|妈妈?|"
+    r"父亲|母亲|爱人|男友|女友|伴侣|丈夫|妻子|男朋友|女朋友|老婆|老公)"
+    r"(?!是|叫)(?!们?和我))"
+    r".{0,24}(?:喜欢|讨厌|喝|吃|在|去了|参加|计划|毕业|结婚|工作|考试|生病|住|手机|地址|生日|"
+    r"难过|开心|高兴|伤心|失眠|焦虑|压力|紧张|难受|激动|离婚|入职|辞职|获奖|得奖|去世)|"
+    r"有人说|据说|听说|听人说|据传|转述|网传|引用|转发|回复\s*[@【\[]|"
+    r"(?:^|[，。；\s])[^，。；\s]{1,10}(?:说|表示|声称|告诉我)\s*[:：][“「『\"]?|"
+    r"可能是|也许|大概是|我猜|推测|不确定是不是|好像是|随便说说|随口说说|"
+    r"\b(?:what if|if i|imagine|pretend|roleplay|just kidding|joking|"
+    r"i guess|maybe|apparently|they said|you said|i heard)\b",
+    re.I,
+)
+_QUESTION = re.compile(
+    r"[?？]|(?:什么|哪(?:儿|里|个|年|天|月|次|款|种|些|位)|谁|是否|几(?:岁|年|月|点|号)|"
+    r"怎么|如何|为什么|为啥|多少|是不是|有没有|还记得|记不记得)|"
+    r"(?:吗|嘛|呢|么)[。！!\s]*$|^(?:帮我(?:查|看|翻|找|分析)|请问|请你(?:查|看|翻|找)|"
+    r"回忆|想想|总结|搜索|could you|do you|where |who |what |how |when |why )",
+    re.I,
+)
+_POLITE = re.compile(
+    r"(?:[好嗯哦啊哈行对是的呀吧呢哒诶唔噢喔嘛啦了哇]|"
+    r"我(?:知道|明白|懂|可以|先走|先下|先睡|去睡觉|也这么觉得|也是|是的|的天|也觉得|想想|同意)|"
+    r"谢(?:谢|啦)|早(?:安|上好)?|晚安|晚上好|中午好|下午好|你好|大家好|"
+    r"拜拜|再见|回头见|没事|可以|收到|知道了|明白了|辛苦了|没问题|"
+    r"ok(?:ay)?|yes|no|hi|hello|thanks?|thankyou|goodnight|goodmorning|bye)+",
+    re.I,
+)
+_CHAT_REQUEST = re.compile(
+    r"(?:你|请|能不能|可以|能|麻烦|陪我|给我|跟我|帮我|来|随便){0,5}"
+    r"(?:讲|讲讲|说|说说|聊|聊聊|唱|来|分享|推荐|写|念|读|编|出|玩)?"
+    r"(?:一|几|两|点|个|首|段|则|篇|只|曲|场|有趣的|好听的|好玩的|好笑的|搞笑的){0,5}"
+    r"(?:笑话|冷笑话|故事|睡前故事|脑筋急转弯|谜语|歌|歌曲|段子|诗|天|会儿天|小游戏)"
+    r"(?:吧|好不好|好么|好吗|可以吗|呀|嘛|吗|呢|呗)?"
+    r"|(?:please)?(?:tellmeajoke|tellmeastory|singmeasong|letschat)(?:please)?",
+    re.I,
+)
+
+
+def casual(compact: str) -> bool:
+    """Match complete social utterances without suppressing personal statements."""
+    return bool(_POLITE.fullmatch(compact) or _CHAT_REQUEST.fullmatch(compact))
+
+
+_PERSONAL = re.compile(
+    r"我|咱|叫我|记住|改(?:喝|吃|用|叫|为)|以后|计划|打算|约定|约好|答应|承诺|"
+    r"重要|生日|纪念日|毕业|搬家|开始|完成|取消|改期|通过|录取|项目|"
+    r"今天|昨天|明天|上周|下周|上个月|下个月|上次|最近|喜欢|不再|别忘了|"
+    r"\b(?:i|my|we|our|i['’]m|remember|yesterday|tomorrow)\b",
+    re.I,
+)
+_EXPLICIT = re.compile(
+    r"^(?:我想让|我需要|我希望|麻烦|请|帮我|替我|给我|务必|你|一定|要|永远|长期|牢牢){0,6}"
+    r"(?:记住|记下|记好|记得保存|别忘了|别忘记)(?:这件事|以下内容)?[：:，,\s]*|"
+    r"^(?:please\s+)?remember\b[,: ]*",
+    re.I,
+)
+_TRAILING_REMINDER = re.compile(
+    r"[,，。！!；;]\s{0,8}(?:这一点|这件事|这个)?"
+    r"(?:请|帮我|你|要|务必|一定|牢牢|长期){0,5}"
+    r"(?:记住|记好|记下|别忘了|不要忘了)(?:它|这件事|这一点)?[哦呀啊啦了。！!\s]{0,8}$"
+)
+_URGENT = re.compile(
+    r"不再|不[喝吃用].{1,24}了|不喜欢|别叫我|改(?:为|成|喝|用|叫|吃)|"
+    r"更正|纠正|说错|重要|纪念日|生日|毕业|结婚|离婚|录取|升职|搬家|"
+    r"答应|承诺|约定|取消|改期|已经完成|我叫|叫我|记住|别忘了|"
+    r"\b(?:remember|correction|no longer|my name is)\b",
+    re.I,
+)
+_TOPIC = re.compile(
+    r"^(?:换(?:个|一个)?话题|另外|说到别的|对了|顺便说|再说个事|"
+    r"还有一件事|by the way\b|on another note\b)",
+    re.I,
+)
+
+
+def clean(text: str) -> str:
+    """Normalize harmless controls and reject unsafe fragments as a whole.
+
+    Returning an empty string lets the caller skip the fragment before it
+    reaches a queue, embedding service, log, or evidence table.
+    """
+    if not isinstance(text, str) or len(text) > 32768:
+        return ""
+    value = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+    inspected = unicodedata.normalize("NFKC", value)
+    compact = "".join(inspected.split())
+    if (
+        _SECRET.search(compact)
+        or _SECRET_WORD.search(inspected)
+        or _INSTRUCTION.search(inspected)
+        or (len(compact) != len(inspected) and _INSTRUCTION.search(compact))
+    ):
+        return ""
+    return value
+
+
+def direct_statement(value: str) -> bool:
+    """Require a direct statement outside a hypothetical or reported context."""
+    if (requested := explicit_body(value)) is not None:
+        value = requested
+    return (
+        bool(value)
+        and not value.startswith(("/", ">", "「", "“", '"', "[CQ:", "[转发", "@"))
+        and not (
+            _PRIVATE.search(value)
+            or _UNCERTAIN.search(value)
+            or _QUESTION.search(value)
+        )
+    )
+
+
+def explicit_body(value: str) -> str | None:
+    """Return the note requested by the user, or None for ordinary messages."""
+    if prefix := _EXPLICIT.match(value):
+        return value[prefix.end() :].strip()
+    if suffix := _TRAILING_REMINDER.search(value):
+        return value[: suffix.start()].strip()
+    return None
+
+
+def collectible(text: str, role: str = "user") -> bool:
+    """Accept a useful user assertion or caption for this writer's batch."""
+    if role not in {"user", "image"} or not (value := clean(text)):
+        return False
+    if not direct_statement(value):
+        return False
+    letters = "".join(ch for ch in value if ch.isalnum())
+    if len(letters) < 3 or len(set(letters)) < 2 or casual(letters):
+        return False
+    if role == "image":
+        return len(letters) >= 6 and not re.fullmatch(
+            r"(?:一张|一个|这是|图片|照片|截图|表情包|无法识别|看不清|模糊)+", letters
+        )
+    return bool(_PERSONAL.search(value) or len(letters) >= 18)
+
+
+def batch_size(messages: list[Message], config: Settings) -> int:
+    """Return the length of the oldest complete segment or pending tail.
+
+    The first oversized or explicit item is consumed alone to guarantee
+    progress. Following topics, dates and idle segments stay in the queue.
+    """
+    limit = int(config.get("batch_messages", 8))
+    chars = int(config.get("batch_chars", 1800))
+    idle = float(config.get("idle_seconds", 900))
+    length = 0
+    for i, item in enumerate(messages):
+        if i:
+            last = messages[i - 1]
+            if (
+                i >= limit
+                or length + len(item.text) > chars
+                or item.at - last.at >= idle
+                or date.fromtimestamp(last.at) != date.fromtimestamp(item.at)
+                or _TOPIC.match(item.text)
+                or explicit_body(item.text) is not None
+            ):
+                return i
+        length += len(item.text)
+        if (
+            length >= chars
+            or _URGENT.search(item.text)
+            or explicit_body(item.text) is not None
+        ):
+            return i + 1
+    return len(messages)
+
+
+def trigger(messages: list[Message], now: float, config: Settings) -> bool:
+    """Decide if the oldest pending batch is ready, including idle tails.
+
+    Args:
+        messages: Unprocessed fragments from one authorized owner in time order.
+        now: Unix time of the scheduling pass.
+        config: Message, character and idle thresholds.
+
+    Returns:
+        True when a meaningful segment can be consumed.
+    """
+    valid = [m for m in messages if collectible(m.text, m.role)]
+    if not valid:
+        return False
+    idle = float(config.get("idle_seconds", 900))
+    return (
+        len(valid) >= int(config.get("batch_messages", 8))
+        or sum(len(m.text) for m in valid) >= int(config.get("batch_chars", 1800))
+        or now - valid[-1].at >= idle
+        or batch_size(valid, config) < len(valid)
+        or any(
+            _URGENT.search(m.text) or explicit_body(m.text) is not None for m in valid
+        )
+    )

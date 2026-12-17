@@ -1,0 +1,509 @@
+"""Chinese-first, offline intent and calendar analysis."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from ..access import Access
+from ..write import clean, event_time
+from ..write.quality import casual
+from .text import normalize, terms
+
+_SMALL = frozenset(
+    """好 好的 好吧 行 可以 明白 明白了 了解 知道了 懂了 辛苦了 没事 没问题
+    收到 谢谢 谢谢你 感谢 多谢 谢啦 谢谢啦 嗯好的 好的谢谢 好的晚安 不客气 早安 午安 晚安 早 早上好 中午好
+    下午好 晚上好 在吗 你好 您好 大家好 哈喽 嗨 拜拜 再见 回头见 hi hello hey
+    thanks thankyou goodnight goodmorning okay ok bye yes no 赞 666""".split()
+)
+_ACK = re.compile(
+    r"(?:(?:好[吧的啦]?|收到|明白了?|知道了?|谢谢你?|多谢|辛苦了|没问题|"
+    r"早上好|晚安|再见|拜拜|下次见|回头见|下次聊|[嗯哦啊哈呀哇喔嘿啦哒噢呃唔诶])+)"
+)
+_FOLLOW = re.compile(
+    r"(?:那|那(?:么|个|件事)|上次(?:那(?:个|件事))?|然后|还有|接着|后来|"
+    r"那之后|之后|接下来|再然后|再后来|上面那个|这件事|它|他|她)(?:呢|吗|怎么样|如何)?"
+    r"|(?:继续|接着说|说下去|说详细点|再详细点|andthen|whataboutthat)"
+)
+_SHORT = re.compile(
+    r"(?:还记得|记得|知道)?(?:上次|那次|后来|那|这个|那个|他|她|它|这件事|那件事|之后){0,3}"
+    r"(?:的|是)?(?:叫(?:什么|啥)(?:名字)?|名字|结果|后来|结局|细节|进度|"
+    r"什么(?:颜色|材质|款式|品牌|价格|型号|尺寸|形状|口味|风格|类型|版本|季节|天气)|谁(?:跟|和|陪)我(?:一起)?的?|在(?:哪|哪里|哪儿)|什么时候|哪(?:天|一件|一年|个)|怎么样|如何)"
+    r"(?:了|吗|来着|呢|啊)?"
+)
+_HABITUAL = re.compile(
+    r"课(?:程)?表|排班|时刻表|作息|日程表|每个?|平常|平时|常常|通常|定期|截图|图里"
+)
+_THIRD = re.compile(
+    r"(?:朋友|同事|同学|女友|男友|亲戚|爸爸|妈妈|哥哥|姐姐|弟弟|妹妹|对象|"
+    r"老师|导师|同桌|搭档|他|她|它|猫|狗)的?(?:姓名|名字|生日|住处|职业|喜好|口味)"
+    r"|(?:他|她|它)(?:喜欢|爱吃|常用|爱喝)"
+)
+_HINT = re.compile(
+    r"记得|记不记得|回忆|想得起|想起来|翻(?:一翻|一下)?(?:记录|历史)|"
+    r"说过|提过|提到|聊过|讲过|介绍过|告诉过|记忆|当时|那次|remember|recall|remind me"
+)
+_PAST = re.compile(
+    r"过去|以前|之前|原来|当初|当年|最初|曾经|上次|上回|先前|此前|那时|"
+    r"那天|当时|那次|最早|起初|历史|从前|原先|曾用|多年前|第一次|"
+    r"formerly|previous|used to|last time"
+)
+_NOW = re.compile(
+    r"现在|最新|目前|如今|当前|现阶段|最近|至今|依旧|仍然|最后|最终|"
+    r"纠正(?:以后|后)|更新(?:以后|后)|才对|正确的|"
+    r"还有效|还算数|还能|还在|还适合|仍有效|是否有效|失效了|currently|now\b"
+)
+_COMPARE = re.compile(
+    r"比较|对照|对比|区别|变化|变过|变成|怎么改|改成什么|"
+    r"(?:以前|过去|原来|之前|最初).{0,16}[,，。].{0,5}(?:现在|最近|如今)|"
+    r"(?:以前|过去|原来|之前|最初).{0,16}(?:和|与|到|跟|后来|再).{0,6}(?:现在|目前|后来|如今)"
+    r"|(?:现在|目前|如今).{0,10}(?:和|与|跟)(?:以前|过去|之前)|compare|changed"
+)
+_MULTI = re.compile(
+    r"分别|一共|总共|之间|先后|按时间|一系列|梳理|综合|汇总|总结|哪些|哪几|"
+    r"(?:什么|叫什么|哪里|谁|哪天)[，,？?].{0,10}(?:之后|后来|还|然后|又|同时)|"
+    r"几次|都有哪些|共同|关联|之[前后]又|然后又|几件|how many|timeline|"
+    r"(?:名称|名字|语言|地址|生日|口味|颜色|类型|地点|时间|角色|方式)(?:和|以及|还有|并且|跟).{2,12}"
+)
+_RAW = re.compile(
+    r"原话|原文|怎么说|具体说|逐字|证据|引用|当时说|截图|照片|图片|图里|摘要|"
+    r"原始|聊天记录|verbatim|evidence|exact words"
+)
+_DETAIL = re.compile(r"详细|仔细|深入|完整|深度|逐条|从头|detail|in depth")
+_PERSONAL = re.compile(
+    r"我|咱|我们|自己|ta|图里|说过|聊过|上次|\b(?:me|my|mine|our|we)\b"
+)
+_PLAN = re.compile(
+    r"约定|约好|承诺|答应|计划|未完成|没完成|待办|待做|要做|打算|准备去|"
+    r"取消|兑现|提醒我|任务|安排|进度|进展|没做完|还没|履行|promise|plan\b|todo"
+)
+_PREF = re.compile(
+    r"喜欢|偏爱|偏好|爱(?:喝|吃|用|看|听)|最爱|讨厌|口味|忌口|习惯|常用|常喝|"
+    r"常吃|喝什么|吃什么|还喝|还吃|感兴趣|爱好|爱烤|喝哪|吃哪|"
+    r"prefer|favorite|favourite|do i like"
+)
+_PERSON = re.compile(
+    r"我(?:叫|的名|的生|的住|住|是谁|来自|几岁|的昵称|的别名)|怎么称呼我|"
+    r"叫我|称呼|生日|我的家乡|姓名|真名|本名|定居|常住地|住址|住处|"
+    r"住的城市|居住地|家在哪|我的职业|我的工作(?!室|站|日)|做什么工作|改回.{0,6}名字|my name|my birthday"
+)
+_RELATION = re.compile(
+    r"关系|家人|亲戚|搭档|伙伴|同事|同学|朋友|兄弟|姐妹|爸|妈|老婆|老公|"
+    r"女友|男友|对象|队友|导师|是谁|认识|friend|partner|family"
+)
+_ATTRIBUTE = (
+    (r"喝|饮品|饮料|奶茶|咖啡|果汁|drink|coffee|beverage", "preference.drink"),
+    (r"吃|食物|饮食|口味|忌口|菜系|美食|烘焙|爱烤|food|meal", "preference.food"),
+    (r"颜色|色系|配色|colou?r", "preference.color"),
+    (r"软件|工具|编辑器|开发环境|编程语言|editor|tool", "preference.tool"),
+    (r"生日|birthday", "profile.birthday"),
+    (r"叫我|称呼|昵称|小名", "profile.address"),
+    (r"叫什么|名字|姓名|真名|本名|我叫|my name", "profile.name"),
+    (r"城市|我住|家乡|来自|常住地|住址|住处|定居|居住地|家在哪|city", "profile.city"),
+    (r"工作|职业|job", "profile.job"),
+)
+# Category words may be paraphrased in a fact, e.g. "外语" and "学西班牙语".
+# Each candidate must still match a compatible wording or exact query terms.
+_TOPICS = (
+    (
+        r"母校|毕业院校|毕业学校|哪所(?:学校|大学|学院)",
+        r"毕业|就读|读书|上学",
+        ("important", "profile"),
+    ),
+    (r"兄弟姐妹|手足", r"哥哥|姐姐|妹妹|弟弟|独生|兄弟|姐妹", ("relation", "fact")),
+    (r"宠物|养了什么|养的是", r"养了|我家养|领养|收养|宠物", ("fact", "episode")),
+    (r"外语|学.{0,5}语言", r"(?:学|练|读).{0,10}(?:语|文)", ("working", "profile")),
+    (
+        r"景区|景点|旅行目的地|去了哪",
+        r"去了|旅游|游览|参观|旅行|出发",
+        ("episode", "important"),
+    ),
+    (
+        r"拿奖|获奖|奖项|表彰|奖杯|什么奖|第几名",
+        r"奖|冠军|亚军|季军|名次|第.{1,4}名",
+        ("important", "episode"),
+    ),
+    (r"上线|发布|推出", r"上线|发布|推出|发行|上架", ("episode", "important")),
+    (r"课程|什么课|上课|哪门课", r"课|学科|培训|授课", ("episode", "working")),
+    (r"活动|志愿|义工", r"活动|参加|志愿|义工|参与", ("episode", "important")),
+)
+_NUM = r"[零〇一二两三四五六七八九十\d]{1,3}"
+_YEAR = r"(?:(?:19|20)\d{2}|[前去今明后])年"
+_MONTH = r"(?:[一二三四五六七八九]|十[一二]?|\d{1,2})月"
+_MONTH_END = r"(?:(?:的)?最后一天|底|末)"
+_QUOTED = re.compile(r"""[「『《“‘"]([^「」『』《》“”‘’"\n]{1,48})[」』》”’"]""")
+# Require explicit qualifiers even when surrounding words match a broad slot.
+# Only consider a bounded, named object in a non-comparative question.
+_NAMED = (
+    re.compile(
+        r"(?:我的|我写的|我做的|开发的|设计的|我们做的|我开发的)([\u3400-\u9fffa-z0-9]{2,10}?)(?:项目|插件|应用|软件|课题)"
+    ),
+    re.compile(
+        r"(?:去|到|在)(?:过|了)?([\u3400-\u9fff]{2,6}?)(?:旅行|旅游|出差|度假|读书|上学)"
+    ),
+    re.compile(
+        r"(?:参加|报名|参与|出席)(?:过|了|的)?(?:那次|这次)?([\u3400-\u9fff]{2,10}?)(?:比赛|竞赛|赛|大会|庆典|节|典礼|演出|活动)"
+    ),
+    re.compile(
+        r"(?:喜欢|讨厌|爱|偏爱|常|还)(?:喝|吃|用|看|听)的?\s*(?!的)([\u3400-\u9fffa-z0-9]{2,12}?)(?=是|吗|么|呢|[?，。]|$)"
+    ),
+)
+_GENERAL_OBJECT = re.compile(
+    r"哪|谁|什么|怎么|怎样|那里|那个|这个|上次|以前|新的|最早|过去|"
+    r"饮料|饮品|食物|口味|咖啡|面条|零食|编程语言|软件|工具|编辑器|喜欢"
+)
+_CALENDAR = re.compile(
+    rf"(?<!\d)(?:19|20)\d{{2}}\.\d{{1,2}}\.\d{{1,2}}(?!\d)"
+    rf"|(?<!\d)(?:(?:{_YEAR}|(?:19|20)\d{{2}}[-/])\s*)?{_NUM}\s*(?:月|[-/])\s*{_NUM}\s*[日号]?(?!\d)"
+    r"|(?:上上|上|这|本|下下|下)个?(?:星期|周|礼拜)[一二三四五六日天末1-7]?"
+    r"|(?:星期|周|礼拜)[一二三四五六日天末1-7]"
+    rf"|(?:上上|上|这|本|下下|下)个?月(?:\s*{_NUM}[日号]|{_MONTH_END})?"
+    rf"|(?<!\d)(?:\d{{1,5}}|{_NUM})个?(?:天|日|周|月|年)[前后]"
+    rf"|(?<!\d)(?:{_YEAR})?{_MONTH}(?:{_MONTH_END})?"
+    rf"|{_YEAR}|大前天|前天|昨天|昨日|今天|今日|"
+    r"今晚|明天|明日|明晚|后天|yesterday|today|tomorrow"
+)
+_FILLER = re.compile(
+    r"我之前说过什么|记不记得|能不能|可不可以|还记得|记得|想不起来|记忆里|帮我|请问|"
+    r"一下子|一下|告诉我|说一下|回忆|知道|想起来|想想|关于|请你|之前|以前|"
+    r"当时|那天|那时|原来|先前|从前|后来|曾经|先后|上次|上回|那次|当初|"
+    r"当年|原先|最初|目前|最近|现在|刚才|当前|过去|如今|最新|那个|这个|那件事|那件|"
+    r"这件事|这件|那段|那种|事情|内容|信息|提到过|提过|提到|聊过|说过|谈过|说的|"
+    r"讲过|讨论过|讨论|聊到|描述|什么时候|为什么|什么|哪里|哪儿|哪种|哪天|哪次|哪件|哪位|"
+    r"哪个|哪款|哪些|怎么样|怎么|如何|应该|还有|然后|有没有|是不是|"
+    r"多少|几次|何时|具体|详细|深入|原话|原文|证据|回顾|翻翻|历史|记录|"
+    r"总结|经过|发生|咱们|自己|喜欢|最爱|偏好|偏爱|爱喝|爱吃|常喝|常吃|一直|常用|习惯|"
+    r"比较|区别|对比|变化|改变|分别|一共|总共|名字|叫什么|叫啥|叫我|我们|你们|几只|一个|几个|本来|没做完|没完成|未完成|做完|"
+    r"(?<=计划)做|(?<=语言)[写做]|记着|那个|来着|以后|现在|哪座|哪一|哪个|"
+    r"是哪|哪门|哪所|哪台|哪杯|几号|几月|几日|哪颗|多少|什么样的|第几|"
+    r"窗口|聊天|换个|平台|自称|角色下|纠正|是否|这个群|你这边|重新|正确|告诉|"
+    r"最近一次|更新|这边|原本|新的|应当|写成|哪种|选哪|再猜|猜猜|记下|大家|群里|"
+    r"[我你您请和与对是了过的就还也都很最吗呢吧呀啊嘛么谁在去有想要用给把从到及着跟被而让又]"
+    r"|\b(?:i|me|my|our|do|you|the|a|of|from|and|is|was|did|how|what|who|where|"
+    r"when|previously|tell|about|remember|recall|last time|like|prefer)\b"
+)
+_SKIP = frozenset(
+    """干 嘛 吗 并 事 它 个 哪 该 吃 喝 叫 说 提 谈 点 好 那 这 他 她 么 想 为 当
+    改 现 前 后 最 刚 啥 还 正 可 新 很 与 里 们 说 到 上 次 帮 讲 看 能 呢 什么
+    做 买 学 一 想 养 最后 什么 喜欢 怎样 多 少 哪种 常 住 听 谁""".split()
+)
+_GENERIC = frozenset(
+    """项目 事情 活动 地方 地点 时间 经历 事件 工作 话题 任务 计划 约定 软件
+    那个 名称 记忆 信息 详情 饮品 饮料 食物 生日 朋友 关系 颜色 昵称 介绍 工具
+    聊天 故事 图片 照片 截图 图里 说法 说了 参加 完成 之前 当时 约好 安排 目前
+    饮食 称呼 城市 开发 承诺 还没 待办 习惯 相关 还喝 编程 程语 语言
+    结果 名字 任务 打算 口味 现在 地方 一种 窗口 选 一杯 饮品 饮料""".split()
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Query:
+    """Immutable request plan. History access never grants additional identity scopes."""
+
+    original: str
+    text: str
+    intent: str
+    words: tuple[str, ...]
+    specific: frozenset[str]
+    anchors: tuple[str, ...]
+    kinds: tuple[str, ...]
+    attribute: str
+    budget: int
+    start: float | None
+    end: float | None
+    historical: bool
+    third_party: bool
+    topic: str
+    archive: bool
+    compare: bool
+    complex: bool
+    raw: bool
+    personal: bool
+    explicit: bool
+    mention: bool
+
+    def where(self, access: Access, now: float) -> tuple[str, list]:
+        """Produce one parameterized visibility filter shared by all retrieval paths."""
+        grant, args = access.sql()
+        clauses = [grant, "m.valid_from<=?", "m.state<>'deleted'"]
+        args.append(now)
+        if not self.historical:
+            clauses.extend(
+                [
+                    "m.state NOT IN ('expired','superseded')",
+                    "(m.valid_to IS NULL OR m.valid_to>?)",
+                ]
+            )
+            args.append(now)
+        if not self.archive:
+            clauses.append("m.state<>'archived'")
+        clock = "m.valid_from" if self.mention else "m.event_at"
+        if self.start is not None:
+            clauses.append(f"{clock}>=?")
+            args.append(self.start)
+        if self.end is not None:
+            clauses.append(f"{clock}<?")
+            args.append(self.end)
+        return " AND ".join(clauses), args
+
+
+def _interval(text: str, now: float) -> tuple[float, float] | None:
+    found = _CALENDAR.search(text)
+    if not found:
+        return None
+    token = found[0]
+    try:
+        stamp = event_time(
+            token, now, future=bool(_PLAN.search(text) and not _PAST.search(text))
+        )
+        first = datetime.fromtimestamp(stamp)
+        if stamp == now and any(
+            (first.hour, first.minute, first.second, first.microsecond)
+        ):
+            return now, now
+        if re.fullmatch(rf"(?:{_NUM}|\d{{1,5}})年[前后]", token):
+            first = first.replace(month=1, day=1)
+            last = first.replace(year=first.year + 1)
+        elif re.fullmatch(rf"(?:{_NUM}|\d{{1,5}})个?月[前后]", token):
+            first = first.replace(day=1)
+            last = first.replace(
+                year=first.year + (first.month == 12), month=first.month % 12 + 1
+            )
+        elif re.fullmatch(_YEAR, token):
+            last = first.replace(year=first.year + 1)
+        elif token.endswith(("周", "星期", "礼拜")):
+            last = first + timedelta(days=7)
+        elif token.endswith(("周末", "星期末", "礼拜末")):
+            last = first + timedelta(days=2)
+        elif token.endswith("月"):
+            last = first.replace(
+                year=first.year + (first.month == 12), month=first.month % 12 + 1
+            )
+        else:
+            last = first + timedelta(days=1)
+        return first.timestamp(), last.timestamp()
+    except (ValueError, OverflowError, OSError):
+        return now, now
+
+
+def analyze(
+    text: str,
+    *,
+    recent: Sequence[str],
+    now: float,
+    limit: int,
+    explicit: bool,
+    start: float | None,
+    end: float | None,
+) -> Query:
+    """Choose a query, calendar window, eligible versions and scene token cap.
+
+    Args:
+        text: Current message.
+        recent: Prior messages already authorized by the host, oldest first.
+        now: Unix reference time for deterministic evaluation.
+        limit: Effective hard cap including all wrappers.
+        explicit: User requested recall via a command or tool.
+        start: Optional inclusive event timestamp.
+        end: Optional exclusive event timestamp.
+
+    Returns:
+        A local plan, with zero budget for messages that need no memory.
+    """
+    original = clean(text)[:768]
+    compact = re.sub(r"[\W_]+", "", normalize(original))
+    skip = (
+        not compact
+        or compact in _SMALL
+        or casual(compact)
+        or bool(_ACK.fullmatch(compact))
+        or bool(re.fullmatch(r"[好嗯啊哦哎哈嘿呵哇嚯诶啦噢呃唔呀哒]+|[6]+", compact))
+    )
+    short = _CALENDAR.sub("", compact)
+    follow = bool(
+        _FOLLOW.fullmatch(compact)
+        or (
+            recent
+            and len(compact) <= 15
+            and (_FOLLOW.fullmatch(short) or _SHORT.fullmatch(short))
+        )
+    )
+    broad = compact in {"我之前说过什么", "我说过什么", "之前说了什么", "上次聊了什么"}
+    enhanced = original
+    if follow or broad:
+        for previous in reversed(recent[-4:]):
+            hint = clean(previous)[:180]
+            key = re.sub(r"[\W_]+", "", normalize(hint))
+            if (
+                not key
+                or key == compact
+                or key in _SMALL
+                or _ACK.fullmatch(key)
+                or _FOLLOW.fullmatch(key)
+            ):
+                continue
+            enhanced += " " + hint
+            break
+    value = normalize(enhanced)
+    date_match = _CALENDAR.search(value)
+    literal_time = bool(
+        date_match
+        and (
+            (
+                re.fullmatch(r"(?:周|星期|礼拜)[一二三四五六日天末1-7]", date_match[0])
+                and (_HABITUAL.search(value) or _PLAN.search(value))
+            )
+            or (
+                follow
+                and date_match[0] in normalize(original)
+                and date_match[0] in value[len(normalize(original)) :]
+            )
+        )
+    )
+    # A recurring date is a profile value, not permission to read an old
+    # version. "In April I said ..." is still a dated statement lookup.
+    if (
+        date_match
+        and re.search(r"生日|出生日期|纪念日|birthday|anniversary", value)
+        and not re.search(
+            r"提过|聊过|提到|讨论过|说过|讲过|说的|聊的|谈到|庆祝|参加|送了|举办",
+            value[date_match.end() :],
+        )
+    ):
+        literal_time = True
+    window = None if literal_time else _interval(value, now)
+    mention = bool(
+        window
+        and date_match
+        and start is None
+        and end is None
+        and re.search(
+            r"提过|聊过|提到|讨论过|说过|讲过|说的|聊的|谈到", value[date_match.end() :]
+        )
+    )
+    if window is not None:
+        start = max(window[0], start) if start is not None else window[0]
+        end = min(window[1], end) if end is not None else window[1]
+    timed = start is not None or end is not None
+    untimed = _CALENDAR.sub(" ", value)
+    compare = bool(_COMPARE.search(untimed))
+    history = compare or bool(
+        (_PAST.search(untimed) or (timed and end is not None and end <= now))
+        and not _NOW.search(untimed)
+    )
+    explicit = explicit or bool(_HINT.search(value))
+    raw = bool(_RAW.search(value))
+    complex_query = compare or bool(_MULTI.search(value) or _DETAIL.search(value))
+    personal = explicit or history or bool(_PERSONAL.search(value))
+    third_party = bool(_THIRD.search(value))
+    if owner := re.search(
+        r"([\u3400-\u9fffa-z0-9]{1,14})的(?:姓名|名字|生日|住址|昵称|职业|喜好|口味)",
+        untimed,
+    ):
+        holder = _FILLER.sub(" ", re.split(r"本人|自己|我|咱", owner[1])[-1]).strip()
+        if holder and not re.search(
+            r"真实|完整|中文|英文|日历|公历|农历|公开|亲口|填写|登记|提供|上报|原本|修改后|改过",
+            holder,
+        ):
+            third_party = True
+    topic, topic_kinds = next(
+        (
+            (fact, eligible)
+            for pattern, fact, eligible in _TOPICS
+            if re.search(pattern, value)
+        ),
+        ("", ()),
+    )
+    kinds: tuple[str, ...] = ()
+    attribute = next(
+        (key for pattern, key in _ATTRIBUTE if re.search(pattern, value)), ""
+    )
+    if _PLAN.search(value):
+        intent, cap, kinds = "约定与计划", 500, ("plan",)
+    elif (
+        _PREF.search(value)
+        or (compare and attribute.startswith("preference."))
+        or (
+            not timed
+            and re.search(
+                r"(?:点|选|尝|喝).{0,8}(?:一杯|喝的|饮料|饮品)|编辑器|常用工具", value
+            )
+        )
+    ):
+        intent, cap, kinds = "用户偏好", 380, ("preference",)
+    elif _PERSON.search(value) and not third_party:
+        intent, cap, kinds = "人物资料", 380, ("profile",)
+    elif _RELATION.search(value):
+        intent, cap, kinds = "人物关系", 400, ("relation",)
+    elif history or timed or raw:
+        intent, cap = "历史事件" if not timed else "时间查询", 680
+    elif len(compact) < 5 and not personal:
+        intent, cap = "简短交流", 100
+    else:
+        intent, cap = "普通交流", 280
+    if not kinds and topic_kinds:
+        kinds = topic_kinds
+    if not any(attribute.startswith(k + ".") for k in kinds):
+        attribute = next(
+            (
+                key
+                for pattern, key in _ATTRIBUTE
+                if any(key.startswith(k + ".") for k in kinds)
+                and re.search(pattern, value)
+            ),
+            "",
+        )
+    if timed or history:
+        cap = max(680, cap)
+    if explicit:
+        cap = max(cap, 1000)
+        if intent in {"普通交流", "简短交流"}:
+            intent = "主动回忆"
+    if complex_query:
+        intent, cap = ("今昔比较" if compare else "多条线索"), 1600
+    if follow:
+        intent, cap = "短句追问", max(cap, 500)
+    scrubbed = _FILLER.sub(" ", value if literal_time else _CALENDAR.sub(" ", value))
+    words = tuple(token for token in terms(scrubbed) if token not in _SKIP)[:18]
+    specific = frozenset(words) - _GENERIC
+    anchors = tuple(
+        dict.fromkeys(m.strip() for m in _QUOTED.findall(value) if terms(m))
+    )[:6]
+    if not anchors and not complex_query and not follow:
+        for pattern in _NAMED:
+            if (found := pattern.search(untimed)) and not _GENERAL_OBJECT.search(
+                found[1]
+            ):
+                anchors = (found[1],)
+                break
+    if (
+        skip
+        or (follow and enhanced == original and not explicit)
+        or (start is not None and end is not None and start >= end)
+    ):
+        intent, cap = "无需回忆", 0
+    return Query(
+        original=original,
+        text=enhanced,
+        intent=intent,
+        words=words,
+        specific=specific,
+        anchors=anchors,
+        kinds=kinds,
+        attribute=attribute,
+        budget=max(0, min(limit, cap)),
+        start=start,
+        end=end,
+        historical=history,
+        third_party=third_party,
+        topic=topic,
+        archive=history or explicit or raw,
+        compare=compare,
+        complex=complex_query,
+        raw=raw,
+        personal=personal,
+        explicit=explicit,
+        mention=mention,
+    )

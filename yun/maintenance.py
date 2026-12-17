@@ -1,0 +1,235 @@
+"""Local consolidation in restartable, short transactions."""
+
+import asyncio
+import sqlite3
+import time
+from datetime import date
+from typing import TYPE_CHECKING, Any
+
+from .db import Database
+from .recall.schema import check_indexes, rebuild_text
+from .records import Config
+from .write import Draft, decide, lifecycle
+
+if TYPE_CHECKING:
+    from .backup import Backups
+
+_DAY = 86400
+
+
+def _page(conn: sqlite3.Connection, last: int, now: float, config: Config) -> int:
+    rows = conn.execute(
+        "SELECT id,kind,state,valid_to,reinforced_at,stability,pinned,manual_archive,created_at "
+        "FROM memories WHERE id>? ORDER BY id LIMIT 384",
+        (last,),
+    ).fetchall()
+    updates, summaries = [], []
+    for record in rows:
+        row = dict(record)
+        if (
+            not row["pinned"]
+            and row["kind"] == "summary"
+            and row["created_at"] < now - config["summary_days"] * _DAY
+        ):
+            summaries.append((row["id"],))
+            continue
+        if row["state"] == "archived" and not row["manual_archive"]:
+            row["state"] = "active"
+        state = lifecycle(row, now, config)
+        if state != record["state"]:
+            updates.append((state, row["id"]))
+    conn.executemany("UPDATE memories SET state=? WHERE id=?", updates)
+    conn.executemany("DELETE FROM memories WHERE id=?", summaries)
+    return rows[-1]["id"] if len(rows) == 384 else 0
+
+
+def prune_retained_data(conn: sqlite3.Connection, now: float, config: Config) -> bool:
+    """Prune one bounded page under the live policy, including on restore.
+
+    Returns:
+        Whether the caller should process another page before finishing.
+    """
+    cutoff = now - config["evidence_days"] * _DAY
+    excess = conn.execute(
+        "SELECT at,id FROM evidence ORDER BY at DESC,id DESC LIMIT 1 OFFSET ?",
+        (config["evidence_limit"],),
+    ).fetchone()
+    if excess:
+        cutoff = max(cutoff, excess[0] + 0.000001)
+    removed = conn.execute(
+        "DELETE FROM evidence WHERE id IN (SELECT id FROM evidence WHERE at<? "
+        "AND processed=1 ORDER BY at,id LIMIT 256)",
+        (cutoff,),
+    ).rowcount
+    if removed == 256:
+        return True
+    stats_cutoff = now - config["usage_days"] * _DAY
+    if (
+        conn.execute(
+            "DELETE FROM usage WHERE id IN (SELECT id FROM usage WHERE at<? LIMIT 2000)",
+            (stats_cutoff,),
+        ).rowcount
+        == 2000
+    ):
+        return True
+    conn.execute("DELETE FROM decisions WHERE expires<=?", (now,))
+    conn.execute(
+        "DELETE FROM quotas WHERE day<?",
+        (date.fromtimestamp(now - 3 * _DAY).isoformat(),),
+    )
+    conn.execute(
+        "DELETE FROM activity_days WHERE day<?",
+        (date.fromtimestamp(now - 365 * _DAY).isoformat(),),
+    )
+    conn.execute(
+        "DELETE FROM jobs WHERE state='done' AND updated_at<?", (now - 7 * _DAY,)
+    )
+    conn.execute(
+        "DELETE FROM profiles WHERE binding='' AND name='' AND aliases='[]' "
+        "AND NOT EXISTS(SELECT 1 FROM memories m WHERE m.owner_id=profiles.owner_id "
+        "AND m.persona_id=profiles.persona_id)"
+    )
+    return False
+
+
+def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) -> None:
+    # A high cosine alone can create a related-record link, never a merge.
+    for i, j, score in pairs:
+        items = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM memories WHERE id IN (?,?) AND state IN ('active','fading','dormant') "
+                "ORDER BY valid_from,id",
+                (i, j),
+            )
+        ]
+        if len(items) != 2:
+            continue
+        first, second = items
+        if (
+            first["owner_id"] != second["owner_id"]
+            or first["audience"] != second["audience"]
+            or first["persona_id"] != second["persona_id"]
+            or first["kind"] != second["kind"]
+        ):
+            continue
+        draft = Draft(
+            second["text"],
+            second["kind"],
+            (),
+            subject=second["subject"],
+            attribute=second["attribute"],
+            polarity=second["polarity"],
+            value=second["value"],
+            plan_status=second["plan_status"],
+            event_at=second["event_at"],
+            valid_from=second["valid_from"],
+            valid_to=second["valid_to"],
+        )
+        decision = decide(draft, first, score)
+        if (
+            decision == "duplicate"
+            and first["source"] == second["source"] == "auto"
+            and not first["pinned"]
+            and not second["pinned"]
+            and first["family"] == first["uid"]
+            and second["family"] == second["uid"]
+            and first["dedup_key"] == second["dedup_key"]
+        ):
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_evidence SELECT ?,evidence_id FROM memory_evidence "
+                "WHERE memory_id=?",
+                (second["id"], first["id"]),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO entities SELECT ?,name,kind,relation FROM entities "
+                "WHERE memory_id=?",
+                (second["id"], first["id"]),
+            )
+            conn.execute(
+                "UPDATE memories SET state='superseded',valid_to=?,family=? WHERE id=?",
+                (second["valid_from"], second["family"], first["id"]),
+            )
+        elif decision == "related" and score >= 0.85:
+            conn.execute(
+                "INSERT OR IGNORE INTO connections VALUES (?,?,?)",
+                (min(i, j), max(i, j), "语义近邻"),
+            )
+
+
+async def inspect_storage(db: Database, engine: Any, *, repair: bool) -> str:
+    """Check SQLite and derivative indexes off the chat path, optionally repairing drift."""
+
+    def check(conn: sqlite3.Connection) -> str:
+        if (
+            conn.execute("PRAGMA integrity_check(1)").fetchone()[0] != "ok"
+            or conn.execute("PRAGMA foreign_key_check").fetchone()
+        ):
+            return "数据库或引用异常，请保留现场并核对备份"
+        return "ok"
+
+    result = await db.snapshot(check)
+    if result == "ok":
+        errors = await check_indexes(db)
+        if any(errors.values()):
+            result = "发现索引偏差"
+            if repair:
+                if any(v for k, v in errors.items() if not k.startswith("vector_")):
+                    await rebuild_text(db)
+                if any(v for k, v in errors.items() if k.startswith("vector_")):
+                    await engine.rebuild()
+                result = "已修复或已安排重建"
+    await db.write(
+        lambda c: (
+            c.execute(
+                "INSERT OR REPLACE INTO maintenance VALUES('integrity',?)", (result,)
+            ).rowcount
+        ),
+        changed=False,
+    )
+    return result
+
+
+async def maintain(
+    db: Database, engine: Any, backups: "Backups", config: Config
+) -> None:
+    """Project lifecycle, consolidate a rotating sample and verify storage locally."""
+    now = time.time()
+    last = 0
+    while True:
+        last = await db.write(lambda c, pos=last: _page(c, pos, now, config))
+        if not last:
+            break
+        await asyncio.sleep(0)
+    cleaning = True
+    while cleaning:
+        cleaning = await db.write(lambda c: prune_retained_data(c, now, config))
+
+    def sample(conn: sqlite3.Connection) -> list[int]:
+        marker = conn.execute(
+            "SELECT value FROM maintenance WHERE key='consolidated'"
+        ).fetchone()
+        start = int(marker[0]) if marker else 0
+        ids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT id FROM memories WHERE id>? AND state='active' ORDER BY id LIMIT 20",
+                (start,),
+            )
+        ]
+        conn.execute(
+            "INSERT OR REPLACE INTO maintenance VALUES('consolidated',?)",
+            (str(ids[-1] if len(ids) == 20 else 0),),
+        )
+        return ids
+
+    pairs = []
+    for mid in await db.write(sample, changed=False):
+        pairs.extend(
+            (mid, other, score) for other, score in await engine.neighbors(mid)
+        )
+    if pairs:
+        await db.write(lambda c: _reconcile(c, pairs))
+    await backups.prune()
+    await inspect_storage(db, engine, repair=True)
+    engine.prune()

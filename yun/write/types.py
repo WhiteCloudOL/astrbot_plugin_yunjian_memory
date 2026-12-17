@@ -1,0 +1,61 @@
+"""Input and output records for a single, access-checked evidence batch."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+type Settings = Mapping[str, Any]
+
+# Durations are measured in days. Permanent protection depends on the pin,
+# so clearing a pin also restores a finite lifetime for a core memory.
+HALF_LIVES = {
+    "working": 1.0,
+    "status": 0.5,
+    "emotion": 14.0,
+    "episode": 30.0,
+    "preference": 180.0,
+    "relation": 120.0,
+    "important": 365.0,
+    "core": 365.0,
+    "fact": 180.0,
+    "profile": 365.0,
+    "plan": 30.0,
+    "summary": 60.0,
+}
+KINDS = tuple(HALF_LIVES)
+
+
+@dataclass(slots=True, frozen=True)
+class Message:
+    """A source fragment, identified by the local evidence row."""
+
+    id: int
+    text: str
+    at: float
+    role: str = "user"
+    reply_to: str = ""
+
+
+@dataclass(slots=True, frozen=True)
+class Draft:
+    """An evidence-backed proposal before the store resolves identity and versions.
+
+    Each entity is (display name, node type, relation to this record). The
+    subject is local to the writer and cannot confer any access rights.
+    """
+
+    text: str
+    kind: str
+    evidence_ids: tuple[int, ...]
+    subject: str = "self"
+    attribute: str = ""
+    value: str = ""
+    polarity: int = 1
+    plan_status: str = ""
+    importance: float = 0.5
+    confidence: float = 0.85
+    event_at: float | None = None
+    valid_to: float | None = None
+    entities: tuple[tuple[str, str, str], ...] = ()
+    valid_from: float | None = None
+    pinned: bool = False

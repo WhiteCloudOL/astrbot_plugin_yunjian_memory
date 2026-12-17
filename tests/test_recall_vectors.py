@@ -1,0 +1,390 @@
+"""Model-contract, durable rebuild, cache and concurrency failure scenarios."""
+
+import asyncio
+import time
+from dataclasses import replace
+
+import pytest
+
+from yun.access import Access, Identity
+from yun.config import DEFAULTS
+from yun.db import Database
+from yun.recall import RecallEngine, check_indexes
+from yun.recall.cache import Cache
+from yun.recall.dense import normalize_batch
+from yun.recall.schema import index_memory
+from yun.records import erase, remember, source
+from yun.write import Draft
+
+ME = Identity("local", "adapter", "bot", "persona", "a", "", "chat", "source")
+OWN = Access(ME, DEFAULTS)
+
+
+class AxisModel:
+    """Two orthogonal concepts, arbitrary embedding length, explicit pause points."""
+
+    def __init__(self):
+        self.size = 13
+        self.revision = "one"
+        self.calls = []
+        self.started = asyncio.Event()
+        self.resume = asyncio.Event()
+        self.resume.set()
+        self.fail = False
+
+    def fingerprint(self):
+        return self.revision
+
+    async def embed(self, texts, *, query, persona_id, lab=False):
+        self.calls.append((query, tuple(texts), lab))
+        self.started.set()
+        await self.resume.wait()
+        if self.fail:
+            raise RuntimeError("Synthetic provider failure with confidential details")
+        return [
+            [float(position == int("青竹" in text)) for position in range(self.size)]
+            for text in texts
+        ]
+
+
+def add(c, key, text, who=ME):
+    """Insert real records with identity-specific evidence and index triggers."""
+    original = source(c, who, key, text, time.time() - 1, processed=True)
+    assert original
+    return remember(c, who, Draft(text, "fact", (original.id,)), DEFAULTS)
+
+
+@pytest.mark.parametrize(
+    ("vectors", "count"),
+    [
+        ([], 1),
+        ([[]], 1),
+        ([[1]], 2),
+        ([[0, 0]], 1),
+        ([[1, True]], 1),
+        ([["0"]], 1),
+        ([[1, float("nan")]], 1),
+        ([[float("inf")]], 1),
+        ([[1], [1, 2]], 2),
+    ],
+)
+def test_invalid_batches_never_produce_partial_or_nonfinite_index_entries(
+    vectors, count
+):
+    pytest.importorskip("numpy")
+    with pytest.raises(ValueError):
+        normalize_batch(vectors, count)
+
+
+async def test_vectors_keep_batch_order_and_exclude_unauthorized_neighbors(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    model.size = 2051
+    engine = RecallEngine(db, model, DEFAULTS)
+    first = await db.write(lambda c: add(c, "a", "黄昏漫步"))
+    other = await db.write(lambda c: add(c, "b", "青竹书房"))
+    close = await db.write(lambda c: add(c, "c", "院子里的青竹"))
+    await db.write(lambda c: add(c, "d", "青竹保密安排", replace(ME, user_id="b")))
+    state = await engine.index_batch()
+    assert state["dimension"] == 2051 and state["indexed"] == 4
+    assert state["bytes"] == 4 * 2051 * 4
+    result = await engine.search(OWN, "青竹", mode="dense")
+    scores = {item["id"]: item["score"] for item in result["paths"]["语义"]}
+    assert scores == {first: 0.0, other: 1.0, close: 1.0}
+    assert "保密" not in repr(result)
+    calls = len(model.calls)
+    assert (await engine.neighbors(other, 1)) == [(close, 1.0)]
+    assert len(model.calls) == calls
+    await db.write(lambda c: erase(c, [other]))
+    assert not await engine.neighbors(other)
+    assert (await engine.index_status())["indexed"] == 3
+    assert not any((await check_indexes(db)).values())
+
+
+async def test_same_dimension_switch_and_interrupted_rebuild_resume(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    config = {**DEFAULTS, "vector_batch": 1}
+    engine = RecallEngine(db, model, config)
+    await db.write(lambda c: add(c, "a", "青竹书房"))
+    await db.write(lambda c: add(c, "b", "黄昏漫步"))
+    assert (await engine.index_batch())["state"] == "building"
+    first = await engine.index_batch()
+    assert first["state"] == "ready"
+    model.revision = "two"
+    fallback = await engine.search(OWN, "还记得青竹书房吗？", mode="dense")
+    assert "语义" not in fallback["paths"] and "青竹书房" in fallback["text"]
+    assert not any(query for query, _, _ in model.calls)
+    progress = await engine.index_batch()
+    assert progress["indexed"] == 1 and progress["fingerprint"] != first["fingerprint"]
+    model.resume.clear()
+    model.started.clear()
+    pending = asyncio.create_task(engine.index_batch())
+    await asyncio.wait_for(model.started.wait(), 2)
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    await db.close()
+    reopened = Database(db.directory)
+    await reopened.open()
+    try:
+        engine = RecallEngine(reopened, model, config)
+        assert (await engine.index_status())["indexed"] == 1
+        model.resume.set()
+        final = await engine.index_batch()
+        assert final["state"] == "ready" and final["indexed"] == 2
+        assert final["fingerprint"] == progress["fingerprint"]
+        assert (await engine.search(OWN, "青竹书房", mode="dense"))["paths"]["语义"]
+        assert not any((await check_indexes(reopened)).values())
+    finally:
+        await reopened.close()
+
+
+async def test_live_incremental_edits_and_deletions_win_over_late_embedding(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    engine = RecallEngine(db, model, DEFAULTS)
+    old = await db.write(lambda c: add(c, "a", "旧书房"))
+    deleted = await db.write(lambda c: add(c, "b", "旧车站"))
+    model.resume.clear()
+    task = asyncio.create_task(engine.index_batch())
+    await asyncio.wait_for(model.started.wait(), 2)
+
+    def mutate(c):
+        erase(c, [deleted])
+        c.execute(
+            "UPDATE memories SET text='青竹书房',revision=revision+1 WHERE id=?", (old,)
+        )
+        index_memory(c, old, "青竹书房")
+        return add(c, "c", "河边散步")
+
+    added = await db.write(mutate)
+    model.resume.set()
+    progress = await task
+    assert progress["pending"] == 2 and progress["indexed"] == 0
+    assert (await engine.index_batch())["state"] == "ready"
+    result = await engine.search(OWN, "青竹", mode="dense")
+    assert {item["id"]: item["score"] for item in result["paths"]["语义"]} == {
+        old: 1.0,
+        added: 0.0,
+    }
+    assert "旧" not in repr(result)
+    assert not any((await check_indexes(db)).values())
+
+
+async def test_query_dimension_drift_rebuilds_once_without_lab_side_effects(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    engine = RecallEngine(db, model, {**DEFAULTS, "vector_batch": 1})
+    for key in ("甲", "乙", "丙"):
+        await db.write(lambda c, key=key: add(c, key, "青竹书房" + key))
+        await engine.index_batch()
+    model.size = 257
+    lab = await engine.search(OWN, "青竹书房", mode="dense", lab=True)
+    assert lab["degraded"] and "语义" not in lab["paths"]
+    assert (await engine.index_status())["state"] == "ready"
+    result = await engine.search(OWN, "青竹书房", mode="dense")
+    assert result["degraded"] and "青竹书房" in result["text"]
+    assert (await engine.index_status())["state"] == "building"
+    for indexed in (1, 2, 3):
+        state = await engine.index_batch()
+        assert state["indexed"] == indexed
+        query = await engine.search(OWN, "青竹书房", mode="dense")
+        assert bool(query["paths"].get("语义")) == (indexed == 3)
+    assert state["dimension"] == 257 and state["state"] == "ready"
+
+
+async def test_failed_shadow_keeps_prior_compatible_index_and_redacts_errors(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    engine = RecallEngine(db, model, DEFAULTS)
+    await db.write(lambda c: add(c, "a", "青竹书房"))
+    await engine.index_batch()
+    await engine.rebuild()
+    model.fail = True
+    failed = await engine.index_batch()
+    assert failed["state"] == "failed" and "confidential" not in repr(failed)
+    calls = len(model.calls)
+    await engine.index_batch()
+    assert len(model.calls) == calls
+    model.fail = False
+    assert (await engine.search(OWN, "青竹", mode="dense"))["paths"]["语义"]
+    await db.write(
+        lambda c: c.execute("UPDATE recall_generation SET retry_at=0").rowcount,
+        changed=False,
+    )
+    assert (await engine.index_batch())["state"] == "ready"
+
+
+async def test_embedding_misses_are_coalesced_and_permission_revocation_wins(db):
+    pytest.importorskip("numpy")
+    epoch = 0
+    access = Access(ME, DEFAULTS, current=lambda: epoch)
+    model = AxisModel()
+    engine = RecallEngine(db, model, DEFAULTS)
+    await db.write(lambda c: add(c, "a", "青竹书房"))
+    await engine.index_batch()
+    model.resume.clear()
+    model.started.clear()
+    tasks = [
+        asyncio.create_task(engine.search(access, "青竹", mode="dense"))
+        for _ in range(5)
+    ]
+    await asyncio.wait_for(model.started.wait(), 2)
+    model.resume.set()
+    results = await asyncio.gather(*tasks)
+    assert all("青竹" in result["text"] for result in results)
+    assert sum(bool(query) for query, _, _ in model.calls) == 1
+    model.started.clear()
+    model.resume.clear()
+    task = asyncio.create_task(engine.search(access, "青竹书房", mode="dense"))
+    await asyncio.wait_for(model.started.wait(), 2)
+    epoch += 1
+    engine.clear()
+    model.resume.set()
+    revoked = await task
+    assert not revoked["paths"] and not revoked["text"]
+    assert not (await engine.search(access, "青竹", mode="dense"))["selected"]
+
+
+async def test_singleflight_cancellation_does_not_poison_followers_or_new_epoch():
+    cache = Cache(2, 60)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed():
+        started.set()
+        await release.wait()
+        return 1
+
+    leader = asyncio.create_task(cache.resolve("key", delayed, {}, "test"))
+    await started.wait()
+    follower = asyncio.create_task(cache.resolve("key", delayed, {}, "test"))
+    await asyncio.sleep(0)
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+    with pytest.raises(TimeoutError):
+        await follower
+    assert cache.get("key") is None
+    started.clear()
+    old = asyncio.create_task(cache.resolve("key", delayed, {}, "test"))
+    await started.wait()
+    cache.clear()
+    cache.put("key", 2)
+    release.set()
+    assert await old == 1
+    assert cache.get("key") == 2
+
+
+@pytest.mark.parametrize("cleanup", [0.01, 0.4])
+async def test_slow_embedding_cannot_consume_local_fallback_or_cache_late_data(
+    db, cleanup
+):
+    pytest.importorskip("numpy")
+
+    class LateModel(AxisModel):
+        late = True
+
+        async def embed(self, texts, *, query, persona_id, lab=False):
+            if query and self.late:
+                try:
+                    await asyncio.sleep(10)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(cleanup)
+                    return [[1.0] + [0.0] * (self.size - 1)]
+            return await super().embed(
+                texts, query=query, persona_id=persona_id, lab=lab
+            )
+
+    model = LateModel()
+    engine = RecallEngine(
+        db, model, {**DEFAULTS, "embedding_provider": "fake", "model_timeout": 0.08}
+    )
+    await db.write(lambda c: add(c, "a", "青竹书房靠近山谷。"))
+    await db.write(lambda c: add(c, "b", "黄昏散步到古桥。"))
+    await engine.index_batch()
+    question = "还记得青竹书房在哪里吗？"
+    result = await engine.search(OWN, question, mode="hybrid", retrieval_ms=450)
+    assert "山谷" in result["text"] and result["degraded"]
+    assert "语义" not in result["paths"]
+    model.late = False
+    recovered = await engine.search(OWN, question, mode="hybrid", retrieval_ms=450)
+    assert recovered["paths"]["语义"][0]["text"] == "青竹书房靠近山谷。"
+    assert not recovered["cache"]["查询向量"]
+
+
+async def test_three_model_steps_can_each_exceed_the_local_sql_budget(db):
+    pytest.importorskip("numpy")
+    phases = []
+
+    class Network(AxisModel):
+        def rerank_fingerprint(self):
+            return "test"
+
+        async def embed(self, texts, *, query, persona_id, lab=False):
+            if query:
+                await asyncio.sleep(0.10)
+                phases.append("embedding")
+            return await super().embed(
+                texts, query=query, persona_id=persona_id, lab=lab
+            )
+
+        async def rerank(self, query, documents, *, persona_id, lab):
+            await asyncio.sleep(0.10)
+            phases.append("rerank")
+            return [0.5] * len(documents)
+
+        async def deep(self, prompt, *, persona_id, lab):
+            await asyncio.sleep(0.10)
+            phases.append("deep")
+            return '{"keep":[0]}'
+
+    engine = RecallEngine(
+        db,
+        Network(),
+        {
+            **DEFAULTS,
+            "mode": "deep",
+            "deep_llm": True,
+            "rerank": True,
+            "embedding_provider": "test",
+            "rerank_provider": "test",
+            "deep_provider": "test",
+            "model_timeout": 0.25,
+            "retrieval_ms": 50,
+        },
+    )
+    await db.write(lambda c: add(c, "a", "青竹书房的窗帘是棉布。"))
+    await db.write(lambda c: add(c, "b", "青竹书房的窗台是木制。"))
+    await engine.index_batch()
+    result = await engine.search(OWN, "详细回忆青竹书房有哪些布置？")
+    assert phases == ["embedding", "rerank", "deep"]
+    assert "青竹书房" in result["text"] and not result["degraded"]
+
+
+async def test_damaged_shadow_postings_cannot_replace_a_compatible_active_index(db):
+    pytest.importorskip("numpy")
+    engine = RecallEngine(db, AxisModel(), {**DEFAULTS, "vector_batch": 1})
+    first = await db.write(lambda c: add(c, "a", "青竹书房"))
+    await db.write(lambda c: add(c, "b", "黄昏散步"))
+    await engine.index_batch()
+    assert (await engine.index_batch())["state"] == "ready"
+    await engine.rebuild()
+    await engine.index_batch()
+    await db.write(
+        lambda c: (
+            c.execute(
+                "DELETE FROM recall_buckets WHERE generation=(SELECT target FROM recall_state) AND memory_id=?",
+                (first,),
+            ).rowcount
+        ),
+        changed=False,
+    )
+    assert (await check_indexes(db))["vector_invalid"] == 1
+    assert (await engine.index_batch())["state"] == "building"
+    active = await engine.search(OWN, "青竹", mode="dense")
+    assert active["paths"]["语义"][0]["id"] == first
+    await engine.index_batch()
+    assert (await engine.index_batch())["state"] == "ready"
+    assert not any((await check_indexes(db)).values())

@@ -1,0 +1,45 @@
+# 云笺记忆管理接口
+
+管理页通过宿主 Bridge 的 `apiPost(endpoint, payload)` 发送 JSON。所有端点只对经宿主身份核验的 Dashboard 管理员开放。成功直接返回下列对象，错误采用 AstrBot 的 error_response。时间均为 Unix 秒，记录 id 为整数，身份标识为字符串，无群聊等情况用空串。比例为 0–1。危险操作需要明确显示影响范围并二次确认后提交 `confirm: true`。
+
+## 公共对象
+
+- Identity 含 platform_id、adapter_id、bot_id、persona_id、user_id、group_id、conversation_id、source_session_id。前五个必填。新建记录需显式指定，实验室可以从已有身份中选择并覆盖字段。
+- Memory 包含 Identity 和 id、text、kind、scope、visibility、state、attribute、value、subject、plan_status、source、event_at、created_at、updated_at、valid_from、valid_to（可 null）、reinforced_at、stability、reinforcements、importance、confidence、pinned（boolean）、activity、half_life（天，固定为 null）、revision。
+- kind 可为 working/status/emotion/episode/preference/relation/important/core/fact/profile/plan/summary。state 可为 active/fading/dormant/archived/superseded/expired。scope 可为 persona_user/session/user/group/persona/bot/custom。visibility 为 private/group/public/custom，由 scope 与来源派生。自定义规则通过设置指定授权对象。
+- Filters 可有 q、semantic（bool，默认 false，使用模型）、persona_id、user_id、platform_id、bot_id、conversation_id、source_session_id、group_id、kind、scope、visibility、state、min_importance、start、end、pinned、ids（整数数组），空值省略。分页 page 从 1 开始，size 1–100，sort 为 updated_at/created_at/event_at/importance，order 为 desc/asc。
+- Index 为 {state: off|ready|building|failed, total, indexed, pending, dimension, fingerprint, error, bytes}。
+- Job 为 {id, kind, state, created_at, updated_at, error, attempts}，状态 pending/running/done/failed。
+- Model 为 {id, model, type}，type 为 llm/embedding/rerank。
+
+## 概览与记忆
+
+- `overview` {} → {total, active, fading, dormant, archived, people, today_new, today_hits, avg_tokens, latency_ms, cache_rate, db_bytes, index:Index, queue, jobs:Job[], models:Model[], providers:{extract_provider,embedding_provider,rerank_provider,deep_provider}, recent:Memory[], trend:[{day:"YYYY-MM-DD",new,recalls,hits,tokens}], warnings:string[], identities:Identity[], personas:string[]}。identities 最多返回近期 100 条来源身份，可手输其他身份。
+- `memories` Filters → {items:Memory[],total,page,size,degraded:string[]}。
+- `detail` {id} → {memory:Memory, entities:[{name,kind,relation}], evidence:[{id,message_id,text,sender,at,role,reply_to,source_session_id}], versions:Memory[], related:Memory[], reason:string}。
+- `save` {identity:Identity,text,kind,scope,importance,pinned,event_at?,plan_status?,entities?:[{name,kind,relation}],confirm?} 新建，编辑时再传 id、revision，禁止修改来源身份。公开共享、扩大范围需要 confirm。返回 {memory:Memory}。
+- `batch` {ids:number[], action: pin|unpin|archive|restore|delete|merge|scope|importance, confirm?, scope?, importance?, text?} → {count}。每批最多 100 条。delete/merge/scope 需确认，merge 限同归属同范围，首个 id 作为目标，需提供合并后的 text。restore 用于归档恢复，彻底删除不可撤回。
+- `purge` 接受 Identity 的可选筛选字段，至少指定用户 ID、人格或来源会话一个。先不传 confirm 预览 {count,evidence_count,profile_count,snapshot}，再原样带回这四项及原筛选条件，增加 confirm=true 确认。返回与预览相同的四项。件数包含历史版本、派生摘要、关联原文和无剩余记忆的档案。摘要值随待删除对象变化，过时须重新预览。
+- `export` Filters → {items:Memory[],total,page,size}，与 memories 同形，前端按页拉取并生成本地 JSON/JSONL。
+- `import` {items:Memory[],confirm:true} → {count}，限 100 条、1 MiB，按新记录导入，只接收导出的当前事实和明确的身份，不接受数据库路径、可执行内容或权限凭据。
+
+## 人物、图谱与实验
+
+- `people` {q?,page?,size?,persona_id?} → {items:Person[],total}。Person = Identity + {name,aliases:string[],count,last_at,familiarity,binding:string}。binding 为管理员指定的跨平台同人标识，默认空。
+- `person` {identity:Identity} → {person:Person,memories:Memory[],relations:[{name,kind,relation,memory_id}],history:[{day,count}]}。
+- `profile` {identity:Identity,name,aliases:string[],binding,confirm:true} → {person:Person}，绑定变更影响权限。
+- `graph` {q?,kind?,focus?:string,limit?:number,persona_id?,user_id?} → {nodes:[{id:string,label,kind,memory_id:number|null,detail:string}],edges:[{source:string,target:string,label:string}],truncated:boolean}。kind 取 person/event/place/project/topic/relation/memory，focus 为节点 id。前端做邻接与路径查找。
+- `lab` {identity:Identity,text,budget,mode,rerank,start?,end?,recent?:string[],allow_models?:boolean} → {intent,query,keywords:string[],paths:Record<string,{id,text,score}[]>,stages:Record<string,number>,candidates:Candidate[],selected:Candidate[],text,tokens,estimated,budget,cache:Record<string,boolean>,elapsed_ms,degraded:string[]}。Candidate = {id,text,score,keywords:string[],similarity:number|null,paths:string[],reason,kind,event_at}。mode 取 auto/keyword/dense/hybrid/deep。默认 keyword 且关闭 rerank，完全本地。其余模式要求明确传 allow_models:true。
+- `lifecycle` {days?:number} → {curves:[{kind,half_life,fading_days,dormant_days,archive_days}],upcoming:Memory[],protected:Memory[],jobs:Job[],forecast:{active,fading,dormant,archived}}。默认 30 天。公式为 2^(-天数/半衰期)，强化后用实际动态半衰期或本地模拟倍率，阈值 0.5/0.125/0.03125。
+- `usage` {start?,end?,persona_id?,model?,task?} → {input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep,cache_read:number|null,cache_miss:number|null,cache_rate,p50,p95,p99,queue,db_bytes,index_bytes,failures,degraded,calls,trend:[{day,input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep}],tasks:string[],models:string[]}。task 可选 recall/extract/embedding/rerank/deep/chat/tool。未知的宿主缓存统计为 null。
+
+## 设置与维护
+
+- `settings` {} → {schema,values,version:string,models:Model[],presets}。presets 的 light、balanced、deep 分别给出可合并到 values 的局部配置，选中后预览，调用 configure 保存。切换预设不改模型选择，也不改共享规则。schema 从 AstrBot 的 _conf_schema.json 提取，所有键为扁平字段，另有 groups:[{key,title,keys:string[],advanced:string[]}] 与 bounds:Record<string,[number,number]>。使用 schema 中的 description、hint、type、options、_special、default 渲染，type 取 int/float/string/text/bool/list。模型 _special 为 select_provider/select_provider_embedding/select_provider_rerank。
+- `configure` {values,version,confirm:true} → 同 settings。版本不一致需刷新再改。配置文件在浏览器本地做 JSON 导入导出，先预览并校验再保存。
+- `maintenance` {action: backup|restore|remove_backup|reindex|maintain|summarize|check|retry, name?:string,id?:number,confirm?} → {message:string}。restore/remove_backup/reindex 需确认，备份名只能取下面的列表，retry 需失败任务 id。恢复会先备份现状并执行删除保护。
+- `diagnostics` {} → {index:Index,jobs:Job[],backups:[{name,bytes,created_at}],db_bytes,queue,fts:boolean,schema_version:number,integrity:string,warnings:string[]}。
+
+## 输入边界
+
+settings 返回的 schema、groups、bounds、values、version、models、presets 均位于顶层。每个身份字段不超过 256 字，正文 1–2000 字。实体 kind 取 person/event/place/project/topic/relation，plan_status 取空串/pending/completed/cancelled/unknown。half_<kind> 为天数。实验预算 0–8000，仍受全局上限约束。图谱 limit 为 10–250。

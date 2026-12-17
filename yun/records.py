@@ -1,0 +1,548 @@
+"""Transactional source capture, consolidation and time-versioned facts."""
+
+import sqlite3
+import time
+import uuid
+from collections.abc import Iterable, Mapping
+from dataclasses import asdict, replace
+from datetime import date
+from typing import Any
+
+from .access import Access, Identity, digest, visibility
+from .recall.schema import index_evidence, index_memory
+from .write import (
+    KINDS,
+    Draft,
+    Message,
+    activity,
+    clean,
+    decide,
+    dedup_key,
+    half_life,
+    lifecycle,
+    reinforce,
+)
+
+type Config = Mapping[str, Any]
+type Row = dict[str, Any]
+PLAN_STATES = ("", "pending", "completed", "cancelled", "unknown")
+ENTITY_KINDS = ("person", "event", "place", "project", "topic", "relation")
+LIVE = "state NOT IN ('superseded','expired','deleted')"
+
+
+def insert(conn: sqlite3.Connection, table: str, values: Row) -> int:
+    """Insert an internally constructed row. No keys come from model or client objects."""
+    if table not in {"memories", "evidence", "usage"} or not all(
+        k.isidentifier() for k in values
+    ):
+        raise ValueError("Invalid record")
+    cursor = conn.execute(
+        f"INSERT INTO {table} ({','.join(values)}) VALUES ({','.join('?' for _ in values)})",
+        list(values.values()),
+    )
+    return int(cursor.lastrowid or 0)
+
+
+def require_room(conn: sqlite3.Connection, config: Config) -> None:
+    """Reserve headroom for destructive operations when storage is nearly full."""
+    pages = conn.execute("PRAGMA page_count").fetchone()[0]
+    free = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    size = conn.execute("PRAGMA page_size").fetchone()[0]
+    if (pages - free) * size >= config["storage_mb"] * 1024 * 1024 * 0.96:
+        raise ValueError("数据库容量接近上限，请先清理或调整容量")
+
+
+def source(
+    conn: sqlite3.Connection,
+    who: Identity,
+    message_id: str,
+    text: str,
+    at: float,
+    *,
+    role: str = "user",
+    reply_to: str = "",
+    provider: str = "",
+    processed: bool = False,
+) -> Message | None:
+    """Persist a sanitized fragment once, even across redelivery or deletion.
+
+    Args:
+        conn: Serialized database writer.
+        who: Verified platform principal.
+        message_id: Platform ID or a generated local identifier.
+        text: One user fragment or image caption.
+        at: Capture timestamp in seconds.
+        role: Trusted source label.
+        reply_to: Optional referenced platform message ID.
+        provider: Resolved provider instance at capture time.
+        processed: Whether this is an immediate manual record.
+
+    Returns:
+        A reference for the extractor or None for a repeated or rejected fragment.
+    """
+    text = clean(text)
+    if (
+        not text
+        or role not in ("user", "image", "manual")
+        or not 0 < len(message_id) <= 256
+    ):
+        return None
+    thread = who.thread
+    uid = digest(thread, message_id, "user" if role == "manual" else role)
+    if conn.execute(
+        "SELECT 1 FROM evidence WHERE uid=? UNION ALL "
+        "SELECT 1 FROM erasures WHERE kind='evidence' AND key=? LIMIT 1",
+        (uid, uid),
+    ).fetchone():
+        return None
+    ref = insert(
+        conn,
+        "evidence",
+        {
+            **asdict(who),
+            "owner_id": who.owner,
+            "thread": thread,
+            "uid": uid,
+            "message_id": message_id,
+            "sender": who.user_id,
+            "text": text,
+            "at": at,
+            "role": role,
+            "reply_to": reply_to[:256],
+            "provider": provider[:256],
+            "processed": int(processed),
+        },
+    )
+    index_evidence(conn, ref, text)
+    conn.execute(
+        "INSERT INTO activity_days VALUES(?,?,?,1,?) "
+        "ON CONFLICT(owner_id,persona_id,day) DO UPDATE SET count=count+1,last_at=max(last_at,excluded.last_at)",
+        (who.owner, who.persona_id, date.fromtimestamp(at).isoformat(), at),
+    )
+    return Message(ref, text, at, role, reply_to)
+
+
+def present(row: Mapping[str, Any], config: Config, now: float | None = None) -> Row:
+    """Expose calculated activity without exposing internal identifiers or hashes."""
+    record = dict(row)
+    now = time.time() if now is None else now
+    for key in (
+        "uid",
+        "family",
+        "audience",
+        "owner_id",
+        "last_round",
+        "dedup_key",
+        "manual_archive",
+    ):
+        record.pop(key, None)
+    record["pinned"] = bool(record["pinned"])
+    record["state"] = lifecycle(record, now, config)
+    record["activity"] = activity(record, now, config)
+    record["half_life"] = None if record["pinned"] else half_life(record, config)
+    return record
+
+
+def checked(conn: sqlite3.Connection, access: Access, memory_id: int) -> Row:
+    """Reauthorize a memory by ID immediately before exposing or changing it."""
+    where, args = access.sql()
+    found = conn.execute(
+        f"SELECT m.* FROM memories m WHERE m.id=? AND {where}", [memory_id, *args]
+    ).fetchone()
+    if found is None or not access.allows(found):
+        raise ValueError("记录不存在或不可访问")
+    return dict(found)
+
+
+def strengthen(
+    conn: sqlite3.Connection,
+    row: Row,
+    at: float,
+    turn: str,
+    reason: str,
+    config: Config,
+) -> None:
+    """Record one independent user signal without rewarding passive views."""
+    if not turn or row["last_round"] == turn:
+        return
+    change = reinforce(row, at, reason, config)
+    if change:
+        conn.execute(
+            "UPDATE memories SET reinforced_at=?,stability=?,reinforcements=?,last_round=?,"
+            "state=?,updated_at=max(updated_at,?) WHERE id=?",
+            (
+                change["reinforced_at"],
+                change["stability"],
+                change["reinforcements"],
+                turn,
+                change.get("state", row["state"]),
+                at,
+                row["id"],
+            ),
+        )
+
+
+def _replace_old(conn: sqlite3.Connection, old: Row, at: float, now: float) -> None:
+    conn.execute(
+        "UPDATE memories SET state='superseded',valid_to=?,updated_at=?,revision=revision+1 "
+        "WHERE id=? OR (kind='summary' AND id IN ("
+        " SELECT b.memory_id FROM memory_evidence a JOIN memory_evidence b"
+        " ON a.evidence_id=b.evidence_id WHERE a.memory_id=?"
+        ") AND state NOT IN ('superseded','expired'))",
+        (at, now, old["id"], old["id"]),
+    )
+
+
+def _candidates(
+    conn: sqlite3.Connection, who: Identity, audience: str, draft: Draft, config: Config
+) -> list[Row]:
+    vals = (audience, who.owner, who.persona_id)
+    excluded = (
+        config["isolated_sessions"]
+        if who.source_session_id not in config["isolated_sessions"]
+        else []
+    )
+    guard = "persona_id=?"
+    if excluded:
+        guard += f" AND source_session_id NOT IN ({','.join('?' for _ in excluded)})"
+    vals = (*vals, *excluded)
+    rows = conn.execute(
+        f"SELECT * FROM memories WHERE audience=? AND owner_id=? AND {guard} AND dedup_key=? AND {LIVE} "
+        "ORDER BY valid_from DESC,id DESC LIMIT 4",
+        (*vals, dedup_key(draft)),
+    )
+    prior = {row["id"]: dict(row) for row in rows}
+    if draft.attribute:
+        rows = conn.execute(
+            f"SELECT * FROM memories WHERE audience=? AND owner_id=? AND {guard} AND subject=? AND attribute=? AND {LIVE} "
+            "ORDER BY valid_from DESC,id DESC LIMIT 32",
+            (*vals, draft.subject, draft.attribute),
+        )
+        prior.update({row["id"]: dict(row) for row in rows})
+    return list(prior.values())
+
+
+def remember(
+    conn: sqlite3.Connection,
+    who: Identity,
+    draft: Draft,
+    config: Config,
+    *,
+    scope: str | None = None,
+    source_kind: str = "auto",
+    now: float | None = None,
+    turn: str = "",
+    previous: Row | None = None,
+) -> int:
+    """Commit an evidence-backed proposal within exactly one origin and audience.
+
+    Args:
+        conn: Writer with an open transaction.
+        who: Originating identity, never derived from a generated claim.
+        draft: Candidate verified against source text by the extraction policy.
+        config: Current policy snapshot.
+        scope: Explicit scope for a manual record.
+        source_kind: A trusted service label.
+        now: Processing time. Effective time is independent of processing time.
+        turn: Digest of the original turn for reinforcement deduplication.
+        previous: Current verified row when a user edits an existing record.
+
+    Returns:
+        The surviving record ID, including when an exact duplicate is folded.
+    """
+    now = time.time() if now is None else now
+    scope = scope or str(config["default_scope"])
+    if who.source_session_id in config["isolated_sessions"]:
+        scope = "session"
+    audience = who.audience(scope)
+    text = clean(draft.text)
+    if (
+        not text
+        or len(text) > 2000
+        or draft.kind not in KINDS
+        or draft.plan_status not in PLAN_STATES
+    ):
+        raise ValueError("正文不安全、过长或记忆类型无效")
+    if not draft.evidence_ids:
+        raise ValueError("缺少来源证据")
+    refs = conn.execute(
+        f"SELECT id,thread,at,role FROM evidence WHERE id IN ({','.join('?' for _ in draft.evidence_ids)})",
+        draft.evidence_ids,
+    ).fetchall()
+    if len(refs) != len(set(draft.evidence_ids)) or any(
+        r["thread"] != who.thread for r in refs
+    ):
+        raise ValueError("来源证据已失效")
+    effective = (
+        draft.valid_from if draft.valid_from is not None else max(r["at"] for r in refs)
+    )
+    event_at = draft.event_at if draft.event_at is not None else effective
+    draft = replace(draft, text=text, valid_from=effective, event_at=event_at)
+    turn = turn or digest(who.thread, sorted(draft.evidence_ids))
+    obsolete, duplicate, related = [], None, []
+    end = draft.valid_to
+    historic = False
+    family = ""
+    if previous:
+        prior = Identity.from_row(previous)
+        if (
+            prior.principal != who.principal
+            or (previous["scope"] == "session" and prior != who)
+            or previous["state"] in {"superseded", "expired"}
+        ):
+            raise ValueError("历史版本不可修改")
+        if previous["valid_from"] > effective:
+            raise ValueError("不能用旧消息修改新版本")
+        obsolete.append(previous)
+    else:
+        for old in _candidates(conn, who, audience, draft, config):
+            if (old["source"] == "image") != (source_kind == "image"):
+                continue
+            decision = decide(draft, old)
+            if source_kind == "image" and decision != "duplicate":
+                continue
+            if decision == "duplicate":
+                duplicate = old
+            elif decision == "supersede":
+                obsolete.append(old)
+            elif decision == "historic":
+                historic = True
+                if end is None or old["valid_from"] < end:
+                    end = old["valid_from"]
+                    family = old["family"]
+                related.append(old["id"])
+            elif decision == "related":
+                related.append(old["id"])
+    if historic or (end is not None and end <= now):
+        duplicate = None
+        obsolete.clear()
+    if obsolete:
+        family = duplicate["family"] if duplicate else obsolete[0]["family"]
+        for old in obsolete:
+            if old["family"] != family:
+                conn.execute(
+                    "UPDATE memories SET family=? WHERE family=?",
+                    (family, old["family"]),
+                )
+            _replace_old(conn, old, effective, now)
+    if duplicate:
+        mid = duplicate["id"]
+        strengthen(
+            conn,
+            duplicate,
+            effective,
+            turn,
+            "remember" if draft.pinned else "mention",
+            config,
+        )
+        if draft.pinned and not duplicate["pinned"]:
+            conn.execute(
+                "UPDATE memories SET pinned=1,importance=max(importance,?),revision=revision+1 WHERE id=?",
+                (draft.importance, mid),
+            )
+    else:
+        uid = uuid.uuid4().hex
+        state = "expired" if end is not None and end <= now else "active"
+        if historic:
+            state = "superseded"
+        mid = insert(
+            conn,
+            "memories",
+            {
+                **asdict(who),
+                "owner_id": who.owner,
+                "uid": uid,
+                "family": family or uid,
+                "scope": scope,
+                "visibility": visibility(scope),
+                "audience": audience,
+                "text": text,
+                "kind": draft.kind,
+                "subject": draft.subject,
+                "attribute": draft.attribute,
+                "value": draft.value,
+                "polarity": draft.polarity,
+                "plan_status": draft.plan_status,
+                "state": state,
+                "pinned": int(draft.pinned),
+                "importance": draft.importance,
+                "confidence": draft.confidence,
+                "event_at": event_at,
+                "created_at": now,
+                "updated_at": now,
+                "valid_from": effective,
+                "valid_to": end,
+                "reinforced_at": min(effective, now),
+                "last_round": turn,
+                "source": source_kind,
+                "dedup_key": dedup_key(draft),
+                "supersedes": obsolete[0]["id"] if obsolete else None,
+            },
+        )
+        index_memory(conn, mid, text)
+    conn.executemany(
+        "INSERT OR IGNORE INTO memory_evidence(memory_id,evidence_id) VALUES (?,?)",
+        ((mid, eid) for eid in draft.evidence_ids),
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO entities VALUES (?,?,?,?)",
+        (
+            (mid, name, kind, rel)
+            for name, kind, rel in draft.entities[:24]
+            if kind in ENTITY_KINDS
+            and name
+            and len(name) <= 120
+            and len(rel) <= 120
+            and clean(name) == name
+            and clean(rel) == rel
+        ),
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO connections VALUES (?,?,?)",
+        (
+            (min(mid, other), max(mid, other), "同一属性")
+            for other in related[:6]
+            if other != mid
+        ),
+    )
+    return mid
+
+
+def rescope(conn: sqlite3.Connection, row: Row, scope: str, config: Config) -> None:
+    """Revoke past grants without implicitly publishing earlier private versions."""
+    who = Identity.from_row(row)
+    if who.source_session_id in config["isolated_sessions"] and scope != "session":
+        raise ValueError("强制隔离的会话不可共享")
+    new = who.audience(scope)
+    if row["scope"] == scope:
+        return
+    conn.execute(
+        "INSERT OR REPLACE INTO erasures SELECT 'grant', uid||':'||audience, ? "
+        "FROM memories WHERE family=?",
+        (time.time(), row["family"]),
+    )
+    history = conn.execute(
+        "SELECT * FROM memories WHERE family=? AND id<>?", (row["family"], row["id"])
+    ).fetchall()
+    for version in history:
+        original = Identity.from_row(version)
+        restricted = (
+            "session"
+            if (scope == "session" or version["scope"] == "session")
+            and (original.conversation_id and original.source_session_id)
+            else "persona_user"
+        )
+        conn.execute(
+            "UPDATE memories SET audience=?,scope=?,visibility='private',revision=revision+1 "
+            "WHERE id=?",
+            (original.audience(restricted), restricted, version["id"]),
+        )
+    conn.execute(
+        "UPDATE memories SET audience=?,scope=?,visibility=?,revision=revision+1,updated_at=? "
+        "WHERE id=?",
+        (new, scope, visibility(scope), time.time(), row["id"]),
+    )
+
+
+def stage_erasure(
+    conn: sqlite3.Connection,
+    ids: Iterable[int],
+    evidence_ids: Iterable[int] = (),
+    *,
+    replay: bool = False,
+) -> None:
+    """Compute the deletion closure for both preview and execution on a writer.
+
+    Explicit raw targets also revoke facts derived from them. If a selected
+    fact occurs in a longer summary, deleting that summary must not erase the
+    unrelated sources that contributed to it.
+    """
+    for table in ("wipe", "fragments"):
+        conn.execute(f"CREATE TEMP TABLE IF NOT EXISTS {table}(id INTEGER PRIMARY KEY)")
+        conn.execute(f"DELETE FROM {table}")
+    conn.execute(
+        "CREATE TEMP TABLE IF NOT EXISTS wipe_profiles(owner_id TEXT, persona_id TEXT, "
+        "PRIMARY KEY(owner_id,persona_id))"
+    )
+    conn.execute("DELETE FROM wipe_profiles")
+    conn.executemany("INSERT OR IGNORE INTO wipe VALUES (?)", ((i,) for i in ids))
+    conn.executemany(
+        "INSERT OR IGNORE INTO fragments VALUES (?)", ((i,) for i in evidence_ids)
+    )
+    if not replay:
+        conn.execute(
+            "INSERT OR IGNORE INTO wipe SELECT m.id FROM memory_evidence l JOIN memories m ON m.id=l.memory_id "
+            "WHERE l.evidence_id IN fragments AND m.kind<>'summary'"
+        )
+    conn.execute(
+        "INSERT OR IGNORE INTO wipe SELECT id FROM memories WHERE family IN "
+        "(SELECT family FROM memories WHERE id IN wipe)"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO fragments SELECT l.evidence_id FROM memory_evidence l "
+        "JOIN memories m ON l.memory_id=m.id WHERE m.id IN wipe AND "
+        "(m.kind<>'summary' OR NOT EXISTS (SELECT 1 FROM memory_evidence other "
+        "WHERE other.evidence_id=l.evidence_id AND other.memory_id NOT IN wipe))"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO wipe SELECT id FROM memories WHERE family IN "
+        "(SELECT family FROM memories WHERE kind='summary' AND id IN "
+        "(SELECT memory_id FROM memory_evidence WHERE evidence_id IN fragments))"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO wipe_profiles SELECT p.owner_id,p.persona_id FROM profiles p "
+        "WHERE (p.owner_id,p.persona_id) IN "
+        "(SELECT owner_id,persona_id FROM memories WHERE id IN wipe) "
+        "AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.owner_id=p.owner_id "
+        "AND m.persona_id=p.persona_id AND m.id NOT IN wipe)"
+    )
+
+
+def erase_staged(conn: sqlite3.Connection) -> int:
+    """Commit a staged deletion in its original transaction, retaining only tombstones."""
+    now = time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO erasures SELECT 'memory',uid,? FROM memories WHERE id IN wipe",
+        (now,),
+    )
+    conn.execute(
+        "INSERT OR REPLACE INTO erasures SELECT 'evidence',uid,? FROM evidence WHERE id IN fragments",
+        (now,),
+    )
+    # Invalidate any lease containing a revoked message. Requeue surviving
+    # unprocessed messages in that batch so a partial wipe cannot strand them.
+    conn.execute(
+        "INSERT OR REPLACE INTO buffers SELECT DISTINCT thread,? FROM evidence "
+        "WHERE job_id IN (SELECT job_id FROM evidence WHERE id IN fragments) "
+        "AND processed=0 AND id NOT IN fragments",
+        (now,),
+    )
+    conn.execute(
+        "DELETE FROM jobs WHERE id IN (SELECT job_id FROM evidence WHERE id IN fragments) "
+        "AND state IN ('running','pending','failed')"
+    )
+    conn.execute(
+        "DELETE FROM activity_days WHERE (owner_id,persona_id) IN "
+        "(SELECT owner_id,persona_id FROM evidence WHERE id IN fragments "
+        "UNION SELECT owner_id,persona_id FROM wipe_profiles)"
+    )
+    conn.execute("DELETE FROM profiles WHERE (owner_id,persona_id) IN wipe_profiles")
+    conn.execute(
+        "DELETE FROM buffers WHERE thread IN (SELECT thread FROM evidence WHERE id IN fragments) "
+        "AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.thread=buffers.thread "
+        "AND e.processed=0 AND e.job_id IS NULL AND e.id NOT IN fragments)"
+    )
+    conn.execute("DELETE FROM evidence WHERE id IN fragments")
+    removed = conn.execute("DELETE FROM memories WHERE id IN wipe").rowcount
+    conn.execute("DELETE FROM decisions")
+    for table in ("wipe", "fragments", "wipe_profiles"):
+        conn.execute(f"DELETE FROM {table}")
+    return removed
+
+
+def erase(
+    conn: sqlite3.Connection, ids: Iterable[int], evidence_ids: Iterable[int] = ()
+) -> int:
+    """Erase full version families and derivatives, journaling revocations for restore."""
+    stage_erasure(conn, ids, evidence_ids)
+    return erase_staged(conn)

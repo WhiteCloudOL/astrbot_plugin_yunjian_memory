@@ -1,0 +1,11 @@
+{
+  "include": [
+    "yun",
+    "main.py"
+  ],
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "basic",
+  "extraPaths": [
+    "../../.."
+  ]
+}

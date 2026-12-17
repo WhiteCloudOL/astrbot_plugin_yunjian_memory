@@ -1,0 +1,86 @@
+# Using the YunJian Memory dashboard
+
+[Dashboard and screenshots](../WEBUI.md) · [中文指南](../zh/webui.md)
+
+Sign in as the AstrBot dashboard administrator. Expand **Extensions** and open **云笺记忆**. If your sidebar groups views by plugin, expand the plugin first. On narrow screens, tap the current page name in the header to switch views. The theme control offers host, light and dark modes. The dashboard currently uses Chinese labels. This guide includes those labels to help you locate each control.
+
+The plugin includes the compiled interface. Opening the page through AstrBot requires no separate server, port, Node.js installation or local inference engine. All screenshots linked from this guide show the production interface with fictional demonstration data.
+
+**Protect administrator access.** The dashboard can display source messages and identities across users. Keep signed view URLs, exports and backups private. If access is denied, sign back in to AstrBot and reconnect. If a write times out, refresh and check the result before trying again.
+
+## Overview · 概览
+
+The trend panel shows new memories, successful retrievals, average injected tokens and retrieval latency for the current server day. Choose 7 or 14 days. Hover, tap or focus a chart and use the arrow keys to read individual points. Record details use the browser's local time zone.
+
+The status ring opens the full list. Select a state to filter the list. The “other” segment covers expired and superseded records. Expand **模型状态** to check which services are selected for extraction, embeddings, reranking and deep recall. A registered service may still fail because of connectivity or quota limits. The running task list and index progress refresh periodically while the page is visible and work is pending.
+
+## Memories · 记忆管理
+
+### Search and inspect
+
+1. Use the default local keyword search. Open **筛选** to restrict results by persona, user, conversation, source session, platform, adapter instance, bot, group, type, state, scope, visibility, importance, event date or pin status. Dates include both endpoints. Apply with **应用筛选**.
+2. Sort by update time, creation time, event time or importance. **时间线** groups records by event date. Page sizes range from 10 to 100 records. Changing the page or query clears the selection.
+3. To run semantic search, enter a query, check **语义搜索** and confirm. Both search and pagination can incur embedding charges. Results use relevance order. The timeline and other sort options are unavailable in this mode. Watch for fallback notices. After edits the list switches to local search to avoid an automatic paid request. Press **停止等待** to stop waiting and run the same query locally. An already submitted model request may still be billed.
+4. Open a record to review its owner, facts, period of validity, confidence, reinforcement history, decay curve and last retrieval reason. Expand **来源消息** for evidence and **历史版本** for revisions. Evidence can expire under the retention policy. Superseded and expired records are read-only.
+
+### Create, update or remove
+
+- Select **新建记忆** and choose a recent conversation, or enter stable platform IDs manually. Platform, adapter instance, bot, persona and user are required. Group chats also need a group ID. Session-scoped records require both the conversation and source session IDs. Changing between group and private chat clears the previous group and conversation identifiers.
+- **编辑** keeps the original identity. Check the event time, scope and entities before saving. Text is limited to 2,000 characters. If a revision conflicts, reopen the latest record and reapply the change.
+- **固定** protects against natural decay. Relevance and token limits still apply. Use **归档** to archive a record and **恢复** to restore an archived record. Permanently deleting any revision removes the entire version chain, associated evidence and derived summaries.
+- Select records on the same page, choose a batch action and press **执行**. Available actions include pinning, unpinning, archiving, restoring, changing scope or importance, merging and deleting. A merge requires matching ownership and access boundaries. The first selection is the target. Check the merged text before confirming. Deleting ten or more selected records requires typing **删除**.
+
+### Export and import
+
+**导出** creates a UTF-8 JSON or JSONL download from selected records or all filtered results. Semantic search requires an explicit selection. Exports are limited to 64 MiB. Filter large exports by time or owner. If the records change during the operation, refresh and retry.
+
+**导入** accepts 1–100 records and files up to 1 MiB. Use trusted exports from this version. The preview excludes superseded, expired, archived and missing-state rows. Review the identity and sharing scope of each remaining item. A confirmed import creates new records. It does not recreate source IDs, evidence, revision chains or grants. For a database restore, use the backup controls.
+
+## People · 人物
+
+Search by name, alias or user ID and filter by persona. A profile shows activity, linked entities and source records. Switch between the timeline, preferences, shared experiences and relationship or emotion entries. Profile tabs cover the most recent 160 records by event time. Use **全部** for the full list. Familiarity is an estimate. Follow relationship labels back to their source before treating them as verified.
+
+Use **编辑档案** to correct names and aliases. Set a matching cross-platform binding only after verifying that the private accounts belong to the same person. It may allow sharing within the same persona. To unlink, clear the binding and save. **清理此人物的记忆** includes private and group conversations for that identity and persona. Review the preview before confirming.
+
+## Graph · 图谱
+
+Search people, projects and memories or toggle a category. **范围与数量** limits the graph by persona, user and node count. It starts at 80 nodes and supports 30–250. Select a node to highlight immediate neighbors. Use **定位节点** to locate a node, **聚焦** to center it, **展开关联** to load its neighborhood and **查看记忆** to open a source record.
+
+Drag a node to move it or the background to pan. Zoom with the wheel, pinch or plus and minus controls. With the map focused, use the arrow keys, plus, minus and Home. Choose a destination in **查看路径** for the shortest connected path in the loaded graph. A missing path only describes the current subset.
+
+## Recall lab · 召回实验室
+
+1. Enter a simulated message and check all identity fields, including group or private chat. Optionally add a date range and up to four recent context lines of 256 characters each. The test budget ranges from 0 to 8,000 tokens and remains subject to global limits.
+2. The default **本地关键词** strategy runs locally with reranking off. Enable **对比策略** to compare two strategies. Automatic, dense, hybrid and deep retrieval or reranking may use paid services. Confirm before running. Press **停止等待** or leave the page to prevent the next comparison request. Completed results remain visible while you stay in the lab. An in-flight request may still finish and incur charges.
+3. Review intent, expanded query, retrieval paths and results. Expand candidates for fusion scores, keyword matches, vector similarity and filtering reasons. The output includes selected evidence, the injection preview, token usage, timings and cache status. These experiments leave reinforcement, access popularity and normal recall statistics unchanged.
+
+## Lifecycle · 生命周期
+
+Choose a memory type and forecast 7, 30, 90, 180 or 365 days ahead. The multiplier changes only the illustrated reinforcement curve. Database forecasts use current settings and show upcoming archives, protected records and maintenance jobs. The base transitions to fading, dormant and archived occur at 1, 3 and 5 half-lives. **调整半衰期** opens the corresponding setting. A simulation never saves configuration changes.
+
+## Usage · 用量
+
+Filter by date, persona, model and task. Switch between actual (**实际**), estimated (**估算**), injected (**注入**) and per-model (**模型**) trends. Per-task totals combine reported and estimated usage. Check provider billing for actual charges. Missing provider cache metrics appear as **不可用**. P50, P95 and P99 reflect matching retrieval samples. Storage, index size and queue length describe current system state independently of the historical filters.
+
+## Settings · 设置
+
+### Parameters · 参数设置
+
+All models are optional. Select services already configured in AstrBot and manage their credentials there. A blank extraction setting follows the conversation model. A blank deep recall setting reuses the extraction model. Embedding and reranking services can remain unset. Local keyword search needs no model runtime.
+
+**本地检索预算（毫秒）** controls local lookup and processing. Each extraction, embedding, reranking or deep verification request gets its own **单次模型超时（秒）**. The default is 60 seconds per request, configurable between 30 and 300 seconds. Presets preserve this value. A series of requests can take longer. The browser leaves these deadlines to the server for semantic searches and model-enabled experiments. Local-only experiments keep the ordinary read timeout. The provider, proxy or host may still end a connection earlier.
+
+| Preset | Typical use | Effect |
+| --- | --- | --- |
+| Light · 轻量 | Lower overhead | Local keyword retrieval and smaller local retrieval and injection budgets |
+| Balanced · 均衡 | Default daily use | Intent-based retrieval with the default budgets |
+| Deep · 深度 | More evidence for difficult queries | Higher local processing, source-retention and token budgets. Enables reranking and model verification when available, which may increase cost |
+
+All three share the same identity isolation and joint evidence selection. Presets preserve provider choices, sharing permissions and tool access. They only update the draft. Use **查找设置**, the group selector or **高级参数** to refine it. Press **检查并保存**, review the changes and warnings, then press **确认保存**. Imported settings and restored defaults also require confirmation. Configuration exports contain the active settings and can include private identifiers and sharing rules. On a version conflict, refresh and reapply the intended edits.
+
+### Maintenance and backups · 维护与备份
+
+Check database integrity and index status, retry failed jobs or process pending conversations. Rebuilding the index, processing conversations and retrying jobs can call paid providers. Filter AstrBot logs by the plugin name for further diagnostics. Remove private information before sharing logs.
+
+- **立即备份** creates a local backup on the server. To restore an existing backup, select it, type **恢复** and confirm. Restoration first backs up the current state and applies deletion protection. Old backup files may still contain subsequently deleted records. Protect them and remove obsolete copies separately.
+- **按用户、人格或会话清理** requires at least one user, persona or source session. Blank fields leave that dimension unrestricted. Click **预览清理范围** and check the memory, source evidence and profile counts. Even a zero-memory scope may contain evidence. Type **清理** to confirm permanent removal. If the affected data changes, preview the scope again.

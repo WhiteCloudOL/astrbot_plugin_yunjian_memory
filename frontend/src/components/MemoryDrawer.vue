@@ -1,0 +1,364 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import {
+  Archive,
+  ArchiveRestore,
+  CalendarDays,
+  History,
+  Info,
+  MessageSquareText,
+  Pencil,
+  Pin,
+  PinOff,
+  Save,
+  Shield,
+  Sparkles,
+  Trash2,
+} from '@lucide/vue'
+import { post, useLoad } from '../api'
+import { compact, dayText, memoryOwner, numberText, percent, stamp } from '../format'
+import {
+  entityKinds,
+  identityFields,
+  planStates,
+  scopes,
+  states,
+  types,
+  visibilityLabels,
+  type BatchAction,
+  type Identity,
+} from '../types'
+import { confirmAction, drawer, mutate, mutation, notify } from '../workspace'
+import DialogFrame from './DialogFrame.vue'
+import KindIcon from './KindIcon.vue'
+import MemoryEditor from './MemoryEditor.vue'
+import MemoryLinks from './MemoryLinks.vue'
+import State from './State.vue'
+import TrendChart from './TrendChart.vue'
+
+const props = defineProps<{ source: { id?: number; identity?: Identity } }>()
+const detail = useLoad(() => post('detail', { id: props.source.id! }), !!props.source.id)
+const memory = computed(() => detail.value?.memory)
+const editing = ref(!props.source.id)
+const dirty = ref(false)
+const title = computed(() => (editing.value ? (props.source.id ? '编辑记忆' : '新建记忆') : '记忆详情'))
+const historical = computed(() => memory.value && ['superseded', 'expired'].includes(memory.value.state))
+const chart = computed(() => {
+  const m = memory.value
+  if (!m?.half_life) return null
+  const span = Math.ceil(m.half_life * 5)
+  const days = Array.from({ length: 41 }, (_, i) => (span * i) / 40)
+  return {
+    labels: days.map((d) => numberText(d, 1) + ' 天'),
+    values: days.map((d) => 100 * m.activity * 2 ** (-d / m.half_life!)),
+  }
+})
+const origins: Record<string, string> = {
+  auto: '自动提取',
+  manual: '手动记录',
+  admin: '管理员录入',
+  image: '图片描述',
+  command: '用户指令',
+  web: '控制台',
+  import: '数据导入',
+  tool: '记忆工具',
+}
+const roles: Record<string, string> = {
+  user: '用户',
+  assistant: '机器人',
+  image: '图片描述',
+  manual: '手动录入',
+}
+watch(
+  () => props.source,
+  (src) => {
+    if (src.id) {
+      editing.value = false
+      dirty.value = false
+      void detail.run()
+    }
+  },
+)
+async function close(cancel = false) {
+  if (mutation.value) return
+  if (
+    dirty.value &&
+    !(await confirmAction('舍弃编辑内容？', '已填写但尚未保存的内容会丢失。', '舍弃', true))
+  )
+    return
+  dirty.value = false
+  if (cancel && props.source.id) editing.value = false
+  else drawer.value = null
+}
+async function apply(action: BatchAction) {
+  const m = memory.value
+  if (!m) return
+  const message = {
+    pin: '已固定',
+    unpin: '已解除固定',
+    archive: '已归档',
+    restore: '已恢复',
+    delete: '已彻底删除',
+    merge: '已合并',
+    scope: '已调整范围',
+    importance: '已调整重要性',
+  }
+  if (
+    action === 'delete' &&
+    !(await confirmAction(
+      '彻底删除这条记忆？',
+      memoryOwner(m) +
+        '\n「' +
+        compact(m.text, 95) +
+        '」\n选择任一版本都会删除整条历史版本链，以及关联的原文和派生摘要，无法撤销。',
+      '彻底删除',
+      true,
+    ))
+  )
+    return
+  await mutate(async () => {
+    await post('batch', { ids: [m.id], action, confirm: action === 'delete' })
+    notify(message[action])
+    if (action === 'delete') drawer.value = null
+    else await detail.run()
+  })
+}
+</script>
+<template>
+  <DialogFrame side :title="title" :busy="mutation" @close="close()">
+    <MemoryEditor
+      v-if="editing"
+      :identity="source.identity"
+      :detail="detail.value ?? undefined"
+      @dirty="dirty = $event"
+    />
+    <State
+      v-else-if="!memory || !detail.value"
+      :busy="detail.busy"
+      :error="detail.error"
+      @retry="detail.run()"
+    />
+    <template v-else>
+      <div class="stack">
+        <div class="row wrap">
+          <KindIcon :kind="memory.kind" />
+          <div class="grow stack tight">
+            <h3>
+              {{ types[memory.kind] }} <Pin v-if="memory.pinned" class="accent" aria-label="已固定" />
+            </h3>
+            <span class="hint">{{ memoryOwner(memory) }}</span>
+          </div>
+          <span class="badge" :class="memory.state"><i class="dot" />{{ states[memory.state] }}</span>
+        </div>
+        <p class="body-text pre">{{ memory.text }}</p>
+        <dl v-if="memory.attribute || memory.plan_status" class="kv">
+          <template v-if="memory.attribute"
+            ><dt>关联事实</dt>
+            <dd>
+              {{ [memory.subject, memory.attribute, memory.value].filter(Boolean).join(' · ') }}
+            </dd></template
+          >
+          <template v-if="memory.plan_status"
+            ><dt>计划进度</dt>
+            <dd>{{ planStates[memory.plan_status] }}</dd></template
+          >
+        </dl>
+        <div class="row wrap tight">
+          <span class="badge indigo"><Shield />{{ scopes[memory.scope] }}</span>
+          <span class="badge">{{ visibilityLabels[memory.visibility] }}</span>
+          <span class="badge">{{ origins[memory.source] || memory.source }}</span>
+          <span class="hint push">修订 {{ memory.revision }}</span>
+        </div>
+        <p v-if="detail.value.reason" class="notice"><Sparkles />最近召回 · {{ detail.value.reason }}</p>
+        <p v-else class="hint">暂无最近召回原因</p>
+        <p v-if="historical" class="notice warning">
+          <Info />历史版本只读。请通过历史版本列表查看后续修订。
+        </p>
+      </div>
+      <section class="inset stack">
+        <dl class="metric-grid">
+          <div>
+            <dt>重要性</dt>
+            <dd>{{ percent(memory.importance) }}</dd>
+          </div>
+          <div>
+            <dt>置信度</dt>
+            <dd>{{ percent(memory.confidence) }}</dd>
+          </div>
+          <div>
+            <dt>当前活跃度</dt>
+            <dd>{{ percent(memory.activity) }}</dd>
+          </div>
+        </dl>
+        <dl class="kv">
+          <dt>动态半衰期</dt>
+          <dd>{{ dayText(memory.half_life) }}</dd>
+          <dt>强化次数</dt>
+          <dd>{{ memory.reinforcements }} 次 · 稳定性 {{ numberText(memory.stability, 2) }} ×</dd>
+          <dt>上次有效强化</dt>
+          <dd>{{ stamp(memory.reinforced_at) }}</dd>
+        </dl>
+        <template v-if="chart && !historical">
+          <TrendChart
+            :labels="chart.labels"
+            :series="[{ name: '活跃度', color: 'var(--plot-blue)', values: chart.values }]"
+            title="未来活跃度"
+            :legend="false"
+            :height="136"
+            :maximum="100"
+            unit="%"
+          />
+          <p class="hint">按当前半衰期推算，假设之后不再强化。</p>
+        </template>
+        <p v-if="memory.pinned" class="hint">固定后不自然衰减，召回仍取决于相关性和预算。</p>
+      </section>
+      <section class="stack">
+        <h3 class="row"><CalendarDays class="accent" />时间信息</h3>
+        <dl class="kv">
+          <dt>发生时间</dt>
+          <dd>{{ stamp(memory.event_at) }}</dd>
+          <dt>生效时间</dt>
+          <dd>{{ stamp(memory.valid_from) }}</dd>
+          <dt>失效时间</dt>
+          <dd>{{ memory.valid_to ? stamp(memory.valid_to) : '未设定' }}</dd>
+          <dt>创建时间</dt>
+          <dd>{{ stamp(memory.created_at) }}</dd>
+          <dt>更新时间</dt>
+          <dd>{{ stamp(memory.updated_at) }}</dd>
+        </dl>
+      </section>
+      <section v-if="detail.value.entities.length" class="stack">
+        <h3>人物与实体</h3>
+        <div class="row wrap tight">
+          <span v-for="(entity, i) of detail.value.entities" :key="i" class="entity">
+            {{ entityKinds[entity.kind] || entity.kind }} · {{ entity.name }}
+            {{ entity.relation ? ' / ' + entity.relation : '' }}
+          </span>
+        </div>
+      </section>
+      <details class="fold" open>
+        <summary>
+          <MessageSquareText /> 来源消息 <small>{{ detail.value.evidence.length }} 条</small>
+        </summary>
+        <div class="stack">
+          <p v-if="!detail.value.evidence.length" class="hint">
+            没有可展示的来源片段，原文可能已过保留期。
+          </p>
+          <article v-for="e in detail.value.evidence" :key="e.id" class="evidence inset stack tight">
+            <div class="row between wrap">
+              <strong>{{ e.sender }} · {{ roles[e.role] || e.role }}</strong
+              ><time class="hint">{{ stamp(e.at) }}</time>
+            </div>
+            <p class="pre">{{ e.text }}</p>
+            <small class="muted"
+              >消息 {{ e.message_id || '—' }} <span v-if="e.reply_to"> · 引用 {{ e.reply_to }}</span></small
+            >
+            <small v-if="e.source_session_id" class="muted">会话 {{ e.source_session_id }}</small>
+          </article>
+          <dl class="kv">
+            <template v-for="(name, k) in identityFields" :key="k"
+              ><dt>{{ name }}</dt>
+              <dd>{{ memory[k] || '—' }}</dd></template
+            >
+          </dl>
+        </div>
+      </details>
+      <details class="fold" :open="!!detail.value.versions.length">
+        <summary>
+          <History /> 历史版本 <small>{{ detail.value.versions.length }} 条</small>
+        </summary>
+        <MemoryLinks v-if="detail.value.versions.length" :items="detail.value.versions" status />
+        <p v-else class="hint">暂无其他版本</p>
+      </details>
+      <section class="stack tight">
+        <h3>关联记忆</h3>
+        <MemoryLinks v-if="detail.value.related.length" :items="detail.value.related" owner />
+        <p v-else class="hint">暂无关联记忆</p>
+      </section>
+    </template>
+    <template #footer>
+      <template v-if="editing">
+        <button type="button" class="btn" :disabled="mutation" @click="close(true)">取消</button>
+        <button type="submit" form="memory-form" class="btn primary" :disabled="mutation">
+          <Save />保存记忆
+        </button>
+      </template>
+      <template v-else-if="memory">
+        <button
+          type="button"
+          class="icon-btn ghost danger"
+          title="彻底删除"
+          aria-label="彻底删除"
+          :disabled="mutation"
+          @click="apply('delete')"
+        >
+          <Trash2 />
+        </button>
+        <span class="push" />
+        <template v-if="!historical">
+          <button
+            type="button"
+            class="btn"
+            :disabled="mutation"
+            @click="apply(memory.pinned ? 'unpin' : 'pin')"
+          >
+            <PinOff v-if="memory.pinned" /><Pin v-else />{{ memory.pinned ? '解除固定' : '固定' }}
+          </button>
+          <button
+            v-if="memory.state === 'archived'"
+            type="button"
+            class="btn"
+            :disabled="mutation"
+            @click="apply('restore')"
+          >
+            <ArchiveRestore />恢复
+          </button>
+          <button v-else type="button" class="btn" :disabled="mutation" @click="apply('archive')">
+            <Archive />归档
+          </button>
+          <button type="button" class="btn primary" :disabled="mutation" @click="editing = true">
+            <Pencil />编辑
+          </button>
+        </template>
+      </template>
+    </template>
+  </DialogFrame>
+</template>
+<style scoped>
+.body-text {
+  font-size: 16px;
+  line-height: 1.75;
+}
+h3 .lucide {
+  width: 15px;
+  height: 15px;
+}
+.entity {
+  font-size: 13px;
+  padding: 4px 9px;
+  background: var(--teal-bg);
+  color: var(--teal);
+  border-radius: 8px;
+}
+.metric-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+.metric-grid dd {
+  font-size: 20px;
+}
+.evidence {
+  font-size: 13px;
+}
+.icon-btn.danger {
+  color: var(--red);
+}
+@media (max-width: 410px) {
+  .btn {
+    padding-inline: 9px;
+  }
+  .btn .lucide {
+    display: none;
+  }
+}
+</style>

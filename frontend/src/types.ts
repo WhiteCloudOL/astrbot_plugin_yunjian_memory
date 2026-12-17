@@ -1,0 +1,446 @@
+export const types = {
+  preference: '偏好',
+  fact: '事实',
+  episode: '经历',
+  important: '重要经历',
+  profile: '档案',
+  relation: '关系',
+  emotion: '情绪',
+  plan: '约定与计划',
+  core: '核心记忆',
+  working: '工作记忆',
+  status: '近期状态',
+  summary: '会话摘要',
+} as const
+export const states = {
+  active: '活跃',
+  fading: '淡化',
+  dormant: '休眠',
+  archived: '归档',
+  superseded: '已替代',
+  expired: '已失效',
+} as const
+export const scopes = {
+  persona_user: '当前人格与用户',
+  session: '当前会话',
+  user: '当前用户',
+  group: '当前群聊',
+  persona: '人格公共',
+  bot: '机器人公共',
+  custom: '自定义共享',
+} as const
+export const visibilityLabels = {
+  private: '私人',
+  group: '群聊',
+  public: '公共',
+  custom: '自定义',
+} as const
+export const planStates = {
+  pending: '待完成',
+  completed: '已完成',
+  cancelled: '已取消',
+  unknown: '未知',
+} as const
+export const entityKinds = {
+  person: '人物',
+  event: '事件',
+  place: '地点',
+  project: '项目',
+  topic: '主题',
+  relation: '关系',
+} as const
+export const nodeKinds = { ...entityKinds, memory: '记忆' } as const
+export const taskLabels: Record<string, string> = {
+  recall: '检索',
+  extract: '记忆提取',
+  embedding: '向量化',
+  rerank: '重排序',
+  deep: '深度回忆',
+  chat: '对话',
+  tool: '工具',
+  maintain: '维护',
+  maintenance: '维护',
+  reindex: '重建索引',
+  summarize: '会话总结',
+  backup: '备份',
+  index: '建立索引',
+  vector: '向量索引',
+}
+export const providerSlots = {
+  extract_provider: { label: '记忆提取', type: 'llm', fallback: '跟随会话' },
+  embedding_provider: { label: '向量检索', type: 'embedding', fallback: '不使用' },
+  rerank_provider: { label: '重排序', type: 'rerank', fallback: '不使用' },
+  deep_provider: { label: '深度回忆', type: 'llm', fallback: '复用提取模型' },
+} as const
+export const modes = {
+  keyword: '本地关键词',
+  auto: '自动选择',
+  dense: '仅语义',
+  hybrid: '混合检索',
+  deep: '深度回忆',
+} as const
+export type Mode = keyof typeof modes
+export type MemoryKind = keyof typeof types
+export type MemoryState = keyof typeof states
+export type Scope = keyof typeof scopes
+export type Visibility = keyof typeof visibilityLabels
+export type NodeKind = keyof typeof nodeKinds
+
+export const identityFields = {
+  platform_id: '平台',
+  adapter_id: '适配器实例',
+  bot_id: '机器人 ID',
+  persona_id: '人格 ID',
+  user_id: '用户 ID',
+  group_id: '群聊 ID',
+  conversation_id: '对话 ID',
+  source_session_id: '来源会话',
+} as const
+export type Identity = Record<keyof typeof identityFields, string>
+export const emptyIdentity: Identity = {
+  platform_id: '',
+  adapter_id: '',
+  bot_id: '',
+  persona_id: '',
+  user_id: '',
+  group_id: '',
+  conversation_id: '',
+  source_session_id: '',
+}
+export interface Memory extends Identity {
+  id: number
+  text: string
+  kind: MemoryKind
+  scope: Scope
+  visibility: Visibility
+  state: MemoryState
+  attribute: string
+  value: string
+  subject: string
+  plan_status: keyof typeof planStates | ''
+  source: string
+  event_at: number
+  created_at: number
+  updated_at: number
+  valid_from: number
+  valid_to: number | null
+  reinforced_at: number
+  stability: number
+  reinforcements: number
+  importance: number
+  confidence: number
+  pinned: boolean
+  activity: number
+  half_life: number | null
+  revision: number
+  deadline?: number
+}
+export interface Entity {
+  name: string
+  kind: keyof typeof entityKinds
+  relation: string
+}
+export interface Evidence {
+  id: number
+  message_id: string
+  text: string
+  sender: string
+  at: number
+  role: string
+  reply_to: string
+  source_session_id: string
+}
+export interface Detail {
+  memory: Memory
+  entities: Entity[]
+  evidence: Evidence[]
+  versions: Memory[]
+  related: Memory[]
+  reason: string
+}
+export interface MemoryFilter extends Partial<Identity> {
+  q?: string
+  semantic?: boolean
+  kind?: MemoryKind
+  scope?: Scope
+  visibility?: Visibility
+  state?: MemoryState
+  min_importance?: number
+  start?: number
+  end?: number
+  pinned?: boolean
+  ids?: number[]
+  page?: number
+  size?: number
+  sort?: 'updated_at' | 'created_at' | 'event_at' | 'importance'
+  order?: 'desc' | 'asc'
+}
+export interface Page<T> {
+  items: T[]
+  total: number
+}
+export interface IndexState {
+  state: 'off' | 'ready' | 'building' | 'failed'
+  total: number
+  indexed: number
+  pending: number
+  dimension: number
+  fingerprint: string
+  error: string
+  bytes: number
+}
+export interface Job {
+  id: number
+  kind: string
+  state: 'pending' | 'running' | 'done' | 'failed'
+  created_at: number
+  updated_at: number
+  error: string
+  attempts: number
+}
+export interface Model {
+  id: string
+  model: string
+  type: 'llm' | 'embedding' | 'rerank'
+}
+export interface Counts {
+  active: number
+  fading: number
+  dormant: number
+  archived: number
+}
+export interface Overview extends Counts {
+  total: number
+  people: number
+  today_new: number
+  today_hits: number
+  avg_tokens: number
+  latency_ms: number
+  cache_rate: number | null
+  db_bytes: number
+  index: IndexState
+  queue: number
+  jobs: Job[]
+  models: Model[]
+  providers: Record<keyof typeof providerSlots, string>
+  recent: Memory[]
+  trend: { day: string; new: number; recalls: number; hits: number; tokens: number }[]
+  warnings: string[]
+  identities: Identity[]
+  personas: string[]
+}
+export interface Person extends Identity {
+  name: string
+  aliases: string[]
+  count: number
+  last_at: number
+  familiarity: number
+  binding: string
+}
+export interface Profile {
+  person: Person
+  memories: Memory[]
+  relations: (Entity & { memory_id: number })[]
+  history: { day: string; count: number }[]
+}
+export interface GraphNode {
+  id: string
+  label: string
+  kind: NodeKind
+  memory_id: number | null
+  detail: string
+}
+export interface GraphEdge {
+  source: string
+  target: string
+  label: string
+}
+export interface Graph {
+  nodes: GraphNode[]
+  edges: GraphEdge[]
+  truncated: boolean
+}
+
+export interface Candidate {
+  id: number
+  text: string
+  score: number
+  keywords: string[]
+  similarity: number | null
+  paths: string[]
+  reason: string
+  kind: MemoryKind
+  event_at: number
+}
+export interface LabResult {
+  intent: string
+  query: string
+  keywords: string[]
+  paths: Record<string, { id: number; text: string; score: number }[]>
+  stages: Record<string, number>
+  candidates: Candidate[]
+  selected: Candidate[]
+  text: string
+  tokens: number
+  estimated: boolean
+  budget: number
+  cache: Record<string, boolean>
+  elapsed_ms: number
+  degraded: string[]
+}
+export interface Curve {
+  kind: MemoryKind
+  half_life: number | null
+  fading_days: number | null
+  dormant_days: number | null
+  archive_days: number | null
+}
+export interface Lifecycle {
+  curves: Curve[]
+  upcoming: Memory[]
+  protected: Memory[]
+  jobs: Job[]
+  forecast: Counts
+}
+export interface TokenUsage {
+  input: number
+  output: number
+  estimated_input: number
+  estimated_output: number
+  injected: number
+  embedding: number
+  rerank: number
+  extract: number
+  deep: number
+}
+export interface Usage extends TokenUsage {
+  cache_read: number | null
+  cache_miss: number | null
+  cache_rate: number | null
+  p50: number
+  p95: number
+  p99: number
+  queue: number
+  db_bytes: number
+  index_bytes: number
+  failures: number
+  degraded: number
+  calls: number
+  trend: (TokenUsage & { day: string })[]
+  tasks: string[]
+  models: string[]
+}
+
+export type Value = string | number | boolean | string[]
+export type Values = Record<string, Value>
+export interface Field {
+  type: 'int' | 'float' | 'string' | 'text' | 'bool' | 'list'
+  description: string
+  hint?: string
+  options?: string[]
+  labels?: string[]
+  _special?: string
+  default: Value
+  slider?: { min: number; max: number; step: number }
+}
+export type Preset = 'light' | 'balanced' | 'deep'
+export interface Settings {
+  presets: Record<Preset, Values>
+  schema: Record<string, Field>
+  values: Values
+  version: string
+  models: Model[]
+  groups: { key: string; title: string; keys: string[]; advanced: string[] }[]
+  bounds: Record<string, [number, number]>
+}
+export interface Diagnostics {
+  index: IndexState
+  jobs: Job[]
+  backups: { name: string; bytes: number; created_at: number }[]
+  db_bytes: number
+  queue: number
+  fts: boolean
+  schema_version: number
+  integrity: string
+  warnings: string[]
+}
+export type Maintenance =
+  'backup' | 'restore' | 'remove_backup' | 'reindex' | 'maintain' | 'summarize' | 'check' | 'retry'
+export type BatchAction =
+  'pin' | 'unpin' | 'archive' | 'restore' | 'delete' | 'merge' | 'scope' | 'importance'
+export type SaveInput = Pick<
+  Memory,
+  'text' | 'kind' | 'scope' | 'importance' | 'pinned' | 'plan_status'
+> & {
+  identity: Identity
+  entities: Entity[]
+  event_at?: number
+  id?: number
+  revision?: number
+  confirm?: boolean
+}
+export interface LabInput {
+  identity: Identity
+  text: string
+  budget: number
+  mode: Mode
+  rerank: boolean
+  start?: number
+  end?: number
+  recent?: string[]
+  allow_models: boolean
+}
+
+export type Imported = Pick<
+  Memory,
+  | keyof Identity
+  | 'text'
+  | 'kind'
+  | 'scope'
+  | 'importance'
+  | 'pinned'
+  | 'event_at'
+  | 'plan_status'
+  | 'state'
+>
+type Count = { count: number }
+export type PurgePreview = Count & { evidence_count: number; profile_count: number; snapshot: string }
+type List = Page<Memory> & { page: number; size: number }
+type Read = Record<string, never>
+export type Routes = {
+  overview: [Read, Overview]
+  memories: [MemoryFilter, List & { degraded: string[] }]
+  detail: [{ id: number }, Detail]
+  save: [Omit<SaveInput, 'entities'> & { entities?: Entity[] }, { memory: Memory }]
+  batch: [
+    {
+      ids: number[]
+      action: BatchAction
+      confirm?: boolean
+      scope?: Scope
+      importance?: number
+      text?: string
+    },
+    Count,
+  ]
+  purge: [Partial<Identity & PurgePreview> & { confirm?: boolean }, PurgePreview]
+  export: [MemoryFilter, List]
+  import: [{ items: Imported[]; confirm: true }, Count]
+  people: [{ q?: string; page?: number; size?: number; persona_id?: string }, Page<Person>]
+  person: [{ identity: Identity }, Profile]
+  profile: [
+    { identity: Identity; name: string; aliases: string[]; binding: string; confirm: true },
+    { person: Person },
+  ]
+  graph: [
+    { q?: string; kind?: NodeKind; focus?: string; limit?: number; persona_id?: string; user_id?: string },
+    Graph,
+  ]
+  lab: [LabInput, LabResult]
+  lifecycle: [{ days?: number }, Lifecycle]
+  usage: [{ start?: number; end?: number; persona_id?: string; model?: string; task?: string }, Usage]
+  settings: [Read, Settings]
+  configure: [{ values: Values; version: string; confirm: true }, Settings]
+  maintenance: [{ action: Maintenance; name?: string; id?: number; confirm?: boolean }, { message: string }]
+  diagnostics: [Read, Diagnostics]
+}

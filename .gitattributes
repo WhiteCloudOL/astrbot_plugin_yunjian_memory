@@ -1,0 +1,15 @@
+* text=auto eol=lf
+*.png binary
+/.gitignore export-ignore
+/.gitattributes export-ignore
+/.github export-ignore
+/AGENTS.md export-ignore
+/assets export-ignore
+/benchmarks export-ignore
+/docs export-ignore
+/frontend export-ignore
+/pyrightconfig.json export-ignore
+/ruff.toml export-ignore
+/pytest.ini export-ignore
+/scripts export-ignore
+/tests export-ignore

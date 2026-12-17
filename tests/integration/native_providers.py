@@ -1,0 +1,161 @@
+"""Exercise native HTTP adapters entirely in memory, with no live credentials."""
+
+import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import httpx
+from astrbot.core.provider.sources.openai_embedding_source import (
+    OpenAIEmbeddingProvider,
+)
+from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
+from astrbot.core.provider.sources.vllm_rerank_source import VLLMRerankProvider
+
+
+async def probe(memory) -> None:
+    """Check per-call deadlines and payload limits without mutating shared clients."""
+    seconds = 137
+    seen = []
+    models = {"timeout": 3, "id": "synthetic"}
+    chat = ProviderOpenAIOfficial(
+        {
+            **models,
+            "type": "openai_chat_completion",
+            "key": ["example"],
+            "api_base": "https://mock.invalid/v1",
+            "model": "chat",
+            "custom_extra_body": {"max_tokens": 9000},
+        },
+        {},
+    )
+    embed = OpenAIEmbeddingProvider(
+        {
+            **models,
+            "type": "openai_embedding",
+            "embedding_api_key": "example",
+            "embedding_api_base": "https://mock.invalid/v1",
+            "embedding_model": "vector",
+        },
+        {},
+    )
+    ranker = VLLMRerankProvider(
+        {
+            **models,
+            "type": "vllm_rerank",
+            "rerank_model": "rank",
+            "rerank_api_base": "https://mock.invalid",
+        },
+        {},
+    )
+    context = SimpleNamespace(
+        get_all_embedding_providers=lambda: [embed],
+        get_all_providers=lambda: [chat],
+        get_all_rerank_providers=lambda: [ranker],
+    )
+    config = {
+        **memory.config,
+        "model_timeout": seconds,
+        "daily_calls": 5,
+        "extract_provider": "synthetic",
+        "embedding_provider": "synthetic",
+        "rerank_provider": "synthetic",
+        "deep_llm": True,
+    }
+    service = type(memory.provider)(context, memory.db, config)
+
+    def respond(request):
+        assert request.url.host == "mock.invalid"
+        assert request.extensions["timeout"]["read"] == seconds
+        payload = json.loads(request.content)
+        if request.url.path.endswith("embeddings"):
+            seen.append("embedding")
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {"embedding": [0.25, 0.75], "index": 0, "object": "embedding"}
+                    ],
+                    "model": "vector",
+                    "usage": {"prompt_tokens": 2, "total_tokens": 2},
+                },
+            )
+        seen.append(payload["max_tokens"])
+        return httpx.Response(
+            200,
+            json={
+                "id": "local",
+                "model": "chat",
+                "object": "chat.completion",
+                "created": 1,
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "{}"},
+                        "index": 0,
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 3,
+                    "completion_tokens": 1,
+                    "total_tokens": 4,
+                },
+            },
+        )
+
+    @asynccontextmanager
+    async def rerank_post(url, **kwargs):
+        assert url == "https://mock.invalid/v1/rerank"
+        assert kwargs["timeout"] == seconds
+        seen.append("rank")
+
+        async def read():
+            return {
+                "results": [
+                    {"index": 1, "relevance_score": 0.9},
+                    {"index": 0, "relevance_score": 0.3},
+                ]
+            }
+
+        yield SimpleNamespace(raise_for_status=lambda: None, json=read)
+
+    try:
+        for source in (chat, embed):
+            original = source.client
+            source.client = original.with_options(
+                http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond))
+            )
+            await original.close()
+        assert await service.complete("test", persona_id="demo", lab=True) == "{}"
+        assert await service.deep("test", persona_id="demo", lab=True) == "{}"
+        assert await service.embed(
+            ["input"], query=True, persona_id="demo", lab=True
+        ) == [[0.25, 0.75]]
+        assert await service.embed(
+            ["input"], query=False, persona_id="demo", lab=True
+        ) == [[0.25, 0.75]]
+        with patch.object(type(ranker.client), "post", side_effect=rerank_post):
+            assert await service.rerank(
+                "test", ["a", "b"], persona_id="demo", lab=True
+            ) == [0.3, 0.9]
+        assert seen == [2048, 768, "embedding", "embedding", "rank"], seen
+        assert chat.provider_config["custom_extra_body"] == {"max_tokens": 9000}
+        assert (
+            ranker.client.timeout.total
+            == chat.client.timeout
+            == embed.client.timeout
+            == 3
+        )
+        try:
+            await service.complete("blocked", persona_id="demo", lab=True)
+        except RuntimeError as exc:
+            assert "quota" in str(exc)
+        else:
+            raise AssertionError("Daily quota bypassed")
+        print(
+            "Provider SDK timeouts, token caps, reranking, quota and client isolation: OK"
+        )
+    finally:
+        for source in (chat, embed, ranker):
+            await source.terminate()
