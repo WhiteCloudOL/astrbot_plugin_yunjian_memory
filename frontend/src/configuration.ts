@@ -79,6 +79,7 @@ export function validateFile(raw: unknown, settings: Settings): Values {
   // Missing fields in older exports must not reset a newer access decision.
   for (const key of [
     'activity_log',
+    'commands_enabled',
     'full_capture',
     'instant_llm',
     'capture_replies',

@@ -37,7 +37,7 @@ _JOBS = {
     "重建索引": "reindex",
     "维护": "maintain",
 }
-_HELP = """云笺记忆  ·  使用指南
+_HELP = """云笺记忆  ·  管理员指南
 也可以用 {prefix}yj 或 {prefix}yunjian
 
 记下与回忆
@@ -55,8 +55,7 @@ _HELP = """云笺记忆  ·  使用指南
 {prefix}云笺 清空  ·  清除当前机器人下本人所有人格的记忆
 删除前需在 2 分钟内发送确认码
 
-回忆和查看列表请用私聊，群里不展示个人记忆"""
-_ADMIN_HELP = """
+回忆和查看列表请用私聊，群里不展示个人记忆
 
 管理员工具
 {prefix}云笺 统计  ·  记录数量与索引进度
@@ -191,8 +190,13 @@ def _mine(conn: sqlite3.Connection, access: Access) -> dict[int, str]:
     }
 
 
-async def command(memory: Memory, event: Any, line: str) -> str:
+async def command(memory: Memory, event: Any, line: str) -> str | None:
     """Dispatch a bilingual memory command using only verified event attributes."""
+    # Recheck on execution even if the host overrides a registered permission.
+    if not memory.config["commands_enabled"]:
+        return None
+    if not event.is_admin():
+        return "云笺命令仅限 AstrBot 管理员"
     name, _, text = clean(line).partition(" ")
     name = _ALIASES.get(name.lower(), name)
     text = text.strip()
@@ -201,13 +205,10 @@ async def command(memory: Memory, event: Any, line: str) -> str:
     )
     prefix = "/" if "/" in prefixes or not prefixes else prefixes[0]
     if not name or name == "帮助" or name not in _ALIASES.values():
-        guide = _HELP + (_ADMIN_HELP if event.is_admin() else "")
-        return guide.format(prefix=prefix)
+        return _HELP.format(prefix=prefix)
     if not memory.ready:
         return "云笺暂未就绪，请稍后再试"
     if name in (*_JOBS, "统计", "诊断"):
-        if not event.is_admin():
-            return "该操作仅限 AstrBot 管理员"
         if name in ("统计", "诊断"):
             total, waiting = await memory.db.read(
                 lambda c: (

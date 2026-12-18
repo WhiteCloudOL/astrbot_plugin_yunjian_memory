@@ -482,6 +482,42 @@ test('graph highlights real paths, follows links and bounds a large neighborhood
   await expect.poll(() => host.requests('graph').at(-1)?.kind).toBe('project')
 })
 
+test('recent lab identities switch both the chat form and the submitted scope', async ({ host }) => {
+  const dm = sample(0)
+  const room = {
+    ...dm,
+    group_id: 'book-club',
+    conversation_id: 'group-window',
+    source_session_id: 'webchat-01:GroupMessage:book-club',
+  }
+  host.rows = [room, dm]
+  const f = await host.open()
+  await navigate(f, '召回实验室', '.controls')
+  await f.getByLabel('模拟消息').fill('上次聊过什么？')
+  const recent = f.getByLabel('从近期会话选择')
+  const group = f.getByLabel('群聊 ID')
+  await expect(group).toHaveValue(room.group_id)
+  for (const [index, expected] of [
+    ['1', dm],
+    ['0', room],
+  ] as const) {
+    await pick(recent, index)
+    await expect(f.locator('.summary')).toHaveCount(0)
+    await expect(button(f, expected.group_id ? '群聊' : '私聊')).toHaveAttribute('aria-pressed', 'true')
+    if (expected.group_id) {
+      await expect(group).toHaveValue(room.group_id)
+      await expect(group).toHaveAttribute('required', '')
+    } else await expect(group).toHaveCount(0)
+    await button(f, '运行实验').click()
+    await expect(f.locator('.summary')).toBeVisible()
+    await expect.poll(() => host.requests('lab').at(-1)?.identity).toEqual(identityOf(expected))
+  }
+  await button(f, '私聊').click()
+  await expect(group).toHaveCount(0)
+  await expect(f.getByLabel('来源会话')).toHaveValue('')
+  await expect(f.getByLabel('对话 ID')).toHaveValue('')
+})
+
 test('local lab stays offline, comparing model strategies needs approval, and a group can yield no result', async ({
   host,
 }) => {
@@ -817,6 +853,26 @@ test('activity logging can be changed without a model or access warning', async 
   await button(f, '确认保存').click()
   await expect(f.locator('dialog')).toHaveCount(0)
   expect(host.settings.values.activity_log).toBe('详细')
+})
+
+test('a legacy settings import must not reactivate disabled chat commands', async ({ host }) => {
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  await f.getByLabel('查找设置').fill('管理员聊天命令')
+  const toggle = f.locator('[data-setting=commands_enabled] input')
+  await expect(toggle).toBeChecked()
+  await toggle.uncheck()
+  await button(f, '检查并保存').click()
+  await expect(f.locator('dialog')).toContainText('所有云笺聊天命令将静默关闭')
+  await button(f, '确认保存').click()
+  await expect(f.locator('dialog')).toHaveCount(0)
+  expect(host.settings.values.commands_enabled).toBe(false)
+  const older = { ...host.settings.values }
+  delete older.commands_enabled
+  await f.locator('input[type=file]').setInputFiles(upload(JSON.stringify(older)))
+  await expect(f.getByText('文件与当前设置一致')).toBeVisible()
+  await expect(toggle).not.toBeChecked()
+  await expect(button(f, '检查并保存')).toBeDisabled()
 })
 
 test('configuration validation, file preview and replacing the draft with defaults', async ({

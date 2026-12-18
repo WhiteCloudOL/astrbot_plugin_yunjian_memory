@@ -124,11 +124,20 @@ const warnings = computed(() => {
     messages.push('采集白名单将停用，原有准入和拒绝规则继续生效')
   if (changedKeys.value.includes('default_scope'))
     messages.push('默认私人范围只用于之后采集的消息和新建的手动记忆，已有记忆和排队消息的范围不会改变')
+  if (changedKeys.value.includes('commands_enabled'))
+    messages.push(
+      draft.value.commands_enabled
+        ? '仅 AstrBot 管理员可以使用云笺聊天命令'
+        : '所有云笺聊天命令将静默关闭，仍可在管理页重新开启',
+    )
   if (
     groups.includes('tools') ||
     data.value.groups.some(
       (g) =>
-        g.key === 'privacy' && g.keys.some((k) => k !== 'default_scope' && changedKeys.value.includes(k)),
+        g.key === 'privacy' &&
+        g.keys.some(
+          (k) => !['default_scope', 'commands_enabled'].includes(k) && changedKeys.value.includes(k),
+        ),
     )
   )
     messages.push('访问范围或工具权限将变化，请核对允许的身份与授权对象')

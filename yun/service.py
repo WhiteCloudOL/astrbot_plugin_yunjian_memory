@@ -211,21 +211,19 @@ class Memory:
             ):
                 raise ValueError("配置已变化，请刷新后重试")
             old = self.config
-            # Private defaults apply at admission only. A save affecting no
-            # read grants must not cancel an already authorized provider call.
-            in_place = {
-                **old,
-                "activity_log": updated["activity_log"],
-                "default_scope": updated["default_scope"],
-            } == updated
+            # These fields are read at admission and do not change existing grants.
+            live = {
+                key: updated[key]
+                for key in ("activity_log", "default_scope", "commands_enabled")
+            }
+            in_place = {**old, **live} == updated
             if not in_place:
                 await self._stop()
             try:
                 if not await self.native.save_config_async(nested(updated)):
                     raise ValueError("配置已被其他操作更新，请刷新")
                 if in_place:
-                    old["default_scope"] = updated["default_scope"]
-                    old["activity_log"] = updated["activity_log"]
+                    old.update(live)
                     self.activity.level = updated["activity_log"]
                 else:
                     self.config = updated

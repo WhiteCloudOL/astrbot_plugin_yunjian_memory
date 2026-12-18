@@ -63,7 +63,7 @@ Drag a node to move it or the background to pan. Zoom with the wheel, pinch or p
 
 ## Recall lab · 召回实验室
 
-1. Enter a simulated message and check all identity fields, including group or private chat. Optionally add a date range and up to four recent context lines of 256 characters each. The test budget ranges from 0 to 8,000 tokens and remains subject to global limits.
+1. Enter a simulated message and select a recent conversation. Direct chats hide the group ID. Group chats fill it in automatically. Switching the type manually clears the group, conversation and source session IDs. Run the experiment again after changing identity. Optionally add a date range and up to four recent context lines of 256 characters each. The test budget ranges from 0 to 8,000 tokens and remains subject to global limits.
 2. The default **本地关键词** strategy runs locally with reranking off. Enable **对比策略** to compare two strategies. Automatic, dense, hybrid and deep retrieval or reranking may use paid services. Confirm before running. Press **停止等待** or leave the page to prevent the next comparison request. Completed results remain visible while you stay in the lab. An in-flight request may still finish and incur charges.
 3. Review intent, expanded query, retrieval paths and results. Expand candidates for fusion scores, keyword matches, vector similarity and filtering reasons. The output includes selected evidence, the injection preview, token usage, timings and cache status. These experiments leave reinforcement, access popularity and normal recall statistics unchanged.
 
@@ -78,6 +78,8 @@ Filter by date, persona, model and task. Switch between **实际**, **估算**, 
 ## Settings · 设置
 
 ### Parameters · 参数设置
+
+**记忆范围与隐私 → 管理员聊天命令** is on by default. Only AstrBot administrators can use chat commands and their aliases. Turning it off suppresses command replies and the default chat model fallback for those commands. The dashboard and regular conversation remain available.
 
 Automatic extraction and summaries need an AstrBot chat provider. Blank extraction settings follow the conversation. Verification can reuse the extraction or chat model. Embeddings and reranking are optional. Manual notes and local retrieval work without a model runtime
 

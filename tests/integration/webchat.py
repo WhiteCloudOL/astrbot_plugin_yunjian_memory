@@ -167,6 +167,7 @@ async def check_turns(instance, post):
         )
     )
     personal = adapter.create_event(obj)
+    personal.role = "admin"
     listed = [r async for r in instance.yunjian(personal, "我的记忆")]
     assert "芒果" in listed[0].get_plain_text()
     assert await matching("我喜欢吃芒果") == links

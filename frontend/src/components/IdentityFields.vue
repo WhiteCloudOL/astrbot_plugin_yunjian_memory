@@ -1,25 +1,29 @@
 <script setup lang="ts">
 import Choice from '../components/Choice.vue'
-import { memoryOwner } from '../format'
 import { computed, ref, watch } from 'vue'
 import { ContactRound } from '@lucide/vue'
-import { identityOf } from '../format'
+import { identityOf, memoryOwner } from '../format'
 import { identityFields, type Identity } from '../types'
 import { overview, personaOptions } from '../workspace'
 const props = defineProps<{ requireSession?: boolean; requireGroup?: boolean }>()
 const value = defineModel<Identity>({ required: true })
-const identities = computed(() => overview.value?.identities ?? [])
+const identities = computed(() =>
+  (overview.value?.identities ?? []).filter((i) => !props.requireGroup || i.group_id),
+)
 const privateChat = ref(!value.value.group_id && !props.requireGroup)
 const picked = computed(() =>
-  identities.value.findIndex((i) =>
-    Object.keys(identityFields).every((k) => i[k as keyof Identity] === value.value[k as keyof Identity]),
+  identities.value.findIndex(
+    (i) =>
+      !i.group_id === privateChat.value &&
+      Object.keys(identityFields).every((k) => i[k as keyof Identity] === value.value[k as keyof Identity]),
   ),
 )
 const required = ['platform_id', 'adapter_id', 'bot_id', 'persona_id', 'user_id']
 function choose(index: number) {
-  if (index < 0) return
-  value.value = identityOf(identities.value[index])
-  privateChat.value = !props.requireGroup && !value.value.group_id
+  const selected = identities.value[index]
+  if (!selected) return
+  privateChat.value = !selected.group_id
+  value.value = identityOf(selected)
 }
 function toggleChat(isPrivate: boolean) {
   if (privateChat.value === isPrivate) return

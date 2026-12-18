@@ -59,6 +59,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         }[name]
         assert not {
             "capture_sessions",
+            "commands_enabled",
             "allow_groups",
             "allow_users",
             "custom_rules",
@@ -285,6 +286,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert [r["state"] for r in states].count("full") == 2
         assert all(set(r) == {"state", "at"} for r in states)
         pause = incoming("/云笺 暂停", group="A", user="burst")
+        pause.role = "admin"
         await pipeline.execute(pause)
         assert "暂停" in pause.get_result().get_plain_text()
         instance.intake.start()
@@ -383,10 +385,51 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             "Host passive dispatch, peer routing, no wake, admission, cross-origin isolation and idempotence: OK"
         )
         cfg["wake_prefix"] = ["!"]
+        assert settings["values"]["commands_enabled"]
+        for text in ("!云笺 帮助", "!yj remember 不应写入", "!yunjian clear"):
+            denied_event = incoming(text, group="A")
+            await pipeline.execute(denied_event)
+            assert denied_event.is_stopped() and not runtime_calls
+            assert not await read(
+                "SELECT id FROM evidence WHERE message_id=?",
+                denied_event.message_obj.message_id,
+            )
+        # Direct invocation must still reject a member even if the host changes
+        # the registered permission, including personal and destructive commands.
+        for arg in (
+            "帮助",
+            "remember 不应写入",
+            "我的记忆",
+            "暂停",
+            "清空",
+            "确认 123456",
+        ):
+            blocked = [r async for r in instance.yunjian(incoming("yj " + arg), arg)]
+            assert "仅限 AstrBot 管理员" in blocked[0].get_plain_text()
+        scheduler = mem.scheduler
+        await set_policy(commands_enabled=False)
+        for role in ("admin", "member"):
+            for text in ("!云笺", "!yj help", "!yunjian 记住 不应写入"):
+                silent = incoming(text)
+                silent.role = role
+                await pipeline.execute(silent)
+                assert not silent.sends and not runtime_calls
+                assert not silent.get_extra("activated_handlers")
+                assert not silent.get_result() or not silent.get_result().chain
+                assert not [r async for r in instance.yunjian(silent, "帮助")]
+        await asyncio.wait_for(instance.intake.pending.join(), 5)
+        assert not await read(
+            "SELECT id FROM evidence WHERE text LIKE '%不应写入%' OR text='云笺'"
+        )
+        await dispatch(incoming("同伴指令", group="A"), peer=True)
+        await set_policy(commands_enabled=True)
+        assert mem.scheduler is scheduler
+        print("Administrator permission, silent aliases and live command switch: OK")
         help_event = incoming("!云笺 帮助", group="A")
+        help_event.role = "admin"
         await pipeline.execute(help_event)
         guide = help_event.get_result().get_plain_text()
-        assert "!云笺 回忆 乌龙茶" in guide and "管理员工具" not in guide
+        assert "!云笺 回忆 乌龙茶" in guide and "管理员工具" in guide
         assert "。" not in guide
         admin = incoming("云笺 帮助")
         admin.role = "admin"
@@ -394,6 +437,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert "!云笺 诊断" in admin_guide[0].get_plain_text()
         cfg["wake_prefix"] = ["!", "/"]
         explicit = incoming("!云笺 记住 我喜欢喝普洱茶", group="A")
+        explicit.role = "admin"
         await pipeline.execute(explicit)
         assert explicit.is_wake and explicit.get_message_str().startswith("云笺")
         await asyncio.wait_for(instance.intake.pending.join(), 5)
@@ -434,6 +478,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             "我住在杭州",
         ):
             command_event = incoming("云笺 记住 " + body)
+            command_event.role = "admin"
             replies = [r async for r in instance.yunjian(command_event, "记住 " + body)]
             assert "已记住" in replies[0].get_plain_text()
         notes = incoming("给我看看证据和原话")

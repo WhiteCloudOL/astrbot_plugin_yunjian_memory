@@ -51,11 +51,16 @@ const modesToTest = computed(() => (compare.value ? [mode.value, alternate.value
 const costly = computed(() => modesToTest.value.some((m) => m !== 'keyword'))
 const examples = ['我们上个月聊过的项目进展到哪一步了？', '我现在喜欢喝什么？', '上次答应一起做什么？']
 let generation = 0
-watch(changed, () => {
-  generation++
-  running.value = false
-  trials.value = []
-})
+watch(
+  [changed, identity],
+  () => {
+    generation++
+    running.value = false
+    trials.value = []
+    error.value = ''
+  },
+  { deep: true },
+)
 onBeforeUnmount(() => {
   generation++
 })

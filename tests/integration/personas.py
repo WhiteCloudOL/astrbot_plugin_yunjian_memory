@@ -19,6 +19,7 @@ async def check_personas(instance, event, post):
 
     async def command(arg, ev=None):
         incoming = ev or event("云笺 " + arg, user)
+        incoming.role = "admin"
         replies = [r async for r in instance.yunjian(incoming, arg)]
         return replies[0].get_plain_text()
 

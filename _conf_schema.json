@@ -37,7 +37,7 @@
         "description": "自动采集",
         "type": "bool",
         "default": true,
-        "hint": "关闭后，被动和模型请求两条自动采集路径都停止。手动记住与召回独立。可用 /云笺 暂停 逐人关闭"
+        "hint": "关闭后，被动和模型请求两条自动采集路径都停止。手动保存与召回独立。要排除指定账号，请在记忆范围与隐私中设置拒绝名单"
       },
       "full_capture": {
         "description": "全量记忆",
@@ -184,6 +184,12 @@
           "session",
           "user"
         ]
+      },
+      "commands_enabled": {
+        "description": "管理员聊天命令",
+        "type": "bool",
+        "default": true,
+        "hint": "仅 AstrBot 管理员可用 /云笺、/yj 和 /yunjian。关闭后所有人发送这些命令均无回复，管理页、日常对话采集和召回不受影响"
       },
       "group_recall": {
         "description": "读取本群公共记忆",

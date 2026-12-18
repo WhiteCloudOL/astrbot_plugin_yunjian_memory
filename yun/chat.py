@@ -79,7 +79,7 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
                 req.func_tool.remove_tool(name)
         return
     text = arrival.text
-    if text.startswith(COMMANDS):
+    if COMMANDS.match(text):
         memory.activity.debug("chat skipped reason=command")
         return
     key = arrival.source.key

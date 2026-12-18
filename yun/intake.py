@@ -23,7 +23,7 @@ from .write.quality import explicit_body
 EDIT = re.compile(
     r"^(?:请|麻烦)?把[「“](.{1,200})[」”]改成[「“](.{1,1000})[」”][。.!！]?$"
 )
-COMMANDS = ("/", "云笺 ", "yj ", "yunjian ")
+COMMANDS = re.compile(r"^(?:/|(?:云笺|yj|yunjian)(?:\s|$))")
 
 
 @dataclass(slots=True, repr=False)
@@ -354,7 +354,7 @@ class Arrival:
         if not access.valid or not access.identity.can_capture(memory.config):
             memory.activity.mark("filtered")
             return False
-        if self.text.startswith(COMMANDS) or EDIT.fullmatch(self.text):
+        if COMMANDS.match(self.text) or EDIT.fullmatch(self.text):
             return False
         if not collectible(self.text) and not caption:
             memory.activity.mark("filtered")
@@ -419,7 +419,7 @@ class Intake:
         item = Arrival.read(mem, event, cfg)
         if (
             not item.text
-            or item.text.startswith(COMMANDS)
+            or COMMANDS.match(item.text)
             or not admitted(mem.config, item.user, item.group, capture_session=item.umo)
         ):
             mem.activity.mark("filtered")

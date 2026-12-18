@@ -257,6 +257,7 @@ async def check(
         LogManager.set_queue_handler(instance.logger, broker)
         LogManager.set_plugin_log_level(NAME, "INFO")
         prompt_event = event("云笺 记住 我喜欢喝奶茶")
+        prompt_event.role = "admin"
         origin = prompt_event.unified_msg_origin
         await conversations.new_conversation(origin, "adapter")
         response = [

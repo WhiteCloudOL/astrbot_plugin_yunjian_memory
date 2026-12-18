@@ -46,6 +46,19 @@ class PassiveFilter(filter.CustomFilter):
         return False
 
 
+class CommandsEnabled(filter.CustomFilter):
+    """Run only after AstrBot matches the command or one of its aliases."""
+
+    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+        """Keep a disabled command out of permission replies and ordinary chat."""
+        receiver = PassiveFilter.active
+        if receiver is not None and receiver.memory.config["commands_enabled"]:
+            return True
+        # AstrBot 4.30 uses True to suppress the default LLM fallback.
+        event.should_call_llm(True)
+        return False
+
+
 class YunJianMemory(Star):
     """本地长期记忆、证据追溯与主动回忆"""
 
@@ -130,12 +143,16 @@ class YunJianMemory(Star):
         except Exception as exc:
             self.memory.provider.warn("sent", exc)
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.custom_filter(CommandsEnabled, False)
     @filter.command("云笺", alias={"yj", "yunjian"})
     async def yunjian(self, event: AstrMessageEvent, line: GreedyStr):
-        """记住偏好、回忆往事、管理个人记录 | 发送 /云笺 帮助 查看示例"""
+        """仅限 AstrBot 管理员 · 发送 /云笺 帮助 查看记忆与维护命令"""
         event.stop_event()
         try:
             reply = await command(self.memory, event, str(line))
+            if reply is None:
+                return
         except ValueError as exc:
             reply = (
                 str(exc)
