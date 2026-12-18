@@ -93,6 +93,7 @@ export class Sandbox {
   photoActive = 0
   photoPeak = 0
   mockQQ = false
+  rebound = false
   controlClock = false
   settings = demoSettings()
   rows = Array.from({ length: 36 }, (_, i) => sample(i))
@@ -183,8 +184,61 @@ export class Sandbox {
           trend: this.rows.length ? trend : [],
           identities: recent.map(identityOf),
           personas: ['云朵', '澄月', '小星'],
+          persona_labels: this.rebound ? { 云朵: '澄月', 澄月: '澄月（未绑定）' } : {},
         }
       }
+      case 'personas':
+        return {
+          items: [
+            {
+              slot: '云朵',
+              name: '云朵',
+              active: true,
+              version: 'src',
+              memories: 96,
+              evidence: 230,
+              pending: 4,
+              profiles: 12,
+              linked: 2,
+            },
+            {
+              slot: '澄月',
+              name: '澄月',
+              active: true,
+              version: 'dst',
+              memories: 18,
+              evidence: 43,
+              pending: 2,
+              profiles: 5,
+              linked: 0,
+            },
+            {
+              slot: '小星',
+              name: '小星',
+              active: true,
+              version: 'new',
+              memories: 0,
+              evidence: 0,
+              pending: 0,
+              profiles: 0,
+              linked: 0,
+            },
+            {
+              slot: '澄月#old',
+              name: '澄月',
+              active: false,
+              version: 'prev',
+              memories: 3,
+              evidence: 8,
+              pending: 0,
+              profiles: 1,
+              linked: 0,
+            },
+          ],
+        }
+      case 'rebind_persona':
+        this.rebound = true
+        return { message: '已重新绑定人格' }
       case 'settings':
         return this.settings
       case 'preview_prompt':

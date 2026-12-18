@@ -63,6 +63,13 @@ def initialize(path: Path) -> bool:
         db.execute("BEGIN IMMEDIATE")
         try:
             migrate(db, previous)
+            db.execute(
+                "INSERT OR IGNORE INTO maintenance(key,value) "
+                "VALUES('persona_origin', lower(hex(randomblob(16))))"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS jobs_recent ON jobs(updated_at DESC,id DESC)"
+            )
             fts = install(db)
             recover(db, time.time())
             db.execute("DELETE FROM decisions")

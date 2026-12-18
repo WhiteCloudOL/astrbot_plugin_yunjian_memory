@@ -281,6 +281,89 @@ async def test_window_and_interrupted_request_resume_exactly_once(tmp_path):
         await third.close()
 
 
+async def test_extractor_retry_records_only_specific_categories_and_recovers(tmp_path):
+    """Exercise malformed, unsupported and timed-out decisions through the worker."""
+    prompts = []
+    source = "昨晚我装好了书架"
+    bad = {
+        "evidence": 1,
+        "whole": True,
+        "note": "明早要去机场",
+        "kind": "episode",
+        "confidence": 0.95,
+        "importance": 0.55,
+    }
+
+    class RetryModel(WindowModel):
+        async def text_chat(self, **kwargs):
+            prompts.append(kwargs["prompt"])
+            if len(prompts) == 3:
+                raise TimeoutError("private SDK error")
+            body = [
+                "{",
+                json.dumps({"facts": [bad]}),
+                "",
+                json.dumps({"facts": [{**bad, "note": "昨晚装好书架"}]}),
+            ][len(prompts) - 1]
+            return SimpleNamespace(role="assistant", completion_text=body)
+
+    mem = RetryModel().instance(tmp_path)
+    await mem.open()
+    try:
+        assert await mem.capture(await mem.access(ME), "event", source)
+        await mem.summarize()
+        for attempt, reason in enumerate(
+            ("ReviewJSON", "ReviewEvidence", "ReviewTimeout", ""), 1
+        ):
+            state = "pending" if attempt < 3 else "failed" if attempt == 3 else "done"
+            for _ in range(500):
+                tasks = await mem.db.read(jobs)
+                job = next((j for j in tasks if j["kind"] == "extract"), None)
+                if (
+                    job
+                    and job["state"] == state
+                    and job["attempts"] == (attempt if attempt < 4 else 1)
+                ):
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError((attempt, tasks))
+            assert job["error"] == reason
+            assert len(prompts) == attempt
+            assert all(
+                s not in str(tasks) for s in (source, bad["note"], "private SDK error")
+            )
+            if attempt <= 2:
+                await mem.db.write(
+                    lambda c, target=job["id"]: (
+                        c.execute(
+                            "UPDATE jobs SET ready_at=0 WHERE id=?", (target,)
+                        ).rowcount
+                    )
+                )
+            elif attempt == 3:
+                assert await mem.db.read(queue.pending_count) == 0
+                assert not await mem.db.read(
+                    lambda c: c.execute("SELECT 1 FROM memories").fetchone()
+                )
+                await mem.db.write(
+                    lambda c, target=job["id"]: queue.retry(c, target, mem.config)
+                )
+            mem.scheduler.notify()
+        assert "不要输出解释或代码围栏" in prompts[1]
+        assert "上次提炼的内容无法从原话核实" in prompts[2]
+        assert all(bad["note"] not in p for p in prompts)
+        assert prompts[0] == prompts[3]
+        assert (
+            await mem.db.read(
+                lambda c: c.execute("SELECT count(*) FROM memories").fetchone()[0]
+            )
+            == 1
+        )
+    finally:
+        await mem.close()
+
+
 async def test_instant_burst_is_paced_bounded_and_preserves_per_thread_order(tmp_path):
     model = WindowModel()
     mem = model.instance(
@@ -402,6 +485,51 @@ async def test_smaller_windows_and_rate_limits_cannot_reorder_or_exhaust_waiting
         assert queue.pending_count(c) == 0
 
     await db.write(cycle)
+
+
+async def test_fixed_extractor_keeps_passive_messages_and_delivered_answers_in_one_window(
+    db,
+):
+    cfg = {**DEFAULTS, "extract_provider": "windows", "batch_messages": 4}
+    at = datetime(2026, 12, 18, 15).timestamp()
+
+    def collect(conn):
+        for i in range(2):
+            assert queue.capture(
+                conn, ME, f"m{i}", f"我的书架拼到第{i + 1}层了", at + i * 10, cfg
+            )
+            assert not queue.claim(conn, extraction=True, config=cfg, now=at + i * 10)
+            assert queue.capture(
+                conn,
+                ME,
+                f"r{i}",
+                "我来帮你扶一下书架",
+                at + i * 10 + 3,
+                cfg,
+                role="assistant",
+                reply_to=f"m{i}",
+                provider="chat-model",
+            )
+            if i == 0:
+                assert not queue.claim(conn, extraction=True, config=cfg, now=at + 5)
+                queue.prepare(conn, cfg, at + 6)
+                queue.tick(conn, cfg, at + 6)
+        return queue.claim(conn, extraction=True, config=cfg, now=at + 15)
+
+    job = await db.write(collect)
+    assert len(job["messages"]) == 4
+
+    async def decide(prompt):
+        rows = json.loads(prompt.splitlines()[-1])
+        assert [row.get("reply_to") for row in rows] == [None, 1, None, 3]
+        return '{"facts":[{"evidence":[1,2],"kind":"summary","note":"书架拼到第1层","reply":"帮你扶书架","importance":0.5,"confidence":0.9}]}'
+
+    [draft] = await extract(job["messages"], cfg, decide)
+    assert draft.subject == "dialogue"
+    assert (
+        await db.write(lambda c: queue.commit_batch(c, job, [draft], cfg, now=at + 18))
+        == 1
+    )
 
 
 async def test_long_window_survives_restart_and_caps_all_persisted_outputs(tmp_path):

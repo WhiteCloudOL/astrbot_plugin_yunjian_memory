@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { jobErrors } from '../types'
 import { computed, watch } from 'vue'
 import {
   ArchiveRestore,
@@ -21,18 +22,21 @@ import { changed, confirmAction, mutate, mutation, notify, overview } from '../w
 import type { Maintenance } from '../types'
 import IndexProgress from './IndexProgress.vue'
 import JobList from './JobList.vue'
-import PurgeForm from './PurgeForm.vue'
 import State from './State.vue'
 
 const diagnostics = useLoad(() => post('diagnostics', {}))
 const data = computed(() => diagnostics.value!)
 watch(changed, () => void diagnostics.run(true))
-watch(
-  () => overview.value?.queue,
-  (next, previous) => {
-    if (previous && next !== previous && !diagnostics.busy) void diagnostics.run(true)
-  },
-)
+watch(overview, (next, previous) => {
+  if (!next || !previous || diagnostics.busy) return
+  if (
+    next.queue !== previous.queue ||
+    next.jobs[0]?.updated_at !== previous.jobs[0]?.updated_at ||
+    next.jobs[0]?.id !== previous.jobs[0]?.id
+  ) {
+    void diagnostics.run(true)
+  }
+})
 const index = computed(() =>
   overview.value?.index.state === 'building' ? overview.value.index : data.value.index,
 )
@@ -215,9 +219,10 @@ async function run(action: Maintenance, name?: string, id?: number) {
       <p v-else class="hint">还没有处理记录</p>
       <div v-if="data.failure_counts.length">
         <h3>历史失败与清理统计</h3>
+        <p class="hint">重试成功后仍保留历史次数，当前处理结果请看「后台任务」</p>
         <dl class="kv">
           <template v-for="r in data.failure_counts" :key="r.category">
-            <dt>{{ r.category === 'PendingExpired' ? '超期或超量清理' : r.category }}</dt>
+            <dt>{{ jobErrors[r.category] || r.category }}</dt>
             <dd>
               {{ numberText(r.total) }}{{ r.category === 'PendingExpired' ? ' 条' : ' 次' }} ·
               {{ stamp(r.last_at, 'short') }}
@@ -259,14 +264,10 @@ async function run(action: Maintenance, name?: string, id?: number) {
     <section class="panel">
       <header class="panel-head">
         <h2><ListChecks />后台任务</h2>
-        <span class="hint">最近的任务及故障</span>
+        <span class="hint">按最近更新时间排列</span>
       </header>
       <JobList :items="data.jobs" retryable @retry="run('retry', undefined, $event)" />
     </section>
-    <details class="panel">
-      <summary class="danger"><History /> 按用户、人格或会话清理</summary>
-      <PurgeForm />
-    </details>
   </div>
 </template>
 <style scoped>

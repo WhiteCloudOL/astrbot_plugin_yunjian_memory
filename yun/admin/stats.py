@@ -27,10 +27,11 @@ def jobs(conn: sqlite3.Connection, *, include_failures: bool = False) -> list[Ro
             "CASE WHEN jobs.kind='summarize' THEN (SELECT count(*) FROM evidence e JOIN jobs w "
             "ON e.job_id=w.id WHERE e.summary_id=jobs.id AND w.state='failed') END AS failed "
             "FROM jobs LEFT JOIN job_reports r ON jobs.id=r.job_id "
-            "WHERE id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 24) "
+            "WHERE id IN (SELECT id FROM jobs ORDER BY updated_at DESC,id DESC LIMIT 24) "
+            "OR id IN (SELECT id FROM jobs WHERE state='running' ORDER BY updated_at DESC,id DESC LIMIT 16) "
             "OR id=(SELECT max(id) FROM jobs WHERE kind='summarize') "
             "OR id IN (SELECT id FROM jobs WHERE state='failed' ORDER BY updated_at DESC,id DESC LIMIT ?) "
-            "ORDER BY state='failed' DESC, id DESC",
+            "ORDER BY updated_at DESC,id DESC",
             (128 if include_failures else 0,),
         )
     ]

@@ -14,7 +14,7 @@ from yun.config import DEFAULTS
 from yun.db import Database
 from yun.maintenance import inspect_storage
 from yun.records import checked, erase, insert, remember, rescope, source
-from yun.schema import BASE, OPERATIONS
+from yun.schema import BASE, OPERATIONS, VERSION
 from yun.write import local_extract, manual
 
 ME = Identity("qq", "instance-a", "bot", "rain", "1001", "", "c1", "origin")
@@ -299,7 +299,7 @@ async def test_v2_upgrade_preserves_support_and_never_guesses_host_turns(tmp_pat
         assert len(list(tmp_path.glob("before-v2-*.sqlite3"))) == 1
 
         def verify(conn):
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == VERSION
             assert visible(conn, Access(ME, DEFAULTS)) == {1, 2}
             assert not conn.execute("SELECT 1 FROM turn_links").fetchone()
             assert conn.execute("SELECT turn_id FROM evidence").fetchone()[0] == ""
@@ -355,6 +355,7 @@ async def test_pre_scope_pending_window_cannot_inherit_a_broader_default(tmp_pat
     c = sqlite3.connect(old.path)
     try:
         c.executescript(
+            "DROP TABLE persona_bindings; DROP INDEX evidence_persona;"
             "ALTER TABLE evidence DROP COLUMN capture_scope; PRAGMA user_version=6;"
         )
     finally:

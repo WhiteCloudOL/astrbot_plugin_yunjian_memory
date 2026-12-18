@@ -26,7 +26,10 @@ _MARKERS = re.compile(
 _NEGATIVE = re.compile(
     r"不|没|未|别|勿|禁止|无|拒绝|取消|否认|never|not|don't|doesn't|no\b", re.I
 )
-_QUESTIONS = re.compile(r"([好可行是否愿要能想对去来])不\1|有没(?:有)?(?=\s*[？?]?$)")
+_QUALIFIER_IDIOMS = re.compile(
+    r"([好可行是否愿要能想对去来])不\1|有没(?:有)?(?=\s*[？?]?$)|^没问题(?=[，,。！!])",
+    re.M,
+)
 _SPEAKER_LABEL = re.compile(
     r"(?:^|[，,。;；【\[ ])(?:我回复|对方提到|自身回复|用户|助手|user|assistant|system)\s*[：:】\]]",
     re.I,
@@ -109,8 +112,10 @@ def synopsis(
     # A compressed note cannot turn a conditional, negative or tentative
     # statement into a new affirmative. The model can narrow its selection
     # to an independent clause instead of omitting a qualifier.
-    statement = _QUESTIONS.sub("", original)
-    claim = _QUESTIONS.sub("", note)
+    # A standalone acknowledgement is not a negation of the following
+    # clause. Keep every qualifier inside the actual statement.
+    statement = _QUALIFIER_IDIOMS.sub("", original)
+    claim = _QUALIFIER_IDIOMS.sub("", note)
     if (polarity < 0 or _NEGATIVE.search(statement)) and not _NEGATIVE.search(claim):
         raise UnboundCandidate("Lost negative qualifier")
     if _NEGATIVE.search(claim) and not _NEGATIVE.search(statement):

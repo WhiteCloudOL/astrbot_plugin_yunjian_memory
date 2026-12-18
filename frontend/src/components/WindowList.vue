@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { personaName } from '../workspace'
 import { numberText, stamp } from '../format'
 import type { Diagnostics, Identity } from '../types'
 import QQBadge from './QQBadge.vue'
@@ -28,7 +29,7 @@ defineProps<{ counts: Diagnostics['window_counts']; sources?: Identity[] }>()
         <QQBadge :identity="sources[i]" />
         <QQBadge v-if="sources[i].group_id" :identity="sources[i]" group />
         <span v-else class="muted">私聊</span>
-        <span class="muted ellipsis">{{ sources[i].persona_id }}</span>
+        <span class="muted ellipsis">{{ personaName(sources[i].persona_id) }}</span>
       </div>
       <p class="hint">
         始于 {{ stamp(w.first_at, 'short') }}

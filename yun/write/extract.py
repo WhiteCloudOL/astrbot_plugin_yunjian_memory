@@ -16,7 +16,11 @@ from .types import KINDS, Draft, ExtractionStats, Message, Settings
 
 
 class ReviewUnavailable(RuntimeError):
-    """A required decision failed. The durable worker owns all retry scheduling."""
+    """A required decision failed. Only a fixed diagnostic code may leave this stage."""
+
+    def __init__(self, category: str = "ReviewUnavailable") -> None:
+        super().__init__(category)
+        self.category = category
 
 
 _FACT_FIELDS = {
@@ -328,8 +332,25 @@ def _parse(
             raise ValueError("Invalid fact")
         n = item.get("evidence")
         kind = item.get("kind")
-        if isinstance(n, list) and len(n) == 1 and kind != "summary":
-            n = n[0]
+        single = n[0] if isinstance(n, list) and len(n) == 1 else n
+        if (
+            type(single) is int
+            and single in evidence
+            and evidence[single].role == "assistant"
+            and kind in ("episode", "summary")
+        ):
+            # A provider may put a single authenticated reply in the
+            # two-sided summary format. Never take a user-side statement.
+            item = item.copy()
+            if "reply" in item:
+                if item.get("note") and item["note"] != item["reply"]:
+                    raise ValueError("Conflicting reply fields")
+                item["note"] = item.pop("reply")
+            if item.get("about") == "assistant":
+                item.pop("about")
+            kind = item["kind"] = "episode"
+        if kind != "summary":
+            n = single
         if kind == "summary" or (
             isinstance(n, list)
             and isinstance(kind, str)
@@ -492,6 +513,8 @@ def _parse(
                 )
             except UnboundCandidate:
                 stats.summary_rejected = True
+        if len(sides) != len(roles):
+            stats.omitted_parts += sum(m.role not in sides for m in parts)
         if not sides:
             continue
         refs = [n for n in refs if evidence[n].role in sides]
@@ -551,7 +574,7 @@ def _parse(
         )
     stats.invalid_sources = len(invalid)
     if not selected and (invalid or stats.summary_rejected):
-        raise ValueError("No valid source remains")
+        raise UnboundCandidate("No valid source remains")
     # Model priority decides overflow. Apply the survivors in chronological
     # order so a later revision is never overwritten by its predecessor.
     stats.limited = max(0, len(selected) - limit)
@@ -616,7 +639,7 @@ async def extract(
         return explicit
     if llm is None or not config.get("use_llm", True):
         stats.model_status = "unavailable"
-        raise ReviewUnavailable
+        raise ReviewUnavailable("ReviewProvider")
     user_refs = {m.key: n for n, m in evidence.items() if m.role == "user" and m.key}
     rows = []
     for n, msg in evidence.items():
@@ -641,11 +664,20 @@ async def extract(
         response = await llm(prompt)
     except Exception as exc:
         stats.model_status = "provider_error"
-        raise ReviewUnavailable from exc
+        reason = "ReviewTimeout" if isinstance(exc, TimeoutError) else "ReviewProvider"
+        raise ReviewUnavailable(reason) from exc
     try:
         drafts = _parse(response, evidence, config, stats)
     except (ValueError, OverflowError, RecursionError) as exc:
         stats.model_status = "invalid_response"
-        raise ReviewUnavailable from exc
+        if not isinstance(response, str) or not response.strip():
+            reason = "ReviewEmpty"
+        elif isinstance(exc, UnboundCandidate):
+            reason = "ReviewEvidence"
+        elif isinstance(exc, (json.JSONDecodeError, RecursionError)):
+            reason = "ReviewJSON"
+        else:
+            reason = "ReviewSchema"
+        raise ReviewUnavailable(reason) from exc
     stats.model_status = "ok"
     return explicit + drafts

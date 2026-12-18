@@ -395,7 +395,12 @@ def batch_size(messages: list[Message], config: Settings) -> int:
                 or item.capture_scope != last.capture_scope
                 or local_time(last.at, last.zone).date()
                 != local_time(item.at, item.zone).date()
-                or item.provider != last.provider
+                # A fixed extractor overrides both session fallbacks. Passive
+                # intake can lack the chat ID that the delivery hook sees.
+                or (
+                    not config.get("extract_provider")
+                    and item.provider != last.provider
+                )
                 or (item.role == "user" and explicit_body(item.text) is not None)
             ):
                 return i

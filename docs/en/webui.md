@@ -20,6 +20,13 @@ The status ring opens the full list. Select a state to filter the list. The “o
 
 ## Memories · 记忆管理
 
+### Persona binding and scoped deletion
+
+- Open [**人格绑定**](../images/personas.png). Select the memory source and the current AstrBot persona. The plugin follows a rename when the host retains the same record ID and creation time. Use this dialog for a recreated persona or a rename that predates the upgrade
+- Check the storage ID, revisions, source messages, pending work and account links. This operation affects all users and conversations for the source persona. If the target already has records, acknowledge that its existing data will be kept separately. Choose **重新绑定** and type **绑定** to confirm. The old target data remains available for reassignment. Existing cross-persona read permissions still apply
+- Open [**清理记忆**](../images/cleanup.png) to select a user, persona or source session. Six linked selectors show matching records. Search a long list by ID or a loaded display name. Choose **不限** to clear a filter
+- Click **预览清理范围** to check IDs, memories, raw evidence and profiles. Type **清理** to confirm permanent removal. Closing the dialog clears the filters. Preview again if the data or persona binding changes
+
 ### Search and inspect
 
 1. Use the default local keyword search. Open **筛选** to restrict results by persona, user, conversation, source session, platform, adapter instance, bot, group, type, state, scope, visibility, importance, event date or pin status. Dates include both endpoints. Apply with **应用筛选**.
@@ -107,4 +114,4 @@ Check database integrity and index status, retry failed jobs or process pending 
 Click **刷新诊断** for open, queued, running and failed fragments, capacity and token estimate reuse. **最近处理** shows up to 32 status events in memory, including intake, model rejection, rate limiting, writes, errors, misses and fallback. It contains no message text
 
 - **立即备份** creates a local backup on the server. To restore an existing backup, select it, type **恢复** and confirm. Restoration first backs up the current state and applies deletion protection. Old backup files may still contain subsequently deleted records. Protect them and remove obsolete copies separately.
-- **按用户、人格或会话清理** offers six linked selectors. Search by identifier or a loaded display name. Choose **不限** to clear a filter. Select at least one user, persona or source session. Click **预览清理范围** to check IDs, memories, raw evidence and profiles. Type **清理** to confirm permanent removal. If the data changes, preview the scope again
+- **后台任务** lists recent updates first. Use the task number to follow a retry from the queue to its final result. The report distinguishes request failures, timeouts, response format errors, partial acceptance and actual writes. Older failures lack a precise reason. Retry one task while its evidence is still retained. Historical failure counts include tasks that later succeeded

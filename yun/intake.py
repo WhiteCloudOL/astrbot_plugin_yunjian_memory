@@ -15,6 +15,7 @@ from astrbot.api.message_components import Forward, Node, Nodes, Plain, Reply
 from . import PLUGIN
 from .access import Access, Identity, admitted, digest
 from .origin import WebOrigin
+from .personas import WEB_DEFAULT, catalog
 from .service import Memory
 from .write import clean, collectible
 from .write.quality import explicit_body
@@ -33,6 +34,8 @@ class Stamp:
     at: float
     observed_at: float
     thread: str = ""
+    persona_key: str | None = None
+    intake_epoch: int = -1
 
 
 def stamp(event: Any) -> Stamp:
@@ -150,8 +153,9 @@ class Arrival:
     group_label: str
 
     @classmethod
-    def read(cls, context: Any, event: Any, cfg: Any = None) -> "Arrival":
+    def read(cls, memory: Memory, event: Any, cfg: Any = None) -> "Arrival":
         """Reject non-user messages before asynchronous selection or queueing."""
+        context = memory.context
         if (
             getattr(event, "event_kind", "message") != "message"
             or event.is_button_interaction()
@@ -218,6 +222,10 @@ class Arrival:
             raise ValueError("宿主会话未获准入")
         provider = event.get_extra("selected_provider")
         selected = context.conversation_manager.session_conversations.get(umo, "")
+        source = stamp(event)
+        if source.persona_key is None:
+            source.persona_key = catalog(context).get(assigned, "")
+            source.intake_epoch = memory.intake_epoch
         return cls(
             platform,
             adapter,
@@ -229,7 +237,7 @@ class Arrival:
             assigned,
             event.get_extra("_trace_persona_id") or "",
             selected,
-            stamp(event),
+            source,
             own_text(event, effective.get("wake_prefix", ())),
             next((str(c.id) for c in event.get_messages() if isinstance(c, Reply)), ""),
             provider if isinstance(provider, str) else "",
@@ -241,9 +249,10 @@ class Arrival:
         )
 
     async def identify(
-        self, context: Any, req: Any = None, *, passive: bool = False
+        self, memory: Memory, req: Any = None, *, passive: bool = False
     ) -> Identity:
         """Check the effective persona and the host-owned conversation without creating it."""
+        context = memory.context
         (
             selected,
             persona,
@@ -261,7 +270,7 @@ class Arrival:
         if special:
             if (
                 self.platform != "webchat"
-                or selected != "_chatui_default_"
+                or selected != WEB_DEFAULT
                 or self.assigned != "default"
             ):
                 raise ValueError("人格回退，已隔离本轮记忆")
@@ -308,6 +317,16 @@ class Arrival:
                     or await manager.get_curr_conversation_id(self.umo) != cid
                 ):
                     raise ValueError("来源对话与会话或人格不匹配")
+        if not special:
+            directory = await memory.sync_personas()
+            if (
+                not self.source.persona_key
+                or self.source.persona_key != directory.host.get(selected)
+            ):
+                raise ValueError("无法核实消息到达时的人格记录")
+            selected = directory.active[selected]
+        if self.source.intake_epoch != memory.intake_epoch:
+            raise ValueError("消息到达后授权或人格绑定已变化")
         bot_key = quote(self.bot, safe="") + "@" + quote(str(self.profile), safe="")
         who = Identity(
             self.platform,
@@ -361,9 +380,9 @@ class Arrival:
         return False
 
 
-async def resolve(context: Any, event: Any, req: Any = None) -> Identity:
+async def resolve(memory: Memory, event: Any, req: Any = None) -> Identity:
     """Resolve a command or tool from the authenticated host event."""
-    return await Arrival.read(context, event).identify(context, req)
+    return await Arrival.read(memory, event).identify(memory, req)
 
 
 class Intake:
@@ -397,7 +416,7 @@ class Intake:
             or not mem.config["full_capture"]
         ):
             return
-        item = Arrival.read(mem.context, event, cfg)
+        item = Arrival.read(mem, event, cfg)
         if (
             not item.text
             or item.text.startswith(COMMANDS)
@@ -436,7 +455,7 @@ class Intake:
                     mem.activity.mark("filtered")
                     continue
                 async with asyncio.timeout(10):
-                    who = await item.identify(mem.context, passive=True)
+                    who = await item.identify(mem, passive=True)
                     if epoch != mem.intake_epoch or not mem.ready:
                         continue
                     access = await mem.access(who)

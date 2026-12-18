@@ -12,6 +12,7 @@ from .access import Access, Identity, digest
 from .admin import forms as f
 from .admin import library, people, stats
 from .config import BOUNDS, DEFAULTS, FIELDS, GROUPS, PRESETS, SCHEMA, validate, version
+from .personas import options as persona_options
 from .prompts import context_header, extraction_prompt, guidance, verification_prompt
 from .recall.text import count_tokens, estimate_info
 from .records import Row, WriteCounts
@@ -98,6 +99,16 @@ class Dashboard:
                 )
                 if not access.valid:
                     raise PermissionError
+                if operation in {
+                    "overview",
+                    "personas",
+                    "rebind_persona",
+                    "lab",
+                    "purge",
+                    "purge_options",
+                }:
+                    await self.memory.sync_personas(refresh=operation == "personas")
+                    access = self._admin()
                 result = await self._dispatch(operation, data, access)
                 response = await asyncio.to_thread(
                     json_response, result, headers=_HEADERS
@@ -113,6 +124,7 @@ class Dashboard:
                         "detail",
                         "purge_options",
                         "people",
+                        "personas",
                         "qq_display",
                         "person",
                         "graph",
@@ -200,6 +212,12 @@ class Dashboard:
             raise PermissionError
         mem = self.memory
         cfg, db = mem.config, mem.db
+        if op == "personas":
+            directory = mem.directory
+            return {"items": await db.read(lambda c: persona_options(c, directory))}
+        if isinstance(data, f.RebindPersona):
+            await mem.rebind_persona(data.model_dump())
+            return {"message": "已重新绑定人格，原始记忆与来源均已保留"}
         if op == "settings":
             return await self._settings()
         if isinstance(data, f.PurgeOptions):
@@ -293,6 +311,10 @@ class Dashboard:
         if op in {"overview", "diagnostics"}:
             if op == "overview":
                 result = await db.read(lambda c: stats.overview(c, access, cfg))
+                result["persona_labels"] = mem.directory.labels
+                result["personas"] = list(
+                    dict.fromkeys([*result["personas"], *mem.directory.active.values()])
+                )
                 result["models"] = mem.provider.models()
                 result["providers"] = {
                     k: cfg[k]
@@ -362,7 +384,11 @@ class Dashboard:
         if isinstance(data, f.Graph):
             return await mem.graph.resolve(
                 (access.key, db.version, data.model_dump_json()),
-                lambda: db.read(lambda c: people.graph(c, access, data, db.fts)),
+                lambda: db.read(
+                    lambda c: people.graph(
+                        c, access, data, db.fts, mem.directory.labels
+                    )
+                ),
                 {},
                 "图谱",
             )

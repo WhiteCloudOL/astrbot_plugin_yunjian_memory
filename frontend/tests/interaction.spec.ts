@@ -47,10 +47,9 @@ test('QQ presentation is lazy and cached, scoped cleanup always previews raw IDs
   await expect(f.locator('.qq-badge[title*="22334455"] svg').first()).toBeVisible()
   expect(host.photoPeak).toBeLessThanOrEqual(2)
   expect(host.requests('qq_display').flatMap((r) => r.targets)).toHaveLength(2)
-  await navigate(f, '设置', '.config')
-  await button(f, '维护与备份').click()
-  await f.getByText('按用户、人格或会话清理', { exact: true }).click()
-  const form = f.locator('details.panel form')
+  await button(f, '清理记忆').click()
+  const cleanup = f.getByRole('dialog', { name: '清理记忆', exact: true })
+  const form = cleanup.locator('form')
   const choose = (name: string) => form.getByRole('combobox', { name, exact: true })
   await expect(form.getByRole('combobox')).toHaveCount(6)
   await choose('平台').click()
@@ -77,9 +76,67 @@ test('QQ presentation is lazy and cached, scoped cleanup always previews raw IDs
     user_id: '22334455',
   })
   await button(form, '预览清理范围').click()
-  await expect(f.locator('dialog')).toContainText('22334455')
+  await expect(f.getByRole('dialog', { name: '彻底清理所选范围？' })).toContainText('22334455')
+  await page.keyboard.press('Escape')
+  await expect(choose('用户 ID')).toHaveAttribute('data-value', '22334455')
+  await page.keyboard.press('Escape')
+  await expect(cleanup).toHaveCount(0)
+  await button(f, '清理记忆').click()
+  await expect(button(form, '预览清理范围')).toBeDisabled()
   expect(host.requests('purge')).toEqual([{ platform_id: 'aiocqhttp', user_id: '22334455' }])
   expect(host.photos).toHaveLength(3)
+})
+
+test('rebind requires a fresh selection, occupied target consent and final confirmation', async ({
+  host,
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  const f = await host.open()
+  await navigate(f, '记忆管理', '.entries')
+  await button(f, '人格绑定').click()
+  const dialog = f.getByRole('dialog', { name: '人格绑定', exact: true })
+  const source = dialog.getByRole('combobox', { name: '记忆来源', exact: true })
+  const target = dialog.getByRole('combobox', { name: '目标人格', exact: true })
+  const apply = button(dialog, '重新绑定')
+  await expect(target).toBeDisabled()
+  await pick(source, '云朵')
+  await expect(dialog.getByLabel('绑定预览')).toContainText('2 份已关联账号')
+  await target.click()
+  await expect(f.getByRole('option')).toHaveCount(2)
+  await page.keyboard.press('Escape')
+  await pick(target, '澄月')
+  const consent = dialog.getByLabel('确认单独保留目标原有数据')
+  await expect(apply).toBeDisabled()
+  await consent.check()
+  await expect(apply).toBeEnabled()
+  await pick(target, '小星')
+  await expect(consent).toHaveCount(0)
+  await expect(apply).toBeEnabled()
+  await pick(target, '澄月')
+  await expect(consent).not.toBeChecked()
+  await consent.check()
+  await apply.click()
+  const confirm = f.getByRole('dialog', { name: '确认重新绑定人格？' })
+  await expect(confirm).toContainText('目标原有的 18 条记忆')
+  await expect(button(confirm, '确认绑定')).toBeDisabled()
+  await page.keyboard.press('Escape')
+  expect(host.requests('rebind_persona')).toHaveLength(0)
+  await apply.click()
+  await confirm.getByLabel('输入「绑定」以确认').fill('绑定')
+  await button(confirm, '确认绑定').click()
+  await expect(dialog).toHaveCount(0)
+  expect(host.requests('rebind_persona')).toEqual([
+    {
+      source: '云朵',
+      target: '澄月',
+      source_version: 'src',
+      target_version: 'dst',
+      keep_separate: true,
+      confirm: true,
+    },
+  ])
+  await expect(f.locator('button.columns').first()).toContainText('澄月')
 })
 
 test('empty workspace, host theme sync, provider fallback and building index', async ({ page, host }) => {
@@ -876,6 +933,7 @@ test('delivered replies stay separate from personal facts and organizing shows a
   await button(f, '维护与备份').click()
   const run = f.locator('.job').filter({ hasText: '会话总结' }).first()
   await expect(f.locator('.pending-window')).toContainText('1 / 25 条')
+  await expect(run).toContainText('#5')
   await expect(run).toContainText('整理中')
   await expect(run).toContainText('超出每窗上限 1 项')
   await expect(run).toContainText('整理时段')

@@ -121,6 +121,7 @@ async function refresh(silent = false) {
     overview.value = result
     if (
       result.index.state === 'building' ||
+      (result.queue > 0 && !result.window_counts?.paused && !result.window_counts?.quota_exhausted) ||
       result.jobs.some((j) => j.state === 'running' || j.state === 'pending')
     ) {
       poll = setTimeout(() => {

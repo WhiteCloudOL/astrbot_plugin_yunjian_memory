@@ -4,7 +4,7 @@ import { isQQ } from '../qq'
 import { ChevronRight, Pin } from '@lucide/vue'
 import { memoryOwner, stamp } from '../format'
 import { speakerLabels, states, types, type Memory } from '../types'
-import { showMemory } from '../workspace'
+import { personaName, showMemory } from '../workspace'
 import KindIcon from './KindIcon.vue'
 defineProps<{
   items: Memory[]
@@ -31,7 +31,9 @@ defineProps<{
           <span v-if="speakerLabels[item.subject]" class="accent">{{ speakerLabels[item.subject] }}</span>
           <span>{{ types[item.kind] || item.kind }}</span>
           <template v-if="owner && isQQ(item)"
-            ><QQBadge :identity="item" :size="16" /><span class="ellipsis">{{ item.persona_id }}</span
+            ><QQBadge :identity="item" :size="16" /><span class="ellipsis">{{
+              personaName(item.persona_id)
+            }}</span
             ><QQBadge v-if="item.group_id" :identity="item" group :size="16" /></template
           ><span v-else-if="owner" class="ellipsis">{{ memoryOwner(item) }}</span>
           <time class="soft" v-if="deadline && item.deadline"

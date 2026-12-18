@@ -2,7 +2,7 @@
 
 import sqlite3
 
-VERSION = 7
+VERSION = 8
 ORIGIN = """
     platform_id TEXT NOT NULL, adapter_id TEXT NOT NULL, bot_id TEXT NOT NULL,
     persona_id TEXT NOT NULL, user_id TEXT NOT NULL, group_id TEXT NOT NULL DEFAULT '',
@@ -182,6 +182,14 @@ UPDATE evidence SET capture_scope='session' WHERE processed=0;
 """
 
 
+PERSONA_BINDINGS = """
+CREATE TABLE persona_bindings(
+    slot TEXT PRIMARY KEY, name TEXT NOT NULL, host_key TEXT UNIQUE
+);
+CREATE INDEX evidence_persona ON evidence(persona_id, processed);
+"""
+
+
 def migrate(conn: sqlite3.Connection, previous: int) -> None:
     """Apply missing steps inside the caller's transaction.
 
@@ -190,7 +198,17 @@ def migrate(conn: sqlite3.Connection, previous: int) -> None:
         previous: Last committed schema revision.
     """
     for number, script in enumerate(
-        (BASE, OPERATIONS, CAPTURE, ACCOUNTING, REPORTS, WINDOWS, CAPTURE_SCOPE), 1
+        (
+            BASE,
+            OPERATIONS,
+            CAPTURE,
+            ACCOUNTING,
+            REPORTS,
+            WINDOWS,
+            CAPTURE_SCOPE,
+            PERSONA_BINDINGS,
+        ),
+        1,
     ):
         if previous >= number:
             continue

@@ -1,4 +1,5 @@
 import { qqName } from './qq'
+import { personaName } from './workspace'
 import type { Identity } from './types'
 import { emptyIdentity } from './types'
 
@@ -63,7 +64,7 @@ export function bounds(start: string, end: string) {
 }
 
 export function memoryOwner(m: Identity) {
-  return qqName(m) + ' · ' + m.persona_id + (m.group_id ? ' · 群 ' + qqName(m, true) : '')
+  return qqName(m) + ' · ' + personaName(m.persona_id) + (m.group_id ? ' · 群 ' + qqName(m, true) : '')
 }
 
 export function compact(s: string, max = 40) {

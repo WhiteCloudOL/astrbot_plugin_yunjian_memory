@@ -179,7 +179,7 @@ async def _invoke(
     if marker in turn.queries:
         return None
     turn.queries.add(marker)
-    who = await resolve(memory.context, event)
+    who = await resolve(memory, event)
     if who.thread != turn.thread or turn.epoch != memory.epoch:
         return None
     access = await memory.access(who)

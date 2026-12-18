@@ -31,7 +31,7 @@ import {
   type BatchAction,
   type Identity,
 } from '../types'
-import { confirmAction, drawer, mutate, mutation, notify } from '../workspace'
+import { confirmAction, drawer, mutate, mutation, notify, personaName } from '../workspace'
 import DialogFrame from './DialogFrame.vue'
 import KindIcon from './KindIcon.vue'
 import MemoryEditor from './MemoryEditor.vue'
@@ -149,7 +149,7 @@ async function apply(action: BatchAction) {
               {{ types[memory.kind] }} <Pin v-if="memory.pinned" class="accent" aria-label="已固定" />
             </h3>
             <span v-if="isQQ(memory)" class="row tight wrap hint"
-              ><QQBadge :identity="memory" /><span>· {{ memory.persona_id }}</span
+              ><QQBadge :identity="memory" /><span>· {{ personaName(memory.persona_id) }}</span
               ><QQBadge v-if="memory.group_id" :identity="memory" group
             /></span>
             <span v-else class="hint">{{ memoryOwner(memory) }}</span>
@@ -263,7 +263,7 @@ async function apply(action: BatchAction) {
           <article v-for="e in detail.value.evidence" :key="e.id" class="evidence inset stack tight">
             <div class="row between wrap">
               <strong class="row tight"
-                ><span v-if="e.role === 'assistant'">{{ memory.persona_id }}</span
+                ><span v-if="e.role === 'assistant'">{{ personaName(memory.persona_id) }}</span
                 ><QQBadge
                   v-else-if="isQQ(memory) && memory.user_id === e.sender"
                   :identity="memory"
@@ -283,6 +283,9 @@ async function apply(action: BatchAction) {
               ><dt>{{ name }}</dt>
               <dd v-if="isQQ(memory) && (k === 'user_id' || (k === 'group_id' && memory.group_id))">
                 <QQBadge :identity="memory" :group="k === 'group_id'" show-id />
+              </dd>
+              <dd v-else-if="k === 'persona_id' && personaName(memory[k]) !== memory[k]">
+                {{ personaName(memory[k]) }}<small class="hint"> · 记忆标识 {{ memory[k] }}</small>
               </dd>
               <dd v-else>{{ memory[k] || '—' }}</dd></template
             >

@@ -240,7 +240,7 @@ async def command(memory: Memory, event: Any, line: str) -> str:
         if name != "重建索引":
             await memory.enqueue(_JOBS[name])
             return f"已安排{name}，可在管理页查看进度"
-    who = await resolve(memory.context, event)
+    who = await resolve(memory, event)
     if name in ("暂停", "恢复"):
         await memory.pause(who, name == "暂停")
         return (

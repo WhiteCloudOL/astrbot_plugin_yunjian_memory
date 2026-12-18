@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { personaName } from '../workspace'
 import { computed, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { explain, post } from '../api'
 import type { Option } from '../choices'
@@ -23,7 +24,8 @@ let timer: ReturnType<typeof setTimeout> | undefined
 function option(row: PurgeOption): Option {
   const identity = row.identity
   const group = props.field === 'source_session_id' && !!identity?.group_id
-  const name = identity ? qqName(identity, group) : ''
+  const name =
+    props.field === 'persona_id' ? personaName(row.value) : identity ? qqName(identity, group) : ''
   const room =
     props.field === 'source_session_id'
       ? row.value.includes(':GroupMessage:')

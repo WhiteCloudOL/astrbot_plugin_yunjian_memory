@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import Choice from '../components/Choice.vue'
 import { memoryOwner } from '../format'
-import { suggestions } from '../choices'
 import { computed, ref, watch } from 'vue'
 import { ContactRound } from '@lucide/vue'
 import { identityOf } from '../format'
 import { identityFields, type Identity } from '../types'
-import { overview } from '../workspace'
+import { overview, personaOptions } from '../workspace'
 const props = defineProps<{ requireSession?: boolean; requireGroup?: boolean }>()
 const value = defineModel<Identity>({ required: true })
 const identities = computed(() => overview.value?.identities ?? [])
@@ -81,7 +80,7 @@ watch(
             v-if="k === 'persona_id'"
             free
             v-model="value[k]"
-            :options="suggestions(overview?.personas, '选择或输入人格 ID')"
+            :options="personaOptions('选择或输入人格 ID')"
           />
           <input
             v-else

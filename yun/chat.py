@@ -69,8 +69,8 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
                 local = copy(registered)
                 local.description = guidance(config, TOOL_PROMPTS[name])
                 req.func_tool.add_tool(local)
-    arrival = Arrival.read(memory.context, event)
-    who = await arrival.identify(memory.context, req)
+    arrival = Arrival.read(memory, event)
+    who = await arrival.identify(memory, req)
     access = await memory.access(who)
     if not access.valid:
         memory.activity.debug("recall skipped reason=unavailable")
@@ -210,7 +210,7 @@ async def sent(memory: Memory, event: Any) -> None:
     text = clean(raw)
     if not collectible(text, "assistant"):
         return
-    arrival = Arrival.read(memory.context, event, cfg)
+    arrival = Arrival.read(memory, event, cfg)
     if turn.remembered or turn.reply_to != arrival.source.key:
         return
     if arrival.platform == "webchat":
@@ -225,7 +225,7 @@ async def sent(memory: Memory, event: Any) -> None:
             webchat_queue_mgr.list_back_request_ids(view)
         ):
             return
-    who = await arrival.identify(memory.context)
+    who = await arrival.identify(memory)
     if not who.conversation_id or who != turn.reply_owner:
         return
     link = await arrival.web.bind(memory.context) if arrival.web else None

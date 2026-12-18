@@ -243,6 +243,15 @@ class Usage(Window):
     task: Literal["", "recall", "extract", "embedding", "rerank", "deep", "tool"] = ""
 
 
+class RebindPersona(Form):
+    source: Short
+    target: Short
+    source_version: Short
+    target_version: Short
+    keep_separate: bool = False
+    confirm: bool
+
+
 class Configure(Form):
     values: dict[str, Any]
     version: Short
@@ -281,6 +290,8 @@ FORMS: dict[str, type[Form]] = {
     "export": Filters,
     "import": Import,
     "people": People,
+    "personas": Form,
+    "rebind_persona": RebindPersona,
     "qq_display": QQDisplay,
     "person": Person,
     "profile": Profile,

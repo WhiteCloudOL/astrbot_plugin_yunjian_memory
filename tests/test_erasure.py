@@ -61,13 +61,15 @@ async def test_deleted_fact_cannot_remove_unrelated_sources_via_summary_or_resto
     assert await db.read(remaining) == (items[1:], refs[1:])
 
 
-@pytest.mark.parametrize("previous", [3, 4, 5, 6])
+@pytest.mark.parametrize("previous", [3, 4, 5, 6, 7])
 async def test_restore_migrates_a_copy_without_reviving_erased_records(db, previous):
     backups = Backups(db, DEFAULTS)
     item = await db.write(lambda c: _fact(c, ME, "我喜欢喝咖啡"))
     snapshot = backups.folder / await backups.create()
     with closing(sqlite3.connect(snapshot)) as conn:
-        conn.execute("ALTER TABLE evidence DROP COLUMN capture_scope")
+        conn.executescript("DROP TABLE persona_bindings; DROP INDEX evidence_persona;")
+        if previous < 7:
+            conn.execute("ALTER TABLE evidence DROP COLUMN capture_scope")
         if previous < 6:
             conn.executescript("""
             ALTER TABLE evidence DROP COLUMN timezone;

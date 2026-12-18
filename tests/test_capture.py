@@ -9,6 +9,7 @@ import pytest
 
 from yun import queue
 from yun.access import Access, Identity
+from yun.admin.stats import jobs
 from yun.backup import Backups
 from yun.config import DEFAULTS, PRESETS, nested, validate
 from yun.ledger import revoke
@@ -291,6 +292,41 @@ async def test_provider_change_unblocks_the_oldest_window_without_resetting_retr
         assert (
             c.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
             == "failed"
+        )
+
+    await db.write(exercise)
+
+
+async def test_old_retry_stays_visible_while_running_and_after_history_rotation(db):
+    """An old task ID must not hide a successful retry or evict its new report."""
+    config = {**DEFAULTS, "instant_llm": True}
+
+    def exercise(c):
+        assert queue.capture(c, ME, "old", "我喜欢喝绿茶", NOW, config)
+        for _ in range(3):
+            job = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+            queue.finish(c, job, "ReviewEvidence", config=config)
+        target = job["id"]
+        c.executemany(
+            "INSERT INTO jobs(kind,state,created_at,updated_at,ready_at) VALUES('check','done',?,?,?)",
+            [(NOW, NOW, NOW)] * 270,
+        )
+        queue.retry(c, target, config)
+        assert jobs(c)[0]["id"] == target
+        job = queue.claim(c, extraction=True, now=time.time() + 1, config=config)
+        assert job["id"] == target and jobs(c)[0]["state"] == "running"
+        assert queue.commit_batch(c, job, _reviewed(job["messages"]), config) == 1
+        queue.reap(c, config, time.time())
+        history = jobs(c, include_failures=True)
+        assert len(history) == 24
+        assert (
+            history[0]["id"] == target
+            and history[0]["added"] == 1
+            and history[0]["state"] == "done"
+        )
+        assert (
+            c.execute("SELECT count(*) FROM jobs WHERE state='done'").fetchone()[0]
+            == 256
         )
 
     await db.write(exercise)

@@ -62,7 +62,7 @@ const results = computed(() => {
           (s) => s != null && String(s).toLocaleLowerCase().includes(q),
         ),
       )
-  if (props.free && !rows.some((o) => o.value === query.value.trim()))
+  if (props.free && !rows.some((o) => o.value === query.value.trim() || o.label === query.value.trim()))
     rows = [{ value: query.value.trim(), label: '使用「' + query.value.trim() + '」' }, ...rows]
   return rows
 })

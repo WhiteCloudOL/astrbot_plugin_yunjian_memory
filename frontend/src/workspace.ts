@@ -17,6 +17,20 @@ export const current = ref<PageKey>('home')
 export const changed = ref(0)
 export const refreshing = ref(0)
 export const overview = shallowRef<Overview | null>(null)
+export function personaName(id: string) {
+  const labels = overview.value?.persona_labels
+  return labels && Object.hasOwn(labels, id) ? labels[id] : id
+}
+export function personaOptions(empty = '全部人格') {
+  return [
+    { label: empty, value: '' },
+    ...(overview.value?.personas ?? []).map((id) => ({
+      value: id,
+      label: personaName(id),
+      hint: personaName(id) !== id ? '记忆标识 · ' + id : undefined,
+    })),
+  ]
+}
 export const route = shallowRef<{ filters?: MemoryFilter; setting?: string }>({})
 export const dirty = ref(false)
 export const mutation = ref(false)

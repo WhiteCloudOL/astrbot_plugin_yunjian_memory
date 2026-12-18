@@ -740,12 +740,14 @@ async def check(
         assert (await post("overview"))["total"] == 0
         print("Hot reload, persistence, version-chain erasure and tool uniqueness: OK")
         from dispatch import check_dispatch
+        from personas import check_personas
         from webchat import check_turns
 
         await check_dispatch(
             context.get_registered_star(NAME).star_cls, manager, plugin, post
         )
         await check_turns(context.get_registered_star(NAME).star_cls, post)
+        await check_personas(context.get_registered_star(NAME).star_cls, event, post)
     finally:
         loaded = context.get_registered_star(NAME)
         if loaded and loaded.star_cls:

@@ -35,6 +35,7 @@ class ExtractionStats:
     model_filtered: int = 0
     summary_rejected: bool = False
     invalid_sources: int = 0
+    omitted_parts: int = 0
     submitted: int = 0
     selected: int = 0
     limited: int = 0

@@ -24,7 +24,8 @@ def guidance(config: Settings, field: str) -> str:
 
 def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> str:
     """Use the same trusted speaker roles for live decisions and the UI preview."""
-    grouping = config.get("auto_summary", True)
+    solo_reply = len(rows) == 1 and rows[0].get("role") == "assistant"
+    grouping = config.get("auto_summary", True) and not solo_reply
     minimum = config.get("model_min_confidence", DEFAULTS["model_min_confidence"])
     limit = config.get("extract_limit", DEFAULTS["extract_limit"])
     detail = config.get("extract_detail", DEFAULTS["extract_detail"])
@@ -63,8 +64,13 @@ def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> st
             '“我的小提琴又跑调了，怎么办呀”与我的回复“好的，明天下午我来帮你调弦呀” → {"facts":[{"evidence":[1,2],"kind":"summary","note":"小提琴又跑调","reply":"明天下午我帮调弦","importance":0.5,"confidence":0.96}]}'
             if grouping and detail != "精简"
             else "",
-            '“我喜欢园艺，你呢” → {"facts":[{"evidence":[1],"part":1,"kind":"preference","note":"喜欢园艺","attribute":"preference.like","value":"园艺","importance":0.6,"confidence":0.95}]}',
+            '例如“好呀，明天我来帮你装书架，到时见”可写 {"facts":[{"evidence":[1],"kind":"episode","note":"明天帮你装书架","importance":0.5,"confidence":0.95}]}'
+            if solo_reply
+            else '“我喜欢园艺，你呢” → {"facts":[{"evidence":[1],"part":1,"kind":"preference","note":"喜欢园艺","attribute":"preference.like","value":"园艺","importance":0.6,"confidence":0.95}]}',
             "【实际消息】只归纳以下消息，先合并相关进展再处理独立事实。最后检查 note 与 reply 各自只保留说话人原词，精炼到原文的三分之二以内。不要复用示例",
+            '本窗只有我实际发过的一条回复，前文不在这里。不要猜对方说过什么。只用 evidence=[1]、kind=episode、note、importance 和 confidence，最多一项。不要填 reply 或总结双方。寒暄或无法独立理解时直接返回 {"facts":[]}'
+            if solo_reply
+            else "",
             json.dumps(rows, ensure_ascii=False, separators=(",", ":")),
         )
         if part

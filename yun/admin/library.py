@@ -419,8 +419,15 @@ def purge_options(
     clauses = [f"{key}>?", *(f"{k}=?" for k in filters)]
     args = [data.after, *filters.values()]
     if data.q:
-        clauses.append(f"instr(lower({key}),lower(?))>0")
-        args.append(data.q)
+        if key == "persona_id":
+            clauses.append(
+                "(instr(lower(persona_id),lower(?))>0 OR persona_id IN "
+                "(SELECT slot FROM persona_bindings WHERE instr(lower(name),lower(?))>0))"
+            )
+            args.extend([data.q, data.q])
+        else:
+            clauses.append(f"instr(lower({key}),lower(?))>0")
+            args.append(data.q)
     where = " AND ".join(clauses)
     selects = []
     parameters = []
@@ -479,6 +486,15 @@ def purge(conn: sqlite3.Connection, access: Access, data: f.Purge) -> Row:
             args,
         )
     fingerprint = hashlib.sha256(json.dumps([keys, args]).encode())
+    # A transfer can change the person an administrator sees without
+    # rewriting a single source. Require a fresh preview in that case.
+    for row in conn.execute(
+        "SELECT slot,name,host_key FROM persona_bindings WHERE slot IN ("
+        "SELECT persona_id FROM memories WHERE id IN wipe UNION "
+        "SELECT persona_id FROM evidence WHERE id IN fragments UNION "
+        "SELECT persona_id FROM wipe_profiles) ORDER BY slot"
+    ):
+        fingerprint.update(json.dumps(tuple(row)).encode())
     report: Row = {}
     for key, sql in (
         ("count", "SELECT uid,revision FROM memories WHERE id IN wipe ORDER BY id"),

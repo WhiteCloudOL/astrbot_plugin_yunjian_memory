@@ -772,6 +772,46 @@ async def test_invalid_model_output_leaves_retry_to_the_durable_queue(response):
     assert stats.attempts == attempts == 1
 
 
+async def test_solo_delivery_and_distinct_retry_diagnostics():
+    rows = [
+        Message(17, "没问题，明天下午我来帮你装书架，到时见", AT, "assistant", "msg")
+    ]
+    base = {
+        "evidence": [1],
+        "kind": "summary",
+        "reply": "明天下午帮你装书架",
+        "confidence": 0.8,
+        "importance": 0.5,
+    }
+    response = json.dumps({"facts": [base]})
+
+    async def model(prompt):
+        assert "本窗只有我实际发过的一条回复" in prompt
+        return response
+
+    [reply] = await extract(rows, {}, model)
+    assert reply.subject == "assistant" and reply.text == base["reply"]
+    assert not reply.attribute and not reply.value and reply.kind == "episode"
+    for raw, reason in (
+        ("", "ReviewEmpty"),
+        ('{"facts":[', "ReviewJSON"),
+        ('{"facts":{}}', "ReviewSchema"),
+        (json.dumps({"facts": [{**base, "note": "他学会做饭了"}]}), "ReviewSchema"),
+        (
+            json.dumps({"facts": [{**base, "reply": "明天下午帮你订机票"}]}),
+            "ReviewEvidence",
+        ),
+    ):
+        response = raw
+        with pytest.raises(ReviewUnavailable) as caught:
+            await extract(rows, {}, model)
+        assert caught.value.category == reason
+    rows[0] = replace(rows[0], text="没问题，明天下午我没空帮你装书架")
+    response = json.dumps({"facts": [base]})
+    with pytest.raises(ReviewUnavailable, match="ReviewEvidence"):
+        await extract(rows, {}, model)
+
+
 async def test_provider_failure_requires_review_and_cancellation_propagates():
     messages = [Message(31, "我喜欢喝豆浆", AT), Message(32, "我的朋友叫小蓝", AT)]
     error: BaseException = TimeoutError()

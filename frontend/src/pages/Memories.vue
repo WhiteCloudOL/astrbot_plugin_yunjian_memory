@@ -15,6 +15,7 @@ import {
   Filter,
   Info,
   List,
+  Link2,
   Plus,
   RotateCcw,
   Search,
@@ -22,6 +23,7 @@ import {
   Star,
   Pin,
   Tags,
+  Trash2,
 } from '@lucide/vue'
 import { post, useLoad, explain } from '../api'
 import { bounds, numberText, percent, stamp } from '../format'
@@ -32,6 +34,8 @@ import {
   mutation,
   notify,
   overview,
+  personaName,
+  personaOptions,
   route,
   showMemory,
 } from '../workspace'
@@ -46,6 +50,9 @@ import {
   type MemoryFilter,
 } from '../types'
 import BatchEdit from '../components/BatchEdit.vue'
+import DialogFrame from '../components/DialogFrame.vue'
+import PurgeForm from '../components/PurgeForm.vue'
+import PersonaDialog from '../components/PersonaDialog.vue'
 import KindIcon from '../components/KindIcon.vue'
 import ModelWait from '../components/ModelWait.vue'
 import PageNav from '../components/PageNav.vue'
@@ -64,6 +71,8 @@ const order = ref<'asc' | 'desc'>('desc')
 const selected = ref<number[]>([])
 const action = ref<BatchAction | ''>('')
 const batch = shallowRef<{ items: Memory[]; action: BatchAction } | null>(null)
+const cleanup = ref(false)
+const binding = ref(false)
 const transfer = ref<'import' | 'export' | null>(null)
 const query = computed(() => ({
   ...applied.value,
@@ -187,7 +196,13 @@ watch(changed, () => {
         <h1>记忆管理</h1>
         <span class="badge indigo">{{ numberText(results.value?.total ?? overview?.total) }} 条</span>
       </div>
-      <div class="row">
+      <div class="row wrap memory-actions">
+        <button class="btn" type="button" :disabled="mutation" @click="binding = true">
+          <Link2 />人格绑定
+        </button>
+        <button class="btn danger" type="button" :disabled="mutation" @click="cleanup = true">
+          <Trash2 />清理记忆
+        </button>
         <button class="btn" type="button" :disabled="mutation" @click="transfer = 'import'">
           <FileUp />导入
         </button>
@@ -234,7 +249,11 @@ watch(changed, () => {
         <div v-if="more" class="filters">
           <label class="field" v-for="(label, k) in filterIds" :key="k"
             >{{ label }}
-            <Choice free v-model="filters[k]" :options="optionsFrom(suggestions[k])" />
+            <Choice
+              free
+              v-model="filters[k]"
+              :options="k === 'persona_id' ? personaOptions('全部') : optionsFrom(suggestions[k])"
+            />
           </label>
           <label class="field"
             >类型<Choice v-model="filters.kind" :options="choices(types, '全部类型')"
@@ -335,7 +354,7 @@ watch(changed, () => {
             :disabled="applied.semantic && results.busy"
             aria-label="每页条数"
             @change="loadPage(1)"
-            :options="[10, 20, 50, 100].map((n) => ({ value: n, label: n + ' 条 / 页' }))"
+            :options="[10, 20, 50, 100].map((n) => ({ value: n, label: n + ' 条/页' }))"
           />
         </div>
       </div>
@@ -415,12 +434,12 @@ watch(changed, () => {
                   :identity="m"
                   group
                   :size="16"
-                /><small class="muted ellipsis">{{ m.persona_id }} · QQ</small></span
+                /><small class="muted ellipsis">{{ personaName(m.persona_id) }} · QQ</small></span
               >
               <span v-else class="owner stack"
                 ><span class="ellipsis" :title="m.user_id">{{ m.user_id }}</span>
                 <small class="muted ellipsis" :title="m.persona_id + ' · ' + m.platform_id"
-                  >{{ m.persona_id }} · {{ m.platform_id }}</small
+                  >{{ personaName(m.persona_id) }} · {{ m.platform_id }}</small
                 ></span
               >
               <span class="badge" :class="m.state"><i class="dot" />{{ states[m.state] }}</span>
@@ -448,6 +467,10 @@ watch(changed, () => {
         @change="loadPage"
       />
     </section>
+    <PersonaDialog v-if="binding" @close="binding = false" />
+    <DialogFrame v-if="cleanup" wide title="清理记忆" :busy="mutation" @close="cleanup = false">
+      <PurgeForm @done="cleanup = false" />
+    </DialogFrame>
     <Transfer
       v-if="transfer"
       :importing="transfer === 'import'"
@@ -460,6 +483,23 @@ watch(changed, () => {
   </div>
 </template>
 <style scoped>
+.memory-actions {
+  min-width: 0;
+}
+@media (max-width: 680px) {
+  .memory-actions {
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .memory-actions .btn {
+    grid-column: span 2;
+    padding-inline: 4px;
+  }
+  .memory-actions .btn:nth-child(-n + 2) {
+    grid-column: span 3;
+  }
+}
 .main-list {
   padding-block: calc(var(--pad) - 4px) var(--pad);
 }
@@ -491,7 +531,7 @@ watch(changed, () => {
   color: var(--muted);
 }
 .sorter .choice {
-  width: auto;
+  width: 120px;
   padding-block: 6px;
   min-height: 34px;
 }

@@ -14,6 +14,7 @@ from .providers import ProviderBackoff, Providers
 from .recall.schema import rebuild_text
 from .records import Config, Row, WriteCounts
 from .write import ExtractionStats, extract
+from .write.extract import ReviewUnavailable
 
 
 class Scheduler:
@@ -129,12 +130,21 @@ class Scheduler:
                             self._lease.pop(key, None)
                             delay = 0.01
             except Exception as exc:
-                self.provider.warn("worker-" + name, exc)
+                category = (
+                    exc.category
+                    if isinstance(exc, ReviewUnavailable)
+                    else type(exc).__name__
+                )
+                self.provider.warn(
+                    "worker-"
+                    + name
+                    + ("-" + category if category in queue.REVIEW_ERRORS else ""),
+                    exc,
+                )
                 self.activity.mark("failed")
                 delay = 1 if name == "extract" else 10
                 if leased := self._lease.pop(key, None):
                     try:
-                        category = type(exc).__name__
                         await self.db.write(
                             lambda c, j=leased, e=category: queue.finish(
                                 c, j, e, config=self.config
@@ -173,6 +183,27 @@ class Scheduler:
                 )
 
             async def generate(prompt: str) -> str:
+                # Keep prior responses and chat text out of retry hints. Add
+                # the correction at the end to retain the reusable prefix.
+                if job["attempts"] > 1 and job["error"] in {
+                    "ReviewEvidence",
+                    "ReviewSchema",
+                    "ReviewJSON",
+                    "ReviewEmpty",
+                }:
+                    prefix, sep, rows = prompt.rpartition("\n")
+                    hint = (
+                        "上次提炼的内容无法从原话核实。保留时间、条件和否定词，只从同一人的原话删减，不要混用双方的内容。"
+                        if job["error"] == "ReviewEvidence"
+                        else "只输出符合格式的 JSON 对象，不要输出解释或代码围栏。"
+                    )
+                    prompt = (
+                        prefix
+                        + sep
+                        + hint
+                        + '没有可以核实的内容就返回 {"facts":[]}\n'
+                        + rows
+                    )
                 return await self.provider.complete(
                     prompt,
                     persona_id=who.persona_id,

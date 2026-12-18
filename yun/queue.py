@@ -22,6 +22,15 @@ from .write import Draft, Message, batch_size, collectible, trigger
 from .write.quality import explicit_body
 from .write.types import ExtractionStats
 
+REVIEW_ERRORS = (
+    "ReviewUnavailable",
+    "ReviewTimeout",
+    "ReviewProvider",
+    "ReviewEmpty",
+    "ReviewJSON",
+    "ReviewSchema",
+    "ReviewEvidence",
+)
 ADMIN_JOBS = ("reindex", "maintain", "backup", "check", "summarize")
 
 
@@ -68,8 +77,8 @@ def prepare(
         # attempts and terminal failures intact. Claim still enforces quotas.
         conn.execute(
             "UPDATE jobs SET ready_at=? WHERE state='pending' AND kind IN ('extract','instant') "
-            "AND attempts<3 AND ready_at>? AND error IN ('ReviewUnavailable','ProviderBackoff')",
-            (now, now),
+            f"AND attempts<3 AND ready_at>? AND error IN ('ProviderBackoff',{','.join('?' for _ in REVIEW_ERRORS)})",
+            (now, now, *REVIEW_ERRORS),
         )
     if not config["instant_llm"]:
         conn.execute(
@@ -173,7 +182,7 @@ def reap(conn: sqlite3.Connection, config: Config, now: float) -> bool:
     conn.execute(
         "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs WHERE state='done' "
         "AND id<>coalesce((SELECT max(id) FROM jobs WHERE kind='summarize'),0) "
-        "ORDER BY id DESC LIMIT 512 OFFSET 256)"
+        "ORDER BY updated_at DESC,id DESC LIMIT 512 OFFSET 256)"
     )
     return len(failed) >= 16 or len(expired) >= 256
 
@@ -275,7 +284,7 @@ def summary_status(conn: sqlite3.Connection, config: Config, *, start: bool) -> 
         lines.append(f"失败 {failed} 条，可在管理页检查后重试")
     report = conn.execute(
         "SELECT r.*,j.kind FROM job_reports r JOIN jobs j ON r.job_id=j.id "
-        "ORDER BY (j.kind='summarize') DESC,j.id DESC LIMIT 1"
+        "ORDER BY (j.kind='summarize') DESC,j.updated_at DESC,j.id DESC LIMIT 1"
     ).fetchone()
     if report:
         label = "最近整理" if report["kind"] == "summarize" else "最近一批"
@@ -289,7 +298,8 @@ def summary_status(conn: sqlite3.Connection, config: Config, *, start: bool) -> 
             if report["limited"]:
                 lines.append(f"超出每窗上限 {report['limited']} 项")
             if report["invalid"]:
-                lines.append(f"引用未通过核验 {report['invalid']} 条")
+                prefix = "部分采纳 · " if report["selected"] else ""
+                lines.append(f"{prefix}引用未通过核验 {report['invalid']} 条")
             if report["filtered"]:
                 lines.append(f"低于采信分 {report['filtered']} 项")
             if report["submitted"] and not (
@@ -653,7 +663,7 @@ def finish(
                 "Interrupted",
                 "UnavailableTurn",
                 "UnconfirmedWindow",
-                "ReviewUnavailable",
+                *REVIEW_ERRORS,
             }
             else "OtherError"
         )
@@ -872,7 +882,7 @@ def commit_batch(
             stats.submitted,
             len(selected_ids),
             stats.model_filtered,
-            stats.invalid_sources,
+            stats.invalid_sources + stats.omitted_parts,
             counts.added,
             counts.revised,
             counts.merged,

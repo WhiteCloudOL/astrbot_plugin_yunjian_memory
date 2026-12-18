@@ -17,7 +17,7 @@ import {
 import { post, useLoad } from '../api'
 import { bounds, bytes, chartDays, duration, inputDate, numberText, percent } from '../format'
 import { taskLabels, type Routes, type TokenUsage } from '../types'
-import { changed, go, overview } from '../workspace'
+import { changed, go, personaOptions } from '../workspace'
 import State from '../components/State.vue'
 import TrendChart from '../components/TrendChart.vue'
 
@@ -97,12 +97,7 @@ watch(changed, () => void usage.run())
       <label class="field">从<input type="date" v-model="start" :max="end" /></label>
       <label class="field">至<input type="date" v-model="end" :min="start" /></label>
       <label class="field"
-        >人格<Choice
-          aria-label="人格"
-          v-model="persona"
-          free
-          :options="suggestions(overview?.personas, '全部人格')"
-        />
+        >人格<Choice aria-label="人格" v-model="persona" free :options="personaOptions()" />
       </label>
       <label class="field"
         >模型<Choice aria-label="模型" v-model="model" free :options="suggestions(modelList, '全部模型')" />

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import Choice from '../components/Choice.vue'
-import { suggestions } from '../choices'
 import { isQQ, qqName } from '../qq'
 import QQBadge from '../components/QQBadge.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
@@ -20,7 +19,7 @@ import { post, useLoad } from '../api'
 import { compact } from '../format'
 import { adjacency, nodeColor, shortestPath } from '../network'
 import { nodeKinds, type NodeKind, type Routes } from '../types'
-import { changed, overview, showMemory } from '../workspace'
+import { changed, personaOptions, showMemory } from '../workspace'
 import NetworkMap from '../components/NetworkMap.vue'
 import State from '../components/State.vue'
 
@@ -138,9 +137,7 @@ watch(changed, () => {
           </label>
         </div>
         <div v-if="filters" class="input-line inset">
-          <label class="field"
-            >人格 ID<Choice v-model="persona" free :options="suggestions(overview?.personas, '全部人格')"
-          /></label>
+          <label class="field">人格 ID<Choice v-model="persona" free :options="personaOptions()" /></label>
           <label class="field"
             >用户 ID<input type="text" v-model.trim="user" maxlength="256" placeholder="全部用户"
           /></label>

@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import Choice from '../components/Choice.vue'
-import { suggestions } from '../choices'
 import { isQQ, qqName } from '../qq'
 import QQBadge from '../components/QQBadge.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
@@ -28,6 +27,8 @@ import {
   mutation,
   notify,
   overview,
+  personaName,
+  personaOptions,
   showMemory,
 } from '../workspace'
 import type { Identity, MemoryKind, Person } from '../types'
@@ -158,12 +159,7 @@ watch(changed, async () => {
           maxlength="256"
           placeholder="查找姓名、别名或用户 ID"
       /></label>
-      <Choice
-        v-model="persona"
-        free
-        aria-label="按人格筛选"
-        :options="suggestions(overview?.personas, '全部人格')"
-      />
+      <Choice v-model="persona" free aria-label="按人格筛选" :options="personaOptions()" />
       <button type="submit" class="btn primary" :disabled="list.busy">查找</button>
     </form>
     <State v-if="!list.value" :busy="list.busy" :error="list.error" @retry="list.run()" />
@@ -202,7 +198,7 @@ watch(changed, async () => {
             >也叫 {{ p.aliases.join('、') }}</span
           >
           <span class="row wrap persona">
-            <span class="badge indigo"><UserRound />{{ compact(p.persona_id, 12) }}</span
+            <span class="badge indigo"><UserRound />{{ compact(personaName(p.persona_id), 12) }}</span
             ><span class="hint ellipsis">{{ p.adapter_id }} · {{ p.bot_id }}</span>
           </span>
           <span class="stack tight strength">
@@ -258,7 +254,12 @@ watch(changed, async () => {
             <dt>适配器 / 机器人</dt>
             <dd>{{ identity.adapter_id }} / {{ identity.bot_id }}</dd>
             <dt>人格</dt>
-            <dd>{{ identity.persona_id }}</dd>
+            <dd>
+              {{ personaName(identity.persona_id)
+              }}<small v-if="identity.persona_id !== personaName(identity.persona_id)" class="hint">
+                · {{ identity.persona_id }}</small
+              >
+            </dd>
             <dt>跨平台绑定</dt>
             <dd>{{ profile.value.person.binding || '未绑定' }}</dd>
             <dt>最后互动</dt>

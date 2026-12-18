@@ -11,12 +11,16 @@
 - Filters 可有 q、semantic（bool，默认 false，使用模型）、persona_id、user_id、platform_id、bot_id、conversation_id、source_session_id、group_id、kind、scope、visibility、state、min_importance、start、end、pinned、ids（整数数组），空值省略。分页 page 从 1 开始，size 1–100，sort 为 updated_at/created_at/event_at/importance，order 为 desc/asc。
 - Index 为 {state: off|ready|building|failed, total, indexed, pending, dimension, fingerprint, error, bytes}。
 - Job 含 id、kind、state、created_at、updated_at、error、attempts，状态 pending/running/done/failed。任务报告按需提供 total、processed、submitted、selected、filtered、invalid、added、revised、merged、summaries、limited、first_at、last_at、remaining、failed。无报告或尚未产生的值可为 null。汇总调度结束后仍需检查剩余数量及失败数，选中来源数与写入数分别统计
+  任务列表按 updated_at 与 id 降序，包含最近更新的 24 项、最多 16 个运行中任务和最近一次总结。诊断还会列出最多 128 个失败任务。手动重试沿用原编号，重置本轮尝试次数。历史失败累计数独立保留
 - Model 为 {id, model, type}，type 为 llm/embedding/rerank。
 
 ## 概览与记忆
 
 - `overview` {} → {total, active, fading, dormant, archived, people, today_new, today_hits, avg_tokens, latency_ms, cache_rate, db_bytes, index:Index, queue, jobs:Job[], models:Model[], providers:{extract_provider,embedding_provider,rerank_provider,deep_provider}, recent:Memory[], trend:[{day:"YYYY-MM-DD",new,recalls,hits,tokens}], warnings:string[], identities:Identity[], personas:string[]}。identities 最多返回近期 100 条来源身份，可手输其他身份。
   另含 `default_scope`、`window_counts`、`window_sources: Identity[]`。后者与抽样窗口按相同顺序排列，仅提供给已认证的管理概览
+  `personas` 列出记忆标识，`persona_labels` 将标识映射为显示名。筛选、写入、清理、导入导出及自定义授权均使用稳定的 `persona_id`。显示名可变化、可重复
+- `personas` {} → {items:[{slot,name,active,version,memories,evidence,pending,profiles,linked}]}。slot 为稳定标识，name 为最近的宿主名称。只有 active 为真的记录可作目标。version 用于绑定时核对预览
+- `rebind_persona` {source,target,source_version,target_version,keep_separate,confirm:true} → {message}。source 和 target 使用不同的 slot。目标已有数据时需 keep_separate=true，目标旧数据保留为未绑定。权限、记忆和来源仍按原标识保存。预览失效需重新查询，确认只生效一次
 - `memories` Filters → {items:Memory[],total,page,size,degraded:string[]}。
 - `detail` {id} → {memory:Memory, entities:[{name,kind,relation}], evidence:[{id,message_id,text,sender,at,role,reply_to,source_session_id}], versions:Memory[], related:Memory[], reason:string}。
 - `save` {identity:Identity,text,kind,scope?,importance,pinned,event_at?,plan_status?,entities?:[{name,kind,relation}],confirm?} 新建，编辑时再传 id、revision，禁止修改来源身份。省略 scope 时新建采用当前默认值，编辑保留原记录的范围。跨人格或共享及更改旧范围需要 confirm，强制隔离来源只能选 session。返回 {memory:Memory}

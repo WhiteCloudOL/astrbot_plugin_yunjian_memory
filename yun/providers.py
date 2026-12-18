@@ -437,8 +437,13 @@ class Providers:
                 outcome = "timeout" if deadline.expired() else "cancelled"
                 raise
             except Exception as exc:
-                if isinstance(exc, TimeoutError):
+                if isinstance(exc, TimeoutError) or any(
+                    kind.__name__ in {"APITimeoutError", "TimeoutException"}
+                    for kind in type(exc).__mro__
+                ):
                     outcome = "timeout"
+                    self.warn(task, exc)
+                    raise TimeoutError("Model request timed out") from None
                 if (
                     getattr(exc, "status_code", None) == 429
                     or getattr(exc, "status", None) == 429

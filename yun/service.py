@@ -17,6 +17,7 @@ from .config import nested, validate, version
 from .db import Database
 from .ledger import Ledger
 from .origin import HostTurn
+from .personas import Directory, catalog, rebind
 from .providers import Providers, active_model, foreground
 from .qq import QQDirectory
 from .recall import RecallEngine
@@ -48,6 +49,8 @@ class Memory:
         self.intake_epoch = 0
         self.ready = False
         self._lock = asyncio.Lock()
+        self.directory = Directory({}, {}, {})
+        self._bindings_dirty = True
         self.ledger = Ledger(
             context, self.db, lambda: self.invalidate(cancel_intake=False)
         )
@@ -82,6 +85,7 @@ class Memory:
             try:
                 await self.db.open()
                 await self.ledger.load()
+                await self._load_personas()
             except BaseException:
                 await self.db.close()
                 raise
@@ -109,6 +113,77 @@ class Memory:
         self.qq.clear()
         self.graph.clear()
         self.recent.clear()
+
+    async def _load_personas(self, update: Mapping[str, Any] | None = None) -> None:
+        # A cancelled write may already have committed. Do not admit another
+        # event against the old snapshot until the serialized writer reloads it.
+        host = catalog(self.context)
+        previous = self.directory
+        self._bindings_dirty = (
+            self._bindings_dirty or update is not None or previous.host != host
+        )
+
+        def load(conn: sqlite3.Connection) -> Directory:
+            if update is not None:
+                if previous.host != host:
+                    raise ValueError("宿主人格已变化，请刷新预览")
+                return rebind(conn, previous, **update)
+            return Directory.load(conn, host)
+
+        self.directory = await self.db.write(load, changed=update is not None)
+        self._bindings_dirty = False
+        if self.ready and previous != self.directory:
+            moved = any(
+                previous.host.get(name) == key
+                and previous.active.get(name) != self.directory.active.get(name)
+                for name, key in host.items()
+            )
+            self.invalidate(cancel_intake=update is not None or moved)
+
+    async def sync_personas(self, *, refresh: bool = False) -> Directory:
+        """Refresh identity bindings on a host change, with a memory-only fast path.
+
+        Args:
+            refresh: Discover unregistered data from manual imports as well.
+
+        Returns:
+            The current name-to-storage mapping.
+        """
+        if (
+            not refresh
+            and not self._bindings_dirty
+            and self.directory.host == catalog(self.context)
+        ):
+            return self.directory
+        async with self._lock:
+            if not self.ready:
+                raise ValueError("插件尚未就绪")
+            if (
+                refresh
+                or self._bindings_dirty
+                or self.directory.host != catalog(self.context)
+            ):
+                await self._load_personas()
+                if self.directory.host != catalog(self.context):
+                    raise ValueError("宿主人格已变化，请重试")
+            return self.directory
+
+    async def rebind_persona(self, fields: Mapping[str, Any]) -> None:
+        """Apply a confirmed administrator transfer and revoke outstanding authorizations.
+
+        Args:
+            fields: Strictly validated input and both tokens from the preview.
+        """
+        async with self._lock:
+            if not self.ready or self._bindings_dirty:
+                raise ValueError("人格信息已变化，请刷新后重试")
+            try:
+                await self._load_personas(fields)
+            except ValueError:
+                # The transaction was rolled back; keep current grants usable.
+                self._bindings_dirty = False
+                raise
+            logger.info("YunJian persona binding updated")
 
     async def _stop(self) -> None:
         self.ready = False
@@ -179,6 +254,7 @@ class Memory:
             try:
                 await self.backups.restore(name)
                 await self.ledger.load()
+                await self._load_personas()
             finally:
                 self._generation()
                 self.ready = True
@@ -229,7 +305,9 @@ class Memory:
             zone=zone if isinstance(zone, str) and len(zone) <= 80 else "",
             paused=paused,
             epoch=epoch,
-            current=lambda: self.epoch if self.ready else -1,
+            current=lambda: (
+                self.epoch if self.ready and not self._bindings_dirty else -1
+            ),
         )
 
     async def pause(self, who: Identity, paused: bool) -> None:

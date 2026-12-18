@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { RotateCcw } from '@lucide/vue'
 import { stamp } from '../format'
-import { taskLabels, type Job } from '../types'
+import { jobErrors, taskLabels, type Job } from '../types'
 import { mutation } from '../workspace'
 defineProps<{ items: Job[]; retryable?: boolean }>()
 defineEmits<{ retry: [id: number] }>()
@@ -25,7 +25,7 @@ function report(job: Job) {
   }
   if (job.limited) details.push(`超出每窗上限 ${job.limited} 项`)
   if (job.filtered) details.push(`低于采信分 ${job.filtered} 项`)
-  if (job.invalid) details.push(`引用未通过核验 ${job.invalid} 条`)
+  if (job.invalid) details.push((job.selected ? '部分采纳 · ' : '') + `引用未通过核验 ${job.invalid} 条`)
   if (job.added) details.push(`新增 ${job.added}`)
   if (job.revised) details.push(`修订 ${job.revised}`)
   if (job.merged) details.push(`合并 ${job.merged}`)
@@ -37,7 +37,9 @@ function report(job: Job) {
   <div class="job-list">
     <div v-for="j of items" :key="j.id" class="job">
       <div class="row">
-        <span class="grow">{{ taskLabels[j.kind] || j.kind }}</span>
+        <span class="grow"
+          >{{ taskLabels[j.kind] || j.kind }} <span class="hint">#{{ j.id }}</span></span
+        >
         <time class="hint">{{ stamp(j.updated_at, 'short') }}</time>
         <span class="badge" :class="j.failed ? 'failed' : j.remaining ? 'running' : j.state">{{
           outcome(j)
@@ -64,10 +66,7 @@ function report(job: Job) {
       </small>
       <small v-if="j.total != null" class="hint">{{ report(j) }}</small>
       <small v-if="j.error" class="warning"
-        >已尝试 {{ j.attempts }} 次 ·
-        {{
-          j.error === 'ReviewUnavailable' ? '模型选证未完成，请检查提取模型、配额或返回格式' : j.error
-        }}</small
+        >已尝试 {{ j.attempts }} 次 · {{ jobErrors[j.error] || j.error }}</small
       >
     </div>
     <p v-if="!items.length" class="hint">暂无任务记录</p>

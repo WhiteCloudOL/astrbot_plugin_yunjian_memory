@@ -166,7 +166,13 @@ def profile(
     return {"person": person(conn, access, who, config)["person"]}
 
 
-def graph(conn: sqlite3.Connection, access: Access, data: f.Graph, fts: bool) -> Row:
+def graph(
+    conn: sqlite3.Connection,
+    access: Access,
+    data: f.Graph,
+    fts: bool,
+    labels: dict[str, str] | None = None,
+) -> Row:
     """Load at most one neighborhood, using real record links and bounded entity lookups."""
     if not access.admin or not access.valid:
         raise PermissionError
@@ -281,7 +287,7 @@ def graph(conn: sqlite3.Connection, access: Access, data: f.Graph, fts: bool) ->
             row["user_id"],
             "person",
             None,
-            f"{row['persona_id']} · {row['platform_id']}",
+            f"{(labels or {}).get(row['persona_id'], row['persona_id'])} · {row['platform_id']}",
         )
         if owner in nodes:
             if row["platform_id"] == "aiocqhttp" and "identity" not in nodes[owner]:

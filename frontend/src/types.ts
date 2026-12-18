@@ -57,6 +57,19 @@ export const speakerLabels: Record<string, string> = {
   interaction: '互动与经历',
   context: '上下文线索',
 }
+export const jobErrors: Record<string, string> = {
+  ReviewUnavailable: '旧任务未记录具体原因，可用当前提取设置重试',
+  ReviewProvider: '提取模型不可用或请求失败，请检查所选服务和连接状态',
+  ReviewTimeout: '提取请求超时，可调整模型超时时间后重试',
+  ReviewEmpty: '模型返回了空正文，请检查输出限制或模型配置',
+  ReviewJSON: '模型返回的 JSON 不完整或无法解析，请检查输出限制',
+  ReviewSchema: '模型返回的字段或消息编号不符合提取格式',
+  ReviewEvidence: '模型给出的候选均未通过原文核验，未写入记忆',
+  ProviderBackoff: '正在等待模型限流或配额恢复，不占重试次数',
+  PendingExpired: '超期或超量清理',
+  UnconfirmedWindow: '旧消息缺少可验证的来源窗口',
+}
+
 export const taskLabels: Record<string, string> = {
   recall: '检索',
   instant: '即时处理',
@@ -253,6 +266,7 @@ export interface Overview extends Counts {
   warnings: string[]
   identities: Identity[]
   personas: string[]
+  persona_labels?: Record<string, string>
 }
 export interface Person extends Identity {
   name: string
@@ -478,12 +492,35 @@ export type Imported = Pick<
 type Count = { count: number }
 export type PurgeKey =
   'platform_id' | 'adapter_id' | 'bot_id' | 'persona_id' | 'user_id' | 'source_session_id'
+export interface PersonaEntry {
+  slot: string
+  name: string
+  active: boolean
+  version: string
+  memories: number
+  evidence: number
+  pending: number
+  profiles: number
+  linked: number
+}
 export type PurgeOption = { value: string; identity?: Identity }
 export type PurgePreview = Count & { evidence_count: number; profile_count: number; snapshot: string }
 type List = Page<Memory> & { page: number; size: number }
 type Read = Record<string, never>
 export type Routes = {
   overview: [Read, Overview]
+  personas: [Read, { items: PersonaEntry[] }]
+  rebind_persona: [
+    {
+      source: string
+      target: string
+      source_version: string
+      target_version: string
+      keep_separate: boolean
+      confirm: true
+    },
+    { message: string },
+  ]
   qq_display: [{ targets: Identity[] }, { items: QQLabels[] }]
   memories: [MemoryFilter, List & { degraded: string[] }]
   detail: [{ id: number }, Detail]

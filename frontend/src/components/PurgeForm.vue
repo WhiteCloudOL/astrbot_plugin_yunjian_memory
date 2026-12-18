@@ -5,7 +5,7 @@ import { ShieldAlert, Trash2 } from '@lucide/vue'
 import { post, explain } from '../api'
 import { numberText } from '../format'
 import { identityFields, type Identity, type PurgePreview } from '../types'
-import { confirmAction, mutate, mutation, notify } from '../workspace'
+import { confirmAction, mutate, mutation, notify, personaName } from '../workspace'
 const props = defineProps<{ identity?: Identity }>()
 const emit = defineEmits<{ done: [] }>()
 const keys = ['platform_id', 'adapter_id', 'bot_id', 'persona_id', 'user_id', 'source_session_id'] as const
@@ -18,7 +18,14 @@ async function run() {
   const params = Object.fromEntries(Object.entries(filters).filter(([, v]) => !!v))
   const scope = keys
     .filter((k) => params[k])
-    .map((k) => identityFields[k] + '「' + params[k] + '」')
+    .map(
+      (k) =>
+        identityFields[k] +
+        '「' +
+        (k === 'persona_id' && personaName(params[k]) !== params[k] ? personaName(params[k]) + ' · ' : '') +
+        params[k] +
+        '」',
+    )
     .join('，')
   let preview: PurgePreview
   try {
@@ -72,7 +79,11 @@ async function run() {
       <template v-for="k in keys" :key="k"
         ><template v-if="filters[k]"
           ><dt>{{ identityFields[k] }}</dt>
-          <dd>{{ filters[k] }}</dd></template
+          <dd>
+            <span v-if="k === 'persona_id' && personaName(filters[k]) !== filters[k]"
+              >{{ personaName(filters[k]) }} · </span
+            >{{ filters[k] }}
+          </dd></template
         ></template
       >
     </dl>
