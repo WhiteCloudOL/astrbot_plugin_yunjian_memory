@@ -43,7 +43,7 @@ def revoke(conn: sqlite3.Connection, sources: Iterable[str]) -> int:
     conn.execute(
         "INSERT OR IGNORE INTO wipe SELECT m.id FROM memory_sources s "
         "JOIN memories m ON s.memory_id=m.id WHERE s.uid IN withdrawn AND "
-        "(m.kind='summary' OR NOT EXISTS (SELECT 1 FROM memory_sources keep "
+        "(m.kind='summary' OR m.source='window' OR NOT EXISTS (SELECT 1 FROM memory_sources keep "
         "WHERE keep.memory_id=m.id AND keep.uid NOT IN withdrawn))"
     )
     conn.execute(

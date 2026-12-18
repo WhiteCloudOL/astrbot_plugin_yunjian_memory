@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from typing import Any
 
 SCOPES = frozenset(
-    {"persona_user", "user", "session", "persona", "bot", "group", "custom"}
+    {"default", "persona_user", "user", "session", "persona", "bot", "group", "custom"}
 )
 BOUNDARY = ("platform_id", "adapter_id", "bot_id", "persona_id", "user_id", "group_id")
 IDENTITY = (*BOUNDARY, "conversation_id", "source_session_id")
@@ -106,18 +106,29 @@ class Identity:
             raise ValueError("未知记忆范围")
         if scope == "group" and not self.group_id:
             raise ValueError("群聊记忆需要来源群")
-        if scope == "session" and not (self.source_session_id and self.conversation_id):
-            raise ValueError("会话隔离需要完整的来源会话和对话标识")
+        if scope == "session" and not self.source_session_id:
+            raise ValueError("会话范围需要 AstrBot 来源会话标识")
+        if scope in {"default", "persona_user"}:
+            return digest(scope, *self.principal[:4])
+        if scope == "user":
+            return digest(scope, self.owner)
+        if scope == "session":
+            # The UMO is stable across /new. A group can also have per-member UMOs.
+            return digest(
+                scope,
+                *self.principal[:4],
+                self.group_id,
+                "" if self.group_id else self.user_id,
+                self.source_session_id,
+            )
         return digest(
             scope,
             self.platform_id,
             self.adapter_id,
             self.bot_id,
-            "" if scope in {"user", "bot"} else self.persona_id,
+            "" if scope == "bot" else self.persona_id,
             "" if scope in {"persona", "group", "bot"} else self.user_id,
             self.group_id,
-            self.source_session_id if scope == "session" else "",
-            self.conversation_id if scope == "session" else "",
         )
 
     def permitted(self, config: Mapping[str, Any]) -> bool:
@@ -131,9 +142,12 @@ class Identity:
         )
 
 
-def visibility(scope: str) -> str:
+def visibility(scope: str, group_id: str = "") -> str:
     """Translate a scope into the corresponding disclosure label."""
     return {
+        "default": "default",
+        "persona_user": "public",
+        "session": "group" if group_id else "private",
         "group": "group",
         "custom": "custom",
         "bot": "public",
@@ -162,6 +176,8 @@ class Access:
         self._config = config
         self._enabled = not paused and (admin or identity.permitted(config))
         self._isolated = identity.source_session_id in config["isolated_sessions"]
+        self._mode = "session" if self._isolated else config["default_scope"]
+        self._general = identity.audience("default")
         self._group_history = (
             not self._isolated and not identity.group_id and config["group_to_private"]
         )
@@ -169,8 +185,11 @@ class Access:
             not self._isolated and bool(identity.group_id) and config["cross_groups"]
         )
         self._audiences: set[str] = set()
+        self._linked: set[tuple[str, str]] = set()
         if self._enabled and not admin:
-            if identity.conversation_id and identity.source_session_id:
+            if self._mode == "persona_user":
+                self._audiences.add(self._general)
+            if identity.source_session_id:
                 self._audiences.add(identity.audience("session"))
             if not self._isolated:
                 self._grants(identity, linked)
@@ -178,10 +197,12 @@ class Access:
             identity.thread,
             zone,
             sorted(self._audiences),
+            sorted(self._linked),
             self._enabled,
             epoch,
             admin,
             self._isolated,
+            self._mode,
             self._group_history,
             self._persona_groups,
             *(
@@ -203,18 +224,24 @@ class Access:
             self._audiences.add(me.audience("group"))
         if not me.group_id:
             bots = [tuple(json.loads(item)) for item in self._config["shared_bots"]]
-            if me.principal[:3] in bots:
+            if me.principal[:3] in bots and self._mode != "session":
                 for platform, adapter, bot in bots:
                     if platform == me.platform_id:
                         other = replace(me, adapter_id=adapter, bot_id=bot)
-                        self._audiences.add(other.audience("persona_user"))
+                        if other.owner != me.owner:
+                            self._linked.add(
+                                (other.audience("persona_user"), other.owner)
+                            )
+                            self._linked.add((other.audience("default"), other.owner))
             for other in linked:
                 if (
-                    not other.group_id
+                    self._mode != "session"
+                    and not other.group_id
                     and other.persona_id == me.persona_id
                     and other.permitted(self._config)
                 ):
-                    self._audiences.add(other.audience("persona_user"))
+                    self._linked.add((other.audience("persona_user"), other.owner))
+                    self._linked.add((other.audience("default"), other.owner))
         for rule_text in self._config["custom_rules"]:
             rule = json.loads(rule_text)
             if tuple(rule["to"]) == me.principal:
@@ -233,9 +260,16 @@ class Access:
         """Return a safe candidate upper bound when the grant is finite."""
         if not self.valid:
             return ()
-        if self.admin or self._group_history or self._persona_groups:
+        if (
+            self.admin
+            or self._group_history
+            or self._persona_groups
+            or self._mode == "user"
+        ):
             return None
-        return tuple(sorted(self._audiences))
+        partitions = self._audiences.union(grant for grant, _ in self._linked)
+        partitions.add(self._general)
+        return tuple(sorted(partitions))
 
     @property
     def valid(self) -> bool:
@@ -263,10 +297,27 @@ class Access:
         args: list[Any] = sorted(self._audiences)
         clauses = [f"{a}audience IN ({','.join('?' for _ in args) or 'NULL'})"]
         me = self.identity
+        if self._mode == "session" and me.source_session_id:
+            clauses.append(
+                f"({a}audience=? AND {a}source_session_id=? AND {a}group_id=? "
+                f"AND ({a}group_id<>'' OR {a}owner_id=?))"
+            )
+            args.extend((self._general, me.source_session_id, me.group_id, me.owner))
+        elif self._mode == "user":
+            clauses.append(f"({a}scope='default' AND {a}owner_id=?)")
+            args.append(me.owner)
+        # Cross-instance links authorize only the bound account in private chat.
+        if self._linked:
+            clauses.append(
+                f"({a}group_id='' AND ({a}audience,{a}owner_id) IN "
+                f"({','.join('(?,?)' for _ in self._linked)}))"
+            )
+            for pair in sorted(self._linked):
+                args.extend(pair)
         if self._group_history:
             clauses.append(
                 f"({a}owner_id=? AND {a}persona_id=? AND {a}group_id<>'' "
-                f"AND {a}scope IN ('persona_user','group'))"
+                f"AND {a}scope='group')"
             )
             args += [me.owner, me.persona_id]
         if self._persona_groups:
@@ -277,8 +328,11 @@ class Access:
             args.extend(me.principal[:4])
         conditions = [
             "(" + " OR ".join(clauses) + ")",
+            f"({a}visibility<>'private' OR {a}scope NOT IN ('persona_user','session') "
+            f"OR ({a}owner_id=? AND {a}group_id=?))",
             f"NOT EXISTS (SELECT 1 FROM pauses WHERE owner_id={a}owner_id)",
         ]
+        args.extend((me.owner, me.group_id))
         for key, column, negate in (
             ("isolated_sessions", "source_session_id", True),
             ("deny_users", "user_id", True),
@@ -313,15 +367,32 @@ class Access:
             return False
         if src.audience(scope) != row["audience"] or src.owner != row["owner_id"]:
             return False
+        me = self.identity
+        if (
+            row["visibility"] == "private"
+            and scope in {"persona_user", "session"}
+            and (src.owner != me.owner or src.group_id != me.group_id)
+        ):
+            return False
         if row["audience"] in self._audiences:
             return True
-        me = self.identity
+        if scope == "default":
+            if self._mode == "session":
+                return bool(
+                    me.source_session_id
+                    and src.source_session_id
+                    and src.audience("session") == me.audience("session")
+                )
+            if self._mode == "user" and src.owner == me.owner:
+                return True
+        if not src.group_id and (row["audience"], src.owner) in self._linked:
+            return True
         return bool(
             src.group_id
             and (
                 (
                     self._group_history
-                    and scope in {"persona_user", "group"}
+                    and scope == "group"
                     and src.owner == me.owner
                     and src.persona_id == me.persona_id
                 )
@@ -332,32 +403,3 @@ class Access:
                 )
             )
         )
-
-    def raw_sql(self, alias: str = "m") -> tuple[str, list[Any]]:
-        """Restrict raw evidence even when a derived claim is shared."""
-        if not alias.isidentifier():
-            raise ValueError("Invalid alias")
-        if not self.valid or (not self.admin and self.identity.group_id):
-            return "(0)", []
-        if self.admin:
-            return "(1)", []
-        columns = IDENTITY if self._isolated else BOUNDARY
-        stmt = " AND ".join(f"{alias}.{k}=?" for k in columns)
-        args = [getattr(self.identity, k) for k in columns]
-        if not self._isolated and (excluded := self._config["isolated_sessions"]):
-            stmt += f" AND {alias}.source_session_id NOT IN ({','.join('?' for _ in excluded)})"
-            args.extend(excluded)
-        return f"({stmt})", args
-
-    def allows_raw(self, row: Mapping[str, Any]) -> bool:
-        """Keep private evidence private; group callbacks never expose source text."""
-        if not self.valid:
-            return False
-        if self.admin:
-            return True
-        src = Identity.from_row(row)
-        if self.identity.group_id or src.principal != self.identity.principal:
-            return False
-        if self._isolated:
-            return src == self.identity
-        return src.source_session_id not in self._config["isolated_sessions"]

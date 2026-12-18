@@ -35,7 +35,7 @@ function counts(entry: PersonaEntry) {
     numberText(entry.memories) +
     ' 条记忆、' +
     numberText(entry.evidence) +
-    ' 条原文、' +
+    ' 条来源标识、' +
     numberText(entry.profiles) +
     ' 份档案'
   )
@@ -143,7 +143,7 @@ async function apply() {
             <dd>{{ numberText(source.memories) }}</dd>
           </div>
           <div>
-            <dt>原文证据</dt>
+            <dt>来源标识</dt>
             <dd>{{ numberText(source.evidence) }}</dd>
           </div>
           <div>

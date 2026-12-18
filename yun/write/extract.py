@@ -4,6 +4,7 @@ import json
 import math
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any, TypeGuard
 
 from ..config import DEFAULTS
@@ -12,7 +13,7 @@ from .dates import event_time, local_time, time_phrases
 from .local import manual
 from .quality import clean, collectible, explicit_body
 from .synopsis import UnboundCandidate, synopsis
-from .types import KINDS, Draft, ExtractionStats, Message, Settings
+from .types import KINDS, Draft, ExtractionStats, Message, OutputTruncated, Settings
 
 
 class ReviewUnavailable(RuntimeError):
@@ -21,6 +22,10 @@ class ReviewUnavailable(RuntimeError):
     def __init__(self, category: str = "ReviewUnavailable") -> None:
         super().__init__(category)
         self.category = category
+
+
+class _MissingExcerpt(UnboundCandidate):
+    """An optional excerpt could not be located in the submitted text."""
 
 
 _FACT_FIELDS = {
@@ -60,6 +65,34 @@ _SLOTS = {
 _NODE_TYPES = {"person", "event", "place", "project", "topic"}
 _EXPERIENCES = {"working", "status", "emotion", "episode", "important"}
 _BOUNDARY = "，,。！!；;？?、.：: \n\t　"
+_ALIASES: dict[str, str] = {
+    "evidence_ids": "evidence",
+    "source_ids": "evidence",
+    "message_ids": "evidence",
+    "message_id": "evidence",
+    "source_id": "evidence",
+    "ids": "evidence",
+    "refs": "evidence",
+    "证据": "evidence",
+    "来源编号": "evidence",
+    "sources": "evidence",
+    "消息编号": "evidence",
+    "type": "kind",
+    "类型": "kind",
+    "category": "kind",
+    "记忆类型": "kind",
+    "事实": "note",
+    "记忆内容": "note",
+    "text": "note",
+    "content": "note",
+    "summary": "note",
+    "memory": "note",
+    "摘要": "note",
+    "内容": "note",
+    "记忆": "note",
+    "重要性": "importance",
+    "置信度": "confidence",
+}
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -72,6 +105,10 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _score(value: Any) -> float:
+    if isinstance(value, str):
+        value = value.strip()
+        if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,12})?%?", value):
+            value = float(value.rstrip("%")) / (100 if value.endswith("%") else 1)
     if (
         type(value) not in {float, int}
         or not math.isfinite(value)
@@ -81,15 +118,161 @@ def _score(value: Any) -> float:
     return float(value)
 
 
+def _decode(raw: str) -> dict[str, Any]:
+    """Normalize a single provider decision, keeping identity outside this protocol."""
+    if not isinstance(raw, str) or len(raw) > 65536:
+        raise ValueError("Invalid model envelope")
+    raw = raw.strip().removeprefix("\ufeff").strip()
+    raw = re.sub(r"^<think>.*?</think>\s*", "", raw, count=1, flags=re.I | re.S)
+    if "```" in raw:
+        fence = re.fullmatch(
+            r"[^{}`\[\]]{0,160}```(?:json)?\s*(.*?)\s*```[^{}`\[\]]{0,160}",
+            raw,
+            flags=re.I | re.S,
+        )
+        if not fence:
+            raise ValueError("Invalid JSON fence")
+        raw = fence[1]
+    elif prefix := re.match(r"^[^{}\[\]\"\n]{1,80}[:：]\s*(?=[{\[])", raw):
+        raw = raw[prefix.end() :]
+    try:
+        data = json.loads(raw, object_pairs_hook=_unique)
+    except json.JSONDecodeError:
+        # Tolerate a trailing comma without changing text inside a quoted string.
+        raw = re.sub(
+            r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])',
+            lambda m: "" if m[0] == "," else m[0],
+            raw,
+        )
+        data = json.loads(raw, object_pairs_hook=_unique)
+    if isinstance(data, str) and data.strip().startswith(("{", "[")):
+        data = json.loads(data, object_pairs_hook=_unique)
+    for _ in range(2):
+        if (
+            not isinstance(data, dict)
+            or len(data) != 1
+            or next(iter(data)) not in {"result", "data", "output"}
+        ):
+            break
+        data = next(iter(data.values()))
+    if isinstance(data, list):
+        data = {"facts": data}
+    elif isinstance(data, dict):
+        if len(data) == 1 and isinstance(data.get("summary"), (list, dict)):
+            data = {"facts": data["summary"]}
+        if len(data) == 1 and (wrapper := next(iter(data))) in (
+            "items",
+            "memories",
+            "notes",
+            "records",
+            "记忆列表",
+            "记忆条目",
+            "记忆",
+            "总结",
+            "summaries",
+        ):
+            data = {"facts": data[wrapper]}
+        elif "facts" not in data and (
+            "kind" in data
+            or "type" in data
+            or "note" in data
+            or any(
+                _ALIASES.get(k) == "note" and isinstance(v, str)
+                for k, v in data.items()
+            )
+        ):
+            data = {"facts": [data]}
+    if not isinstance(data, dict) or set(data) - {"facts", "summary", "skip"}:
+        raise ValueError("Invalid result schema")
+    facts = data.get("facts")
+    if isinstance(facts, str) or (isinstance(facts, dict) and facts):
+        facts = [facts]
+    if not isinstance(facts, list) or len(facts) > 128:
+        raise ValueError("Invalid fact count")
+    normalized = []
+    for item in facts:
+        if isinstance(item, str):
+            item = {"note": item}
+        if not isinstance(item, dict):
+            raise ValueError("Invalid fact")
+        row = _unique(
+            [
+                (_ALIASES.get(k.strip().lower(), k.strip().lower()), value)
+                for k, value in item.items()
+            ]
+        )
+        for key in (
+            "part",
+            "quote",
+            "time",
+            "attribute",
+            "value",
+            "about",
+            "plan_status",
+            "reply",
+            "entities",
+        ):
+            if row.get(key) in (None, ""):
+                row.pop(key, None)
+        if "note" in row or "reply" in row:
+            for key, default in (("confidence", 0.65), ("importance", 0.5)):
+                if row.get(key) in (None, ""):
+                    row[key] = default
+        if row.get("kind") is not None and not isinstance(row["kind"], str):
+            raise ValueError("Invalid memory kind")
+        if isinstance(row.get("kind"), str):
+            name = row["kind"].strip().lower()
+            row["kind"] = {
+                "摘要": "summary",
+                "总结": "summary",
+                "会话摘要": "summary",
+                "事件": "episode",
+                "经历": "episode",
+                "event": "episode",
+                "进展": "working",
+                "状态": "status",
+                "偏好": "preference",
+                "计划": "plan",
+                "事实": "fact",
+                "情绪": "emotion",
+            }.get(name, name)
+        if "part" in row:
+            row["part"] = _ordinal(row["part"])
+        if row.get("evidence") in (None, "", "[]"):
+            row["evidence"] = []
+        else:
+            refs = row["evidence"]
+            if isinstance(refs, str) and re.fullmatch(
+                r"\s*\[?\s*\d{1,3}(?:[\s,，、]+\d{1,3})*\s*\]?\s*", refs
+            ):
+                refs = re.findall(r"\d+", refs)
+            row["evidence"] = (
+                [_ordinal(n) for n in refs]
+                if isinstance(refs, list)
+                else _ordinal(refs)
+            )
+        if not row.get("kind") and "note" in row:
+            row["kind"] = (
+                "summary"
+                if isinstance(row["evidence"], list) and len(row["evidence"]) > 1
+                else "episode"
+            )
+        normalized.append(row)
+    if isinstance(data.get("skip"), list):
+        data["skip"] = [_ordinal(n) for n in data["skip"]]
+    data["facts"] = normalized
+    return data
+
+
+def _ordinal(value: Any) -> Any:
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,2}", value.strip()):
+        return int(value)
+    return value
+
+
 def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Draft:
     """Map model labels to bounded data fields and authenticate an exact source span."""
     kind = item.get("kind")
-    if (
-        set(item) - _FACT_FIELDS
-        or not isinstance(kind, str)
-        or kind in {"core", "summary"}
-    ):
-        raise ValueError("Invalid fact schema")
     quote = item.get("quote")
     offset = 0
     whole = item.get(
@@ -113,7 +296,7 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
                 quote, offset = match[0], match.start()
                 break
         else:
-            raise UnboundCandidate("Unknown clause")
+            raise _MissingExcerpt("Unknown clause")
     elif whole:
         quote = message.text
     if "quote" in item and item["quote"] != quote:
@@ -124,6 +307,8 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
     source = message.text
     start = source.find(text, offset)
     end = start + len(text)
+    if text and start < 0:
+        raise _MissingExcerpt("Quotation not found")
     if (
         not text
         or not any(ch.isalnum() for ch in text)
@@ -246,6 +431,10 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
         [text],
         polarity=polarity,
         required=[value, *(name for name, _, _ in tags)],
+        narrative=kind in _EXPERIENCES | {"fact"}
+        and not attribute
+        and not tags
+        and not ({"quote", "part", "whole"} & item.keys()),
     )
     if kind == "plan" and not value:
         value = text[:128]
@@ -279,29 +468,72 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
     )
 
 
+def _window_note(item: dict, evidence: dict[int, Message], config: Settings) -> Draft:
+    """Retain a model synopsis without inventing a quotation or personal attribute."""
+    kind = item.get("kind")
+    if (
+        set(item) - (_FACT_FIELDS | {"reply"})
+        or kind not in KINDS
+        or kind == "core"
+        or kind == "summary"
+        and not config.get("auto_summary", True)
+    ):
+        raise ValueError("Invalid window note")
+    # The real input window fixes authorship, time and authorization. Never
+    # resolve a missing ID against the database or retrieve a similar message.
+    messages = {m.id: m for m in evidence.values() if m.role in {"user", "assistant"}}
+    roles = {m.role for m in messages.values()}
+    if not messages or (item.get("reply") and "assistant" not in roles):
+        raise UnboundCandidate("No eligible text window")
+    note, reply = item.get("note"), item.get("reply")
+    if roles == {"assistant"}:
+        if note and reply and note != reply:
+            raise UnboundCandidate("Conflicting reply fields")
+        text = synopsis(reply or note, ())
+        subject = "assistant"
+    elif roles == {"user"}:
+        text = synopsis(note, ())
+        subject = "reported" if item.get("about") == "third_party" else "context"
+    else:
+        subject = "dialogue"
+        text = synopsis(note, ())
+        if reply:
+            raise UnboundCandidate("Expected a single synthesized account")
+    latest = max(messages.values(), key=lambda msg: msg.at)
+    when = item.get("time")
+    if when and (
+        not isinstance(when, str)
+        or len(when) > 48
+        or not any(when in m.text for m in evidence.values() if m.id in messages)
+    ):
+        raise UnboundCandidate("Unsupported time qualifier")
+    if when and when not in text and not time_phrases(text):
+        text = f"{when}，{text}"
+    if clean(text) != text:
+        raise UnboundCandidate("Unsafe window note")
+    return Draft(
+        text,
+        "summary"
+        if len(messages) > 1 and config.get("auto_summary", True)
+        else "episode",
+        evidence_ids=(),
+        window_ids=tuple(messages),
+        subject=subject,
+        importance=_score(item.get("importance")),
+        confidence=_score(item.get("confidence")),
+        event_at=event_time(text, latest.at, zone=latest.zone),
+        valid_from=latest.at,
+        model_reviewed=True,
+    )
+
+
 def _parse(
     raw: str, evidence: dict[int, Message], config: Settings, stats: ExtractionStats
 ) -> list[Draft]:
     """Accept only data grounded in the submitted window, in source order."""
-    if not isinstance(raw, str) or len(raw) > 65536:
-        raise ValueError("Invalid model envelope")
-    raw = raw.strip()
-    if raw.startswith("```"):
-        first, _, body = raw.partition("\n")
-        if first.strip().lower() not in {"```json", "```"} or not body.endswith("```"):
-            raise ValueError("Invalid JSON fence")
-        raw = body[:-3].strip()
-    data = json.loads(raw, object_pairs_hook=_unique)
-    if not isinstance(data, dict) or set(data) - {
-        "facts",
-        "summary",
-        "skip",
-    }:
-        raise ValueError("Invalid result schema")
-    facts = data.get("facts")
+    data = _decode(raw)
+    facts = data["facts"]
     skip = data.get("skip", [])
-    if not isinstance(facts, list) or len(facts) > 128:
-        raise ValueError("Invalid fact count")
 
     def references(refs: Any, limit: int) -> TypeGuard[list[int]]:
         return (
@@ -324,15 +556,42 @@ def _parse(
     stats.model_facts = len(facts)
     spans: dict[int, list[tuple[int, int]]] = {}
     invalid: set[int] = set()
+    omitted_ids: set[int] = set()
     occupied = set(skip)
     selected: list[tuple[int, int, int, Draft]] = []
+    unlinked: list[tuple[int, dict]] = []
+    missing: dict[int, list[tuple[int, dict]]] = {}
     groups = []
     for rank, item in enumerate(facts):
-        if not isinstance(item, dict):
-            raise ValueError("Invalid fact")
         n = item.get("evidence")
         kind = item.get("kind")
+        refs = n if isinstance(n, list) else [n]
+        if not refs or (
+            len(refs) <= 128
+            and all(type(ref) is int and ref >= 0 for ref in refs)
+            and len(set(refs)) == len(refs)
+            and any(ref not in evidence for ref in refs)
+        ):
+            if len(skip) == len(evidence):
+                raise ValueError("Window explicitly skipped")
+            if any(ref in skip for ref in refs):
+                raise ValueError("Rejected source")
+            unlinked.append((rank, item))
+            continue
         single = n[0] if isinstance(n, list) and len(n) == 1 else n
+        if (
+            type(single) is int
+            and single in evidence
+            and evidence[single].role == "user"
+            and kind == "summary"
+            and config.get("auto_summary", True)
+            and set(item)
+            <= {"evidence", "kind", "note", "importance", "confidence", "time", "about"}
+        ):
+            # A single authorized speaker can support an ordinary observation,
+            # never a dialogue, profile field or synthetic second source.
+            kind = "episode"
+            item = {**item, "kind": kind}
         if (
             type(single) is int
             and single in evidence
@@ -385,22 +644,33 @@ def _parse(
                 continue
             groups.append((rank, item))
             continue
-        if references(n, 16) and len(n) > 1 and set(item) <= _FACT_FIELDS:
+        if references(n, len(evidence)) and len(n) > 1 and set(item) <= _FACT_FIELDS:
             # Several IDs cannot confer a profile field, relationship or
             # commitment. Reject the item and keep unrelated valid topics.
             stats.summary_rejected = True
             continue
         if type(n) is not int or n not in evidence or n in skip:
             raise ValueError("Unknown or rejected source")
+        if (
+            set(item) - _FACT_FIELDS
+            or not isinstance(kind, str)
+            or kind in {"core", "summary"}
+        ):
+            raise ValueError("Invalid fact schema")
+        if _score(item.get("confidence")) < minimum:
+            # A discarded candidate does not need another paid rendering.
+            _score(item.get("importance"))
+            occupied.add(n)
+            stats.model_filtered += 1
+            continue
         used = spans.setdefault(n, [])
         try:
             draft = _proposal(evidence[n], item, used)
+        except _MissingExcerpt:
+            missing.setdefault(n, []).append((rank, item))
+            continue
         except UnboundCandidate:
             invalid.add(n)
-            continue
-        if item["confidence"] < minimum:
-            occupied.add(n)
-            stats.model_filtered += 1
             continue
         selected.append((rank, n, used[-1][0], draft))
         # A grouping may replace whole, non-structured observations only.
@@ -416,39 +686,26 @@ def _parse(
         ):
             occupied.add(n)
 
-    # A bad quote invalidates its siblings, never an unrelated topic.
+    # A single missing quotation can be omitted. Conflicting selectors for
+    # the same clause must not leave only the first half of a correction.
+    for n, unresolved in missing.items():
+        if spans.get(n) or n in invalid:
+            invalid.add(n)
+        else:
+            unlinked.extend(unresolved)
     selected = [s for s in selected if s[1] not in invalid]
     occupied.update(invalid)
     for rank, item in groups:
         refs = item.get("evidence")
-        if not references(refs, 16) or len(refs) < 2 or occupied.intersection(refs):
+        if (
+            not references(refs, len(evidence))
+            or len(refs) < 2
+            or occupied.intersection(refs)
+        ):
             stats.summary_rejected = True
             continue
         parts = [evidence[n] for n in sorted(refs)]
         roles = {m.role for m in parts}
-        if (
-            roles == {"user"}
-            and item.get("reply")
-            and item["kind"] == "summary"
-            and len(refs) < 16
-        ):
-            # Some providers list only user IDs when returning a separate
-            # reply. A unique delivery receipt can supply the missing ID.
-            # Never pair by text, temporal proximity or a guessed speaker.
-            keys = {m.key for m in parts if m.key}
-            replies = [
-                n
-                for n, m in evidence.items()
-                if m.role == "assistant" and m.reply_to in keys
-            ]
-            if (
-                len(replies) == 1
-                and replies[0] not in occupied
-                and replies[0] not in spans
-            ):
-                refs = sorted([*refs, replies[0]])
-                parts = [evidence[n] for n in refs]
-                roles.add("assistant")
         confidence = _score(item.get("confidence"))
         importance = _score(item.get("importance"))
         if confidence < minimum:
@@ -457,7 +714,6 @@ def _parse(
         when = item.get("time", "")
         if (
             "image" in roles
-            or len({m.text for m in parts}) < 2
             or item.get("about") not in (None, "third_party", "interaction", "self")
             or not isinstance(when, str)
             or len(when) > 48
@@ -496,43 +752,33 @@ def _parse(
         ):
             stats.summary_rejected = True
             continue
-        # Authenticate the two speakers separately. A bad rendering of one
-        # side must not turn the other into a fact attributed to that side.
-        mixed = len(roles) > 1
-        if not mixed and "reply" in item:
+        # Only the model can synthesize an event. Never construct a memory
+        # by stitching a participant's statement to a separate answer.
+        if "reply" in item:
             stats.summary_rejected = True
             if roles != {"user"}:
+                omitted_ids.update(m.id for m in parts)
                 continue
-        sides = {}
-        for role in sorted(roles):
-            try:
-                sides[role] = synopsis(
-                    item.get("reply" if mixed and role == "assistant" else "note"),
-                    [m.text for m in parts if m.role == role],
-                    required=[value],
-                )
-            except UnboundCandidate:
-                stats.summary_rejected = True
-        if len(sides) != len(roles):
-            stats.omitted_parts += sum(m.role not in sides for m in parts)
-        if not sides:
-            continue
-        refs = [n for n in refs if evidence[n].role in sides]
-        parts = [evidence[n] for n in sorted(refs)]
-        if when and not any(when in m.text for m in parts):
-            continue
-        if len(sides) == 2:
-            subject = "dialogue"
-            text = f"对方提到：{sides['user']}；我回复：{sides['assistant']}"
-        else:
-            subject = (
-                "assistant"
-                if "assistant" in sides
-                else "reported"
-                if item.get("about") == "third_party"
-                else "interaction"
+        try:
+            text = synopsis(
+                item.get("note"),
+                [m.text for m in parts],
+                required=[value],
+                narrative=not attribute and not value and not status,
             )
-            text = next(iter(sides.values()))
+        except UnboundCandidate:
+            stats.summary_rejected = True
+            omitted_ids.update(m.id for m in parts)
+            continue
+        subject = (
+            "dialogue"
+            if len(roles) > 1
+            else "assistant"
+            if "assistant" in roles
+            else "reported"
+            if item.get("about") == "third_party"
+            else "interaction"
+        )
         occupied.update(refs)
         selected = [s for s in selected if s[1] not in refs]
         timed = next(
@@ -545,12 +791,13 @@ def _parse(
             # Include an adjacent clock in the model note for split scheduling.
             basis = timed.text
             if (
-                len(sides) == 1
+                len(roles) == 1
                 and len(time_phrases(timed.text)) == 1
                 and all(p in text for p in time_phrases(timed.text))
             ):
                 basis = text
             moment = event_time(basis, timed.at, status == "pending", zone=timed.zone)
+        source_ids = tuple(dict.fromkeys(m.id for m in parts))
         selected.append(
             (
                 rank,
@@ -558,8 +805,8 @@ def _parse(
                 0,
                 Draft(
                     text,
-                    "summary" if len(parts) > 1 else "episode",
-                    tuple(m.id for m in parts),
+                    "summary" if len(source_ids) > 1 else "episode",
+                    source_ids,
                     subject=subject,
                     attribute=attribute if not status else "",
                     value=value if not status else "",
@@ -572,7 +819,23 @@ def _parse(
                 ),
             )
         )
-    stats.invalid_sources = len(invalid)
+    # The model may provide both a precise observation and an unlinked
+    # rendering. Prefer the precise one without consuming another write slot.
+    seen = {draft.text for _, _, _, draft in selected}
+    for rank, item in unlinked:
+        try:
+            note = _window_note(item, evidence, config)
+        except UnboundCandidate:
+            stats.summary_rejected = True
+            continue
+        if note.confidence < minimum:
+            stats.model_filtered += 1
+        elif note.text not in seen:
+            selected.append((rank, len(evidence) + 1, rank, note))
+            seen.add(note.text)
+    invalid_ids = {evidence[n].id for n in invalid}
+    stats.invalid_sources = len(invalid_ids)
+    stats.omitted_parts = len(omitted_ids - invalid_ids)
     if not selected and (invalid or stats.summary_rejected):
         raise UnboundCandidate("No valid source remains")
     # Model priority decides overflow. Apply the survivors in chronological
@@ -582,6 +845,64 @@ def _parse(
     drafts = [s[3] for s in sorted(ranked, key=lambda s: s[1:3])]
     stats.selected = len({ref for draft in drafts for ref in draft.evidence_ids})
     return drafts
+
+
+def _window(messages: list[Message]) -> tuple[list[dict[str, Any]], dict[int, Message]]:
+    """Assign prompt-local numbers while retaining a single durable source per message."""
+    evidence: dict[int, Message] = {}
+    user_refs: dict[str, int] = {}
+    rows: list[dict[str, Any]] = []
+    # Bound the extra input space independently of the length of pasted text.
+    # Excerpts share the real timestamp, sender, authorization and storage ID.
+    remaining = 128 - len(messages)
+    for msg in messages:
+        sent = local_time(msg.at, msg.zone)
+        first = len(evidence) + 1
+        row: dict[str, Any] = {
+            "role": msg.role,
+            "date": sent.isoformat(timespec="seconds"),
+            "weekday": "星期" + "一二三四五六日"[sent.weekday()],
+        }
+        sections: list[str] = []
+        if remaining > 0 and len(msg.text) > 200 and msg.role == "user":
+            lines = msg.text.splitlines()
+            if len(lines) == 1:
+                lines = re.split(r"(?<=[。！？；])\s*", msg.text)
+            # Keep continuations and standalone dates next to their context.
+            for line in lines:
+                line = line.strip()
+                if not collectible(line, msg.role):
+                    continue
+                if sections and (
+                    sections[-1].endswith(("：", ":"))
+                    or len(sections[-1]) <= 48
+                    and time_phrases(sections[-1]) == (sections[-1],)
+                ):
+                    sections[-1] += "\n" + line
+                else:
+                    sections.append(line)
+            if not sections:
+                continue
+            if len(sections) == 1:
+                msg = replace(msg, text=sections[0])
+        if msg.role == "user" and msg.key:
+            user_refs[msg.key] = first
+        if msg.role == "assistant" and msg.reply_to in user_refs:
+            row["reply_to"] = user_refs[msg.reply_to]
+        if len(sections) > 1:
+            step = max(1, math.ceil(len(sections) / (remaining + 1)))
+            row["passages"] = []
+            for start in range(0, len(sections), step):
+                n = len(evidence) + 1
+                body = "\n".join(sections[start : start + step])
+                evidence[n] = replace(msg, text=body)
+                row["passages"].append({"n": n, "text": body})
+            remaining -= len(row["passages"]) - 1
+        else:
+            evidence[first] = msg
+            row.update(n=first, text=msg.text)
+        rows.append(row)
+    return rows, evidence
 
 
 async def extract(
@@ -607,7 +928,7 @@ async def extract(
         ReviewUnavailable: The queue must retry a failed or malformed decision.
     """
     stats = stats or ExtractionStats()
-    evidence: dict[int, Message] = {}
+    submitted: list[Message] = []
     explicit = []
     for original in messages:
         if not collectible(original.text, original.role):
@@ -627,41 +948,26 @@ async def extract(
             original.provider,
             original.key,
             original.zone,
-            original.capture_scope,
         )
         if msg.role == "user" and explicit_body(msg.text) is not None:
             explicit.append(manual(msg))
         else:
-            evidence[len(evidence) + 1] = msg
-    stats.submitted = len(evidence)
+            submitted.append(msg)
+    rows, evidence = _window(submitted)
+    stats.submitted = len(rows)
     if not evidence:
         stats.model_status = "no_evidence"
         return explicit
     if llm is None or not config.get("use_llm", True):
         stats.model_status = "unavailable"
         raise ReviewUnavailable("ReviewProvider")
-    user_refs = {m.key: n for n, m in evidence.items() if m.role == "user" and m.key}
-    rows = []
-    for n, msg in evidence.items():
-        sent = local_time(msg.at, msg.zone)
-        rows.append(
-            {
-                "n": n,
-                **(
-                    {"reply_to": user_refs[msg.reply_to]}
-                    if msg.role == "assistant" and msg.reply_to in user_refs
-                    else {}
-                ),
-                "role": msg.role,
-                "date": sent.isoformat(timespec="seconds"),
-                "weekday": "星期" + "一二三四五六日"[sent.weekday()],
-                "text": msg.text,
-            }
-        )
     prompt = extraction_prompt(config, rows)
     stats.attempts += 1
     try:
         response = await llm(prompt)
+    except OutputTruncated as exc:
+        stats.model_status = "truncated"
+        raise ReviewUnavailable("ReviewTruncated") from exc
     except Exception as exc:
         stats.model_status = "provider_error"
         reason = "ReviewTimeout" if isinstance(exc, TimeoutError) else "ReviewProvider"

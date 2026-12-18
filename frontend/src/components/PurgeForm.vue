@@ -44,7 +44,7 @@ async function run() {
   const summary =
     '记忆 ' +
     numberText(count) +
-    ' 条、原文证据 ' +
+    ' 条、来源标识 ' +
     numberText(evidence_count) +
     ' 条、人物档案 ' +
     numberText(profile_count) +

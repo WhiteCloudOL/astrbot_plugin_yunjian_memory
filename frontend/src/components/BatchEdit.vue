@@ -41,8 +41,8 @@ const issue = computed(() => {
     'group_id',
     'persona_id',
     'scope',
+    'source_session_id',
   ]
-  if (first.scope === 'session') keys.push('conversation_id', 'source_session_id')
   return props.items.some((m) => keys.some((k) => m[k] !== first[k]))
     ? '所选记录的身份或范围不同，请重新选择'
     : ''
@@ -59,7 +59,7 @@ async function save() {
       action === 'scope'
         ? '将 ' + count + ' 条记忆设为「' + scopes[scope.value] + '」。请确认新的可见范围'
         : action === 'delete'
-          ? '将清理选中的 ' + count + ' 条记忆，包含所选记录的全部历史版本、关联原文和派生摘要，无法撤销'
+          ? '将清理选中的 ' + count + ' 条记忆，包含所选记录的全部历史版本、来源标识和派生摘要，无法撤销'
           : '合并后首条记录作为目标，其余记录将不再单独生效',
       names[action],
       action !== 'scope',
@@ -90,7 +90,7 @@ async function save() {
     <form id="batch-form" class="stack" @submit.prevent="save">
       <template v-if="action === 'merge'">
         <p class="hint">
-          首条记录为合并目标。仅支持合并平台、机器人、人格、用户、群聊和权限范围一致的记忆，请检查时间和否定关系
+          首条记录为合并目标。仅支持合并平台、机器人、人格、用户、群聊、来源会话和权限范围一致的记忆，请检查时间和否定关系
         </p>
         <label class="field"
           >合并后的正文<textarea rows="5" v-model="text" maxlength="2000" required /><small

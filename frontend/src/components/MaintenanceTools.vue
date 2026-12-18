@@ -31,6 +31,9 @@ watch(overview, (next, previous) => {
   if (!next || !previous || diagnostics.busy) return
   if (
     next.queue !== previous.queue ||
+    next.window_counts.open !== previous.window_counts.open ||
+    next.window_counts.failed !== previous.window_counts.failed ||
+    next.window_counts.windows[0]?.ready_at !== previous.window_counts.windows[0]?.ready_at ||
     next.jobs[0]?.updated_at !== previous.jobs[0]?.updated_at ||
     next.jobs[0]?.id !== previous.jobs[0]?.id
   ) {
@@ -48,9 +51,9 @@ const statuses: Record<string, string> = {
   manual: '手动写入',
   dashboard: '管理页写入',
   filtered: '准入过滤',
-  provider_wait: '模型限流，等待重试',
+  provider_wait: '等待模型就绪或限流解除',
   unselected: '模型未选中',
-  unverified: '引用未通过核验',
+  unverified: '内容未通过核验',
   low_score: '低于模型采信分',
   revoked: '来源已撤销',
   full: '队列或容量已满',
@@ -147,7 +150,7 @@ async function run(action: Maintenance, name?: string, id?: number) {
             {{ data.window_counts.open }} · {{ data.window_counts.pending }} ·
             {{ data.window_counts.running }} 条
           </dd>
-          <dt>失败原文（不占队列）</dt>
+          <dt>失败消息（不占队列）</dt>
           <dd>{{ numberText(data.window_counts.failed) }} 条</dd>
           <dt>估算复用 · 本次运行</dt>
           <dd>

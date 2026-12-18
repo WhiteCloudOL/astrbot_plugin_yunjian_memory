@@ -129,7 +129,7 @@ export class Sandbox {
     const warnings = this.offline ? ['已选向量模型不可用，当前使用本地检索。'] : []
     const state = {
       window_counts: {
-        messages: 25,
+        messages: 50,
         chars: 6000,
         max_writes: 8,
         windows: [
@@ -284,18 +284,6 @@ export class Sandbox {
           memory: m,
           entities: [{ name: '乌龙茶', kind: 'topic', relation: '喜欢' }],
           versions: [],
-          evidence: [
-            {
-              id: 1,
-              message_id: 'msg-001',
-              text: m.text,
-              sender: m.user_id,
-              at: m.created_at,
-              role: m.subject === 'assistant' ? 'assistant' : 'user',
-              reply_to: m.subject === 'assistant' ? 'source-1' : '',
-              source_session_id: m.source_session_id,
-            },
-          ],
           related: this.rows.slice(1, 4),
           reason: '用户偏好 · 全文与事实命中',
         }

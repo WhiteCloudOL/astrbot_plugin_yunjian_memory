@@ -292,27 +292,24 @@ class Query:
         args.append(now)
         if self.other_sessions:
             who = access.identity
-            if not who.source_session_id or not who.conversation_id:
+            if not who.source_session_id:
                 return "(0)", []
             clauses.append(
-                "m.owner_id=? AND m.persona_id=? AND m.group_id=? "
-                "AND m.scope IN ('persona_user','user') "
-                "AND m.source_session_id<>'' AND m.conversation_id<>'' "
-                "AND (m.source_session_id<>? OR m.conversation_id<>?)"
+                "m.persona_id=? AND m.source_session_id<>'' AND m.source_session_id<>?"
             )
-            args.extend(
-                (
-                    who.owner,
-                    who.persona_id,
-                    who.group_id,
-                    who.source_session_id,
-                    who.conversation_id,
-                )
-            )
+            args.extend((who.persona_id, who.source_session_id))
         if self.speaker:
             clauses.append(
                 "m.owner_id=? AND m.subject NOT IN ('assistant','dialogue','reported')"
             )
+            args.append(access.identity.owner)
+        elif re.search(
+            r"(?<![帮替给让向])我(?!们|想知道|想听|想了解|想问|问一下|记得|想看看|要查)"
+            r"|\b(?:my|mine)\b",
+            self.original,
+            re.I,
+        ):
+            clauses.append("m.owner_id=?")
             args.append(access.identity.owner)
         if self.own_reply:
             clauses.append("m.subject IN ('assistant','dialogue')")
@@ -323,15 +320,9 @@ class Query:
         if not access.admin:
             # Another persona's answer must never become a first-person recollection.
             clauses.append(
-                "(m.subject NOT IN ('assistant','dialogue') OR (m.owner_id=? AND m.persona_id=? AND m.group_id=?))"
+                "(m.subject NOT IN ('assistant','dialogue') OR m.persona_id=?)"
             )
-            args.extend(
-                (
-                    access.identity.owner,
-                    access.identity.persona_id,
-                    access.identity.group_id,
-                )
-            )
+            args.append(access.identity.persona_id)
         if self.excluded:
             marks = ",".join("?" for _ in self.excluded)
             clauses.append(f"m.id NOT IN ({marks})")
@@ -425,9 +416,9 @@ def analyze(
         start: Optional inclusive event timestamp.
         end: Optional exclusive event timestamp.
         speaker: Require the current authenticated account, including for shared grants.
-        other_sessions: Exclude the active window and all unrelated principals.
+        other_sessions: Exclude the active AstrBot UMO from authorized sources.
         excluded: Previously displayed IDs in this event only.
-        summaries_only: Suppress all raw evidence retrieval for search tools.
+        summaries_only: Use event time for explicit tool date bounds.
         zone: AstrBot timezone for this request.
         omit_echo: Skip repeated statements during chat unless verification was requested.
 

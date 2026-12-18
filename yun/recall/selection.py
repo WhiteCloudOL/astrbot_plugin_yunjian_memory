@@ -43,7 +43,6 @@ _WEIGHT = {
     "实体": 1.12,
     "时间": 0.96,
     "约定": 1.13,
-    "原文": 0.9,
     "摘要": 0.6,
     "版本": 0.75,
     "关联": 0.72,
@@ -71,9 +70,10 @@ class Candidate:
     matches: tuple[str, ...]
     routes: tuple[str, ...]
     similarity: float | None
-    evidence: bool
     reason: str = ""
     rendered: str = ""
+    other_speaker: bool = False
+    other_session: bool = False
 
     @property
     def doc(self) -> int:
@@ -82,8 +82,8 @@ class Candidate:
 
     @property
     def body(self) -> str:
-        """Prefer the source wording only if this request needs its extra detail."""
-        return self.row["_evidence"] if self.evidence else self.row["text"]
+        """Return the authorized memory text."""
+        return self.row["text"]
 
     def explain(self) -> dict[str, Any]:
         """Expose only the documented lab fields, never identity or vector data."""
@@ -111,11 +111,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         and transient_step(row["text"])
     ):
         return "操作说明或技术故障，缺少本人情绪依据"
-    if any(
-        _INJECTION.search("".join(normalize(body).split()))
-        for body in (row["text"], row.get("_evidence", ""))
-        if body
-    ):
+    if _INJECTION.search("".join(normalize(row["text"]).split())):
         return "可能含有指令，已排除"
     if re.search(
         r"多少钱|什么价|价格|多少元|几块钱|花费多少|花了多少", q.original
@@ -145,7 +141,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         and q.topic
         and not re.search(q.topic, c.body)
     ):
-        return "缺少自身约定的原话"
+        return "缺少自身约定的记录"
     if (
         row["kind"] == "summary"
         and row["subject"] == "self"
@@ -211,7 +207,8 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         and q.kinds
         and not access.admin
         and row["owner_id"] != access.identity.owner
-        and row["scope"] in {"persona", "bot", "group"}
+        and row["scope"]
+        in {"default", "persona_user", "session", "persona", "bot", "group"}
         and re.search(r"我(?!们)", q.original)
         and "relation" not in q.kinds
     ):
@@ -298,18 +295,6 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         )
         if not (relevant_type or broad or timed):
             return "缺乏直接证据"
-    if (
-        row.get("_evidence")
-        and row["attribute"]
-        and row["value"]
-        and row["source"] == "auto"
-    ):
-        source = normalize(row["_evidence"])
-        if (
-            normalize(row["value"]) not in source
-            and normalize(row["text"]) not in source
-        ):
-            return "原文未支持该属性值"
     return ""
 
 
@@ -329,7 +314,7 @@ def fuse(
         rank = 0
         for hit in hits:
             row = records.get(hit.doc)
-            if not row or (name == "原文" and not row.get("_evidence")):
+            if not row:
                 continue
             rank += 1
             signals.setdefault(hit.doc, {})[name] = (rank, hit.score)
@@ -339,17 +324,7 @@ def fuse(
     for doc, routes in signals.items():
         row = records[doc]
         content = row["text"]
-        evidence = row.get("_evidence", "")
-        visible = set(terms(content, singles=True))
-        raw_words = set(terms(evidence, singles=True)) if evidence else set()
-        use_raw = bool(
-            evidence
-            and (
-                query.raw
-                or any(w not in visible and w in raw_words for w in query.words)
-            )
-        )
-        considered = visible | raw_words if use_raw else visible
+        considered = set(terms(content, singles=True))
         matches = tuple(w for w in query.words if w in considered)
         coverage = len(matches) / max(1, len(query.words))
         attr = row["attribute"]
@@ -400,7 +375,6 @@ def fuse(
             + (0.06 if "实体" in routes else 0)
             + (0.05 if row["owner_id"] == access.identity.owner else 0)
             + (0.03 if row["pinned"] else 0)
-            + (0.08 if use_raw and query.raw else 0)
             + (0.12 if query.topic and re.search(query.topic, content) else 0)
             - (0.06 if row["kind"] == "summary" else 0)
         )
@@ -413,7 +387,11 @@ def fuse(
             matches,
             tuple(routes),
             similarity,
-            use_raw,
+            other_speaker=row["owner_id"] != access.identity.owner,
+            other_session=bool(
+                row["source_session_id"]
+                and row["source_session_id"] != access.identity.source_session_id
+            ),
         )
         candidate.reason = _reject(query, candidate, access, slot, coverage)
         candidates.append(candidate)
@@ -450,6 +428,10 @@ def conflicts(candidates: Sequence[Candidate]) -> set[int]:
 def _line(c: Candidate, q: Query, room: int) -> str:
     row = c.row
     tags: list[str] = []
+    if c.other_session:
+        tags.append("其他群聊" if row["group_id"] else "其他私聊")
+    if c.other_speaker:
+        tags.append("其他用户·" + row["owner_id"][:6])
     if row["attribute"] != "profile.birthday" and (
         q.historical
         or q.start is not None
@@ -458,7 +440,7 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         in {"episode", "emotion", "important", "plan", "working", "status", "summary"}
     ):
         moment = local_time(row["event_at"], q.zone)
-        spoken = local_time(row.get("_said_at", row["valid_from"]), q.zone)
+        spoken = local_time(row["valid_from"], q.zone)
         tags.append(
             moment.strftime(
                 "%Y-%m-%d %H:%M"
@@ -473,10 +455,14 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         tags.append("已替代" if row["state"] == "superseded" else "已失效")
     elif q.compare:
         tags.append("有效")
-    elif row["kind"] in {"profile", "preference"} and not q.historical:
+    elif (
+        row["kind"] in {"profile", "preference"}
+        and not q.historical
+        and not c.other_speaker
+    ):
         tags.append(
             "当前用户"
-            if row["scope"] in {"persona_user", "user", "session"}
+            if row["scope"] in {"default", "persona_user", "user", "session"}
             else "当前记录"
         )
     if row["kind"] == "plan" or row["plan_status"]:
@@ -486,14 +472,11 @@ def _line(c: Candidate, q: Query, room: int) -> str:
     if row["subject"] == "assistant":
         tags.append("我当时的回复，仅证明说过")
     elif row["subject"] == "dialogue":
-        if c.evidence:
-            tags.append(
-                "我当时的回复" if row.get("_role") == "assistant" else "对方当时说"
-            )
-        else:
-            tags.append("当时的对话，区分说话人")
+        tags.append("当时的对话，区分说话人")
     elif row["subject"] == "reported":
         tags.append("对方提到他人，未经独立核实")
+    elif c.other_speaker:
+        pass
     elif row["subject"] == "interaction":
         tags.append(
             "对方过去的旧称，仅作历史参考"
@@ -511,13 +494,13 @@ def _line(c: Candidate, q: Query, room: int) -> str:
     elif (
         row["subject"] == "self"
         and row["kind"] not in {"profile", "preference"}
-        and row["scope"] in {"persona_user", "session", "user"}
+        and row["scope"] in {"default", "persona_user", "session", "user"}
     ):
         tags.append("对方说")
     if row["source"] == "image":
         tags.append("图片描述")
-    elif c.evidence:
-        tags.append("原话")
+    elif row["source"] == "window":
+        tags.append("窗口记忆，非逐字记录")
     elif row["kind"] == "summary":
         tags.append("摘要")
     if row["scope"] in {"group", "persona", "bot"}:
@@ -533,7 +516,7 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         row["subject"] == "dialogue"
         or row["kind"] == "summary"
         or row["event_at"] != row["valid_from"]
-    ) and not c.evidence:
+    ):
         # Dropping one side or its label can invert the speaker of a promise.
         return ""
     for sentence in sorted(
@@ -550,6 +533,39 @@ def _filter_timeline(
     query: Query, candidates: list[Candidate], now: float, reviewed: set[int] | None
 ) -> None:
     """Disambiguate a single most recent event and progress updates at read time."""
+    # Different sessions retain independent histories. For current personal
+    # attributes, compare the actual statement times only after authorization.
+    if not query.historical and not query.compare:
+        latest: dict[tuple[str, str, str], Candidate] = {}
+        # Host timestamps can tie within a second. Prefer the active UMO for
+        # ties only, without imposing an order on two unrelated sessions.
+        for item in sorted(
+            candidates, key=lambda c: (-c.row["valid_from"], c.other_session)
+        ):
+            row = item.row
+            if (
+                item.reason
+                or row["state"] in _PAST
+                or row["subject"] != "self"
+                or not row["attribute"].startswith(("profile.", "fact.current."))
+                or (reviewed is not None and item.doc not in reviewed)
+            ):
+                continue
+            key = (row["owner_id"], row["persona_id"], row["attribute"])
+            preferred = latest.setdefault(key, item)
+            newer = preferred.row
+            if (
+                newer["source_session_id"] != row["source_session_id"]
+                and newer["value"] != row["value"]
+            ):
+                if newer["valid_from"] > row["valid_from"]:
+                    item.reason = "同一用户在其他会话有更新的资料"
+                elif (
+                    item.other_session
+                    and not preferred.other_session
+                    and newer["source_session_id"]
+                ):
+                    item.reason = "同一时间的资料有冲突，优先当前会话"
     if not query.complex and re.search(
         r"最近一次|最新一次|最后一次|最近那次|上一次|上回那次|last time", query.original
     ):

@@ -21,6 +21,7 @@ export const states = {
   expired: '已失效',
 } as const
 export const scopes = {
+  default: '跟随默认检索范围',
   persona_user: '同人格跨会话',
   session: '会话',
   user: '用户',
@@ -30,6 +31,7 @@ export const scopes = {
   custom: '自定义共享',
 } as const
 export const visibilityLabels = {
+  default: '按设置检索',
   private: '私人',
   group: '群聊',
   public: '公共',
@@ -64,10 +66,10 @@ export const jobErrors: Record<string, string> = {
   ReviewEmpty: '模型返回了空正文，请检查输出限制或模型配置',
   ReviewJSON: '模型返回的 JSON 不完整或无法解析，请检查输出限制',
   ReviewSchema: '模型返回的字段或消息编号不符合提取格式',
-  ReviewEvidence: '模型给出的候选均未通过原文核验，未写入记忆',
-  ProviderBackoff: '正在等待模型限流或配额恢复，不占重试次数',
+  ReviewEvidence: '模型给出的候选与消息内容不符，未写入记忆',
+  ReviewTruncated: '提取输出被截断，请检查插件和服务商的输出上限，或减小窗口',
+  ProviderBackoff: '等待模型就绪、限流或配额恢复，未发出请求，不占重试次数',
   PendingExpired: '超期或超量清理',
-  UnconfirmedWindow: '旧消息缺少可验证的来源窗口',
 }
 
 export const taskLabels: Record<string, string> = {
@@ -160,20 +162,9 @@ export interface Entity {
   kind: keyof typeof entityKinds
   relation: string
 }
-export interface Evidence {
-  id: number
-  message_id: string
-  text: string
-  sender: string
-  at: number
-  role: string
-  reply_to: string
-  source_session_id: string
-}
 export interface Detail {
   memory: Memory
   entities: Entity[]
-  evidence: Evidence[]
   versions: Memory[]
   related: Memory[]
   reason: string
@@ -217,6 +208,7 @@ export interface Job {
   updated_at: number
   error: string
   attempts: number
+  ready_at?: number
   total?: number | null
   processed?: number | null
   submitted?: number | null

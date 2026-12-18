@@ -239,7 +239,7 @@ async def check(
         assert instance.memory.db.path.parent == work / "data" / "plugin_data" / NAME
         assert len(context.registered_web_apis) == 1
         assert (
-            len([t for t in llm_tools.func_list if t.name.startswith("yunjian_")]) == 4
+            len([t for t in llm_tools.func_list if t.name.startswith("yunjian_")]) == 3
         )
         await post("overview", {"username": account}, username="viewer", expected=403)
         await post("overview", username=None, expected=403)
@@ -405,8 +405,9 @@ async def check(
             and e["level"] == "DEBUG"
             and e["body"].startswith("YunJian model ")
         ]
-        assert sum("model started" in line for line in calls) == 5
+        assert sum("model started" in line for line in calls) == 6
         assert sum("outcome=ok" in line for line in calls) == 5
+        assert sum("outcome=truncated" in line for line in calls) == 1
         assert "task=extract reason=quota" in calls[-1]
         LogManager.set_plugin_log_level(NAME, None)
         print(
@@ -414,9 +415,10 @@ async def check(
         )
         initial = await post("overview")
         identity = initial["identities"][0]
-        assert (await post("detail", {"id": initial["recent"][0]["id"]}))["evidence"][
-            0
-        ]["text"] == "我喜欢喝奶茶"
+        first_detail = await post("detail", {"id": initial["recent"][0]["id"]})
+        assert (
+            "evidence" not in first_detail and "奶茶" in first_detail["memory"]["text"]
+        )
         form = {
             "identity": identity,
             "text": "我在做一个叫青禾的课程表项目",
@@ -593,6 +595,9 @@ async def check(
                         "allow_models": True,
                     },
                 )
+                if field == "group_id":
+                    assert "奶茶" in foreign["text"], (preset, field)
+                    continue
                 assert not any(
                     foreign[k] for k in ("selected", "text", "candidates", "paths")
                 ), (preset, field)
@@ -626,7 +631,7 @@ async def check(
         note = await post("memories", {"q": "小云"})
         assert note["total"] == 1
         details = await post("detail", {"id": note["items"][0]["id"]})
-        assert len(details["evidence"]) == 1
+        assert "evidence" not in details and "小云" in details["memory"]["text"]
         await post(
             "batch",
             {"action": "delete", "confirm": True, "ids": [note["items"][0]["id"]]},
@@ -718,7 +723,7 @@ async def check(
                 == reloaded["schema"]["prompt_inject"]["default"]
             )
         assert (
-            len([t for t in llm_tools.func_list if t.name.startswith("yunjian_")]) == 4
+            len([t for t in llm_tools.func_list if t.name.startswith("yunjian_")]) == 3
         )
         assert (await post("memories", {"q": "青禾"}))["total"] == 2
         await post(

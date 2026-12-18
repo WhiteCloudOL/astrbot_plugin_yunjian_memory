@@ -7,6 +7,52 @@ import pytest
 
 from yun.config import DEFAULTS
 from yun.providers import ProviderBackoff, Providers, token_report
+from yun.write.types import OutputTruncated
+
+
+async def test_provider_startup_grace_and_empty_capped_responses(db):
+    """Cold-start registry misses do not consume attempts, quota or requests."""
+    available = []
+    config = {**DEFAULTS, "extract_provider": "cold", "extract_max_tokens": 5632}
+    provider = Providers(
+        SimpleNamespace(get_all_providers=lambda: available), db, config
+    )
+
+    async def authorized():
+        return True
+
+    async def invoke():
+        return await provider.complete("test", persona_id="p", authorized=authorized)
+
+    with pytest.raises(ProviderBackoff):
+        await invoke()
+    assert not await db.read(lambda c: c.execute("SELECT 1 FROM quotas").fetchone())
+    provider._startup_until = 0
+    with pytest.raises(RuntimeError, match="No extraction model"):
+        await invoke()
+
+    async def limited(**kwargs):
+        assert kwargs["max_tokens"] == 5632
+        return SimpleNamespace(
+            role="assistant",
+            completion_text=None,
+            usage=SimpleNamespace(input_other=154, input_cached=0, output=5632),
+        )
+
+    available.append(
+        SimpleNamespace(
+            meta=lambda: SimpleNamespace(id="cold", model="c"), text_chat=limited
+        )
+    )
+    with pytest.raises(OutputTruncated):
+        await invoke()
+    assert await db.read(
+        lambda c: tuple(
+            c.execute(
+                "SELECT calls,success,degraded,output FROM usage WHERE task='extract'"
+            ).fetchone()
+        )
+    ) == (1, 0, 1, 5632)
 
 
 async def test_rate_limited_provider_does_not_spend_quota_when_skipped(db):

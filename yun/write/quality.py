@@ -383,6 +383,7 @@ def batch_size(messages: list[Message], config: Settings) -> int:
     limit = int(config.get("batch_messages", DEFAULTS["batch_messages"]))
     chars = int(config.get("batch_chars", DEFAULTS["batch_chars"]))
     idle = float(config.get("idle_seconds", DEFAULTS["idle_seconds"]))
+    window = float(config.get("max_window_seconds") or idle)
     length = 0
     for i, item in enumerate(messages):
         if i:
@@ -391,8 +392,8 @@ def batch_size(messages: list[Message], config: Settings) -> int:
                 i >= limit
                 or length + len(item.text) > chars
                 or item.at - last.at >= idle
+                or item.at - messages[0].at >= window
                 or item.zone != last.zone
-                or item.capture_scope != last.capture_scope
                 or local_time(last.at, last.zone).date()
                 != local_time(item.at, item.zone).date()
                 # A fixed extractor overrides both session fallbacks. Passive
@@ -437,6 +438,7 @@ def trigger(messages: list[Message], now: float, config: Settings) -> bool:
         or sum(len(m.text) for m in valid)
         >= int(config.get("batch_chars", DEFAULTS["batch_chars"]))
         or now - valid[-1].at >= idle
+        or now - valid[0].at >= (config.get("max_window_seconds") or idle)
         or batch_size(valid, config) < len(valid)
         or any(m.role == "user" and explicit_body(m.text) is not None for m in valid)
     )

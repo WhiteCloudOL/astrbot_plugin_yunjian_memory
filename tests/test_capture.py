@@ -199,6 +199,51 @@ async def test_required_model_review_rechecks_pending_instant_jobs_and_retry(db)
     await db.write(admit_new)
 
 
+async def test_continuing_activity_cannot_postpone_a_window_past_its_first_message_deadline(
+    db,
+):
+    config = {**DEFAULTS, "idle_seconds": 60, "batch_messages": 25}
+    at = datetime.now().replace(hour=8, minute=0, second=0).timestamp()
+
+    def exercise(c):
+        for i in range(3):
+            assert queue.capture(c, ME, str(i), f"讨论了方案{i}", at + i * 25, config)
+        assert c.execute("SELECT ready_at FROM buffers").fetchone()[0] == at + 60
+        queue.prepare(c, config, at + 58)
+        queue.tick(c, config, at + 58)
+        assert not queue.claim(c, extraction=True, now=at + 59, config=config)
+        queue.tick(c, config, at + 60)
+        job = queue.claim(c, extraction=True, now=at + 61, config=config)
+        assert len(job["messages"]) == 3
+
+    await db.write(exercise)
+
+
+@pytest.mark.parametrize("budget", [0, 1, 4])
+async def test_retry_budget_survives_interruption_and_manual_requeue(db, budget):
+    cfg = {**DEFAULTS, "instant_llm": True, "extract_retries": budget}
+
+    def exercise(c):
+        assert queue.capture(c, ME, "post", "今天出发去成都", NOW, cfg)
+        for n in range(1, budget + 2):
+            job = queue.claim(c, extraction=True, now=NOW + 500, config=cfg)
+            assert job and job["attempts"] == n
+            if n == 3:
+                queue.recover(c, NOW, budget)
+            else:
+                queue.finish(c, job, "ReviewEvidence", config=cfg)
+            queue.prepare(c, cfg, NOW + 500, provider_changed=True)
+        assert queue.claim(c, extraction=True, now=NOW + 800, config=cfg) is None
+        assert jobs(c)[0]["state"] == "failed"
+        assert queue.pending_count(c) == 0
+        queue.retry(c, job["id"], cfg)
+        retried = queue.claim(c, extraction=True, now=NOW + 900, config=cfg)
+        assert retried["id"] == job["id"] and retried["attempts"] == 1
+        assert retried["ticket"] != job["ticket"]
+
+    await db.write(exercise)
+
+
 async def test_failure_capacity_retry_tickets_and_retention(db):
     config = {
         **DEFAULTS,

@@ -19,6 +19,7 @@ from .activity import ActivityLog
 from .db import Database
 from .recall.text import count_tokens
 from .records import Config, insert, require_room
+from .write.types import OutputTruncated
 
 foreground = ContextVar("yunjian_foreground", default=False)
 active_model: ContextVar[str] = ContextVar("yunjian_chat_model", default="")
@@ -120,6 +121,8 @@ class Providers:
         ] = asyncio.Queue(256)
         self._warned: dict[str, float] = {}
         self._retry_at: dict[str, float] = {}
+        # AstrBot initializes plugins before populating the provider registry.
+        self._startup_until = time.monotonic() + config["model_timeout"]
         self.closed = False
 
     def _instances(self, kind: str) -> list[tuple[str, str, Any]]:
@@ -335,6 +338,7 @@ class Providers:
         lab: bool,
         provider_id: str,
         authorized: Callable[[], Awaitable[bool]] | None = None,
+        output_limit: int = 0,
     ) -> Any:
         def reserve(conn: Any) -> bool:
             limit = self.config["daily_calls"]
@@ -423,18 +427,49 @@ class Providers:
                 if task in ("extract", "deep"):
                     if getattr(response, "role", None) != "assistant":
                         raise ValueError("Invalid assistant response")
+                    report = token_report(response) or report
+                    raw = getattr(response, "raw_completion", None)
+                    choices = (
+                        raw.get("choices")
+                        if isinstance(raw, Mapping)
+                        else getattr(raw, "choices", None)
+                    )
+                    choice = (
+                        choices[0]
+                        if isinstance(choices, (list, tuple)) and choices
+                        else raw
+                    )
+                    finish = (
+                        choice.get("finish_reason")
+                        if isinstance(choice, Mapping)
+                        else getattr(choice, "finish_reason", None)
+                    )
+                    if finish in ("length", "max_tokens", "max_output_tokens"):
+                        raise OutputTruncated("Model output limit reached")
                     text = response.completion_text
+                    if text is None:
+                        text = ""
                     if not isinstance(text, str) or len(text) > 65536:
                         raise ValueError("Invalid completion size")
-                    report = token_report(response) or {
-                        "estimated_input": predicted,
-                        "estimated_output": count_tokens(text),
-                    }
+                    if (
+                        not text.strip()
+                        and output_limit
+                        and report.get("output", 0) >= output_limit
+                    ):
+                        # Some gateways omit finish_reason for reasoning-only replies.
+                        raise OutputTruncated(
+                            "Output allowance consumed before the answer"
+                        )
+                    if "output" not in report:
+                        report["estimated_output"] = count_tokens(text)
                     response = text
                 outcome = "ok"
                 return response
             except asyncio.CancelledError:
                 outcome = "timeout" if deadline.expired() else "cancelled"
+                raise
+            except OutputTruncated:
+                outcome = "truncated"
                 raise
             except Exception as exc:
                 if isinstance(exc, TimeoutError) or any(
@@ -518,6 +553,15 @@ class Providers:
             or active_model.get()
         )
         found = self._get("llm", pid)
+        if (
+            not found
+            and pid
+            and not self.closed
+            and task == "extract"
+            and authorized is not None
+            and time.monotonic() < self._startup_until
+        ):
+            raise ProviderBackoff("Waiting for the host provider registry")
         if not found or not self.config["use_llm"] and task == "extract":
             self.activity.debug(
                 "model skipped task=%s reason=%s",
@@ -526,11 +570,8 @@ class Providers:
             )
             raise RuntimeError("No extraction model available")
         model, llm = found
-        output_limit = (
-            768
-            if task == "deep"
-            else min(8192, max(2048, self.config["extract_limit"] * 256))
-        )
+        # Reasoning can consume the same allowance as the JSON body.
+        output_limit = self.config["extract_max_tokens"] if task == "extract" else 768
         # The native OpenAI adapter reads generation options from its instance
         # config. Keep per-call limits isolated from the shared chat provider.
         raw = getattr(llm, "provider_config", {})
@@ -547,11 +588,9 @@ class Providers:
                 if "max_completion_tokens" in extra
                 else "max_tokens"
             )
-            if (
-                type(extra.get(field)) is not int
-                or not 0 < extra[field] <= output_limit
-            ):
-                extra[field] = output_limit
+            if type(extra.get(field)) is int and extra[field] > 0:
+                output_limit = min(output_limit, extra[field])
+            extra[field] = output_limit
             llm.provider_config = {**raw, "custom_extra_body": extra}
         if len(prompt.encode("utf-8")) > (24000 if task == "deep" else 65536):
             raise ValueError("Extraction prompt too large")
@@ -569,6 +608,7 @@ class Providers:
             lab=lab,
             provider_id=pid,
             authorized=authorized,
+            output_limit=output_limit,
         )
 
     async def deep(self, prompt: str, *, persona_id: str, lab: bool = False) -> str:

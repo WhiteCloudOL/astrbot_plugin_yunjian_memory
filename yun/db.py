@@ -1,4 +1,4 @@
-"""Bounded SQLite scheduling, hot-reload shutdown, and recoverable migrations."""
+"""Bounded SQLite scheduling, hot-reload shutdown, and transactional initialization."""
 
 import asyncio
 import sqlite3
@@ -10,7 +10,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypeVar
 
-from .schema import VERSION, migrate
+from .config import DEFAULTS
+from .schema import VERSION, create
 
 T = TypeVar("T")
 Op = Callable[[sqlite3.Connection], T]
@@ -38,31 +39,26 @@ def connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     return conn
 
 
-def initialize(path: Path) -> bool:
-    """Validate the file, snapshot older schemas, and atomically install all steps."""
+def initialize(path: Path, extract_retries: int = DEFAULTS["extract_retries"]) -> bool:
+    """Check a current database or atomically initialize an empty store."""
     from .queue import recover
     from .recall.schema import install
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as db:
         previous: int = db.execute("PRAGMA user_version").fetchone()[0]
-        if previous > VERSION:
-            raise RuntimeError("Database schema is newer than the plugin")
+        if previous not in (0, VERSION):
+            raise RuntimeError("Unsupported memory database schema")
         if previous and db.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
             raise RuntimeError("SQLite quick_check failed")
-        if 0 < previous < VERSION:
-            target = path.with_name(f"before-v{previous}-{time.time_ns()}.sqlite3")
-            with closing(connect(target)) as backup:
-                db.backup(backup)
-                if backup.execute("PRAGMA integrity_check(1)").fetchone()[0] != "ok":
-                    raise RuntimeError("Migration backup integrity check failed")
         try:
             db.execute("PRAGMA journal_mode=WAL").fetchone()
         except sqlite3.OperationalError:
             db.execute("PRAGMA journal_mode=DELETE")
         db.execute("BEGIN IMMEDIATE")
         try:
-            migrate(db, previous)
+            if not previous:
+                create(db)
             db.execute(
                 "INSERT OR IGNORE INTO maintenance(key,value) "
                 "VALUES('persona_origin', lower(hex(randomblob(16))))"
@@ -71,7 +67,7 @@ def initialize(path: Path) -> bool:
                 "CREATE INDEX IF NOT EXISTS jobs_recent ON jobs(updated_at DESC,id DESC)"
             )
             fts = install(db)
-            recover(db, time.time())
+            recover(db, time.time(), extract_retries)
             db.execute("DELETE FROM decisions")
             db.commit()
         except BaseException:
@@ -106,14 +102,14 @@ class Database:
         self._open = False
         self._closed = False
 
-    async def open(self) -> None:
+    async def open(self, *, extract_retries: int = DEFAULTS["extract_retries"]) -> None:
         """Prepare storage before the scheduler or handlers can use it."""
         async with self._lock:
             if self._closed:
                 raise RuntimeError("Database is closed")
             if not self._open:
                 self.fts = await asyncio.get_running_loop().run_in_executor(
-                    self._writer, initialize, self.path
+                    self._writer, initialize, self.path, extract_retries
                 )
                 self._open = True
                 self.version += 1

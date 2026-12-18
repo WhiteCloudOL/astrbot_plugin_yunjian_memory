@@ -25,7 +25,7 @@ const draft = ref<SaveInput>({
   identity: identityOf(old ?? props.identity ?? emptyIdentity),
   text: old?.text ?? '',
   kind: old?.kind ?? 'fact',
-  scope: old?.scope ?? overview.value?.default_scope ?? 'persona_user',
+  scope: old?.scope ?? 'default',
   importance: old?.importance ?? 0.65,
   pinned: old?.pinned ?? false,
   plan_status: old?.plan_status ?? '',
@@ -37,9 +37,15 @@ watch(
   () => JSON.stringify([draft.value, eventDate.value]),
   (v) => emit('dirty', initial !== v),
 )
-const shared = computed(() => !['persona_user', 'session'].includes(draft.value.scope))
+const shared = computed(() => !['default', 'session'].includes(draft.value.scope))
 const alert = computed(() => {
   switch (draft.value.scope) {
+    case 'default':
+      return '按当前设置检索 · ' + scopes[overview.value?.default_scope ?? 'persona_user']
+    case 'persona_user':
+      return '同一人格可跨群聊、私聊和不同用户使用这条记忆'
+    case 'session':
+      return '只限同一个 AstrBot 来源会话，新开对话仍可使用'
     case 'user':
       return '其他人格也可能在同一用户的对话中使用这条记忆'
     case 'bot':
@@ -117,7 +123,7 @@ async function save() {
                 disabled:
                   !!old &&
                   ((item.value === 'group' && !old.group_id) ||
-                    (item.value === 'session' && !(old.conversation_id && old.source_session_id))),
+                    (item.value === 'session' && !old.source_session_id)),
               }))
             "
           />
@@ -131,7 +137,7 @@ async function save() {
           <input type="datetime-local" v-model="eventDate" />
         </label>
       </div>
-      <p v-if="shared" class="notice warning"><CircleAlert />{{ alert }}</p>
+      <p v-if="alert" :class="shared ? 'notice warning' : 'hint row'"><CircleAlert />{{ alert }}</p>
       <div class="row wrap">
         <label class="row grow"
           >重要性<input

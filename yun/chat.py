@@ -22,7 +22,6 @@ TOOLS = {
     "yunjian_search_memory": "tool_search",
     "yunjian_remember_memory": "tool_remember",
     "yunjian_update_memory": "tool_update",
-    "yunjian_read_memory_evidence": "tool_evidence",
 }
 _CORRECTION = re.compile(
     r"^(?:我)?(?:现在|目前|其实|已经|再也)?(?:不再|不[喝吃用]|不喜欢|改[喝吃用叫]|换[成用])"

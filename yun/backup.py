@@ -13,7 +13,7 @@ from .db import Database, connect, initialize
 from .ledger import revoke
 from .maintenance import prune_retained_data
 from .records import Config, erase_staged, stage_erasure
-from .schema import VERSION, migrate
+from .schema import VERSION
 
 _NAME = re.compile(r"yj-(\d{18,20})-([0-9a-f]{24})\.sqlite3")
 _MIB = 1024 * 1024
@@ -141,27 +141,19 @@ class Backups:
                 closing(connect(staging)) as out,
             ):
                 previous = old.execute("PRAGMA user_version").fetchone()[0]
-                if not 3 <= previous <= VERSION:
+                if previous != VERSION:
                     raise ValueError("备份架构版本不受支持")
                 _check(old)
-                if previous >= 8:
-                    # Storage IDs can coincide on unrelated installations. The
-                    # live authorization map only applies to this database's own backups.
-                    origin = old.execute(
+                origin = old.execute(
+                    "SELECT value FROM maintenance WHERE key='persona_origin'"
+                ).fetchone()
+                with closing(connect(path, readonly=True)) as live:
+                    local = live.execute(
                         "SELECT value FROM maintenance WHERE key='persona_origin'"
                     ).fetchone()
-                    with closing(connect(path, readonly=True)) as live:
-                        local = live.execute(
-                            "SELECT value FROM maintenance WHERE key='persona_origin'"
-                        ).fetchone()
-                    if not origin or not local or origin[0] != local[0]:
-                        raise ValueError("备份不属于当前记忆库，无法沿用现有人格绑定")
+                if not origin or not local or origin[0] != local[0]:
+                    raise ValueError("备份不属于当前记忆库")
                 old.backup(out)
-                if previous < VERSION:
-                    with out:
-                        out.execute("BEGIN IMMEDIATE")
-                        migrate(out, previous)
-                    _check(out)
             with closing(connect(path)) as live:
                 live.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 self._copy(live)
@@ -199,11 +191,6 @@ class Backups:
                     revoke(db, turn_keys)
                 stage_erasure(db, revoked, fragments, replay=True)
                 erase_staged(db)
-                # Keep the same origin even after restoring a pre-binding snapshot.
-                db.execute(
-                    "INSERT OR REPLACE INTO main.maintenance SELECT * FROM live.maintenance "
-                    "WHERE key='persona_origin'"
-                )
                 # Security settings, accounting and current identity bindings never roll back.
                 for table in (
                     "pauses",
@@ -229,7 +216,7 @@ class Backups:
                 db.commit()
                 db.execute("DETACH DATABASE live")
                 _check(db)
-            initialize(staging)
+            initialize(staging, self.config["extract_retries"])
             with closing(connect(staging)) as out:
                 out.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 _check(out)

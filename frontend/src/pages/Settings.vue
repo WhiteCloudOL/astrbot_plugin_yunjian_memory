@@ -66,9 +66,9 @@ function idleLabel(seconds: number) {
   return seconds + ' 秒'
 }
 const presets = {
-  light: { name: '轻量', caption: '省费 · 50 条 · 本地检索', icon: Leaf },
-  balanced: { name: '均衡', caption: '日常 · 25 条 · 按需检索', icon: Cloud },
-  deep: { name: '增强', caption: '细致 · 10 条 · 深度检索', icon: Brain },
+  light: { name: '轻量', focus: '省费', lookup: '本地检索', icon: Leaf },
+  balanced: { name: '均衡', focus: '日常', lookup: '按需检索', icon: Cloud },
+  deep: { name: '增强', focus: '细致', lookup: '深度检索', icon: Brain },
 }
 const keys = computed(() => Object.keys(settings.value?.schema ?? {}))
 const matching = computed(() => {
@@ -95,9 +95,7 @@ const changedKeys = computed(() =>
     (k) => JSON.stringify(normalizedDraft.value[k]) !== JSON.stringify(data.value.values[k]),
   ),
 )
-const extractionSlots = computed(() =>
-  Math.min(Number(draft.value.extract_concurrency), Math.max(1, Number(draft.value.model_concurrency) - 1)),
-)
+const backgroundSlots = computed(() => Math.max(1, Number(draft.value.model_concurrency) - 1))
 const emptyWhitelist = computed(
   () =>
     draft.value.capture_whitelist_enabled &&
@@ -112,7 +110,7 @@ const warnings = computed(() => {
   if (groups.includes('prompts'))
     messages.push('提示词只对后续请求生效，不会重写已有记忆。在线模型会收到相应提示词，请勿填入密钥')
   if (groups.includes('capture') && draft.value.auto_capture) {
-    if (!draft.value.use_llm) messages.push('模型处理暂停，待处理原文仍占用队列，到期后清理')
+    if (!draft.value.use_llm) messages.push('模型处理暂停，暂存消息仍占用队列，到期后清理')
     else if (draft.value.instant_llm)
       messages.push('即时 LLM 会逐条排队发送新消息，活跃群聊可能显著增加模型费用')
   }
@@ -123,7 +121,7 @@ const warnings = computed(() => {
   if (changedKeys.value.includes('capture_whitelist_enabled') && !draft.value.capture_whitelist_enabled)
     messages.push('采集白名单将停用，原有准入和拒绝规则继续生效')
   if (changedKeys.value.includes('default_scope'))
-    messages.push('默认私人范围只用于之后采集的消息和新建的手动记忆，已有记忆和排队消息的范围不会改变')
+    messages.push('新旧普通记忆立即按新范围检索，不改写记忆或重建向量。固定范围和强制隔离仍然生效')
   if (changedKeys.value.includes('commands_enabled'))
     messages.push(
       draft.value.commands_enabled
@@ -142,7 +140,7 @@ const warnings = computed(() => {
   )
     messages.push('访问范围或工具权限将变化，请核对允许的身份与授权对象')
   if (groups.includes('retention') || groups.includes('forgetting'))
-    messages.push('缩短保留期可能在下一轮维护时清理原文、摘要或备份')
+    messages.push('缩短保留期可能在下一轮维护时清理暂存消息、来源标识、摘要或备份')
   if (groups.some((g) => ['models', 'retrieval', 'limits'].includes(g)))
     messages.push('调整模型和检索参数可能增加模型调用费用或触发索引重建')
   return messages
@@ -356,7 +354,9 @@ async function toggle(value: boolean) {
             <component :is="p.icon" />
             <span class="stack grow"
               ><b>{{ p.name }}</b
-              ><small>{{ p.caption }}</small></span
+              ><small
+                >{{ p.focus }} · {{ data.presets[key].batch_messages }} 条 · {{ p.lookup }}</small
+              ></span
             >
             <Check v-if="currentPreset === key" />
           </button>
@@ -421,7 +421,7 @@ async function toggle(value: boolean) {
               全量记忆决定采集范围，白名单按会话筛选。自动入库由 LLM 判断，手动记住直接保存
             </p>
             <p class="notice warning" v-if="g.key === 'capture' && draft.auto_capture && !draft.use_llm">
-              <TriangleAlert />自动模型处理已暂停，队列满后将拒收新消息，超期原文会被清理
+              <TriangleAlert />自动模型处理已暂停，队列满后将拒收新消息，过期消息会被清理
             </p>
             <p
               class="notice warning"
@@ -431,15 +431,19 @@ async function toggle(value: boolean) {
             </p>
             <p class="hint" v-else-if="g.key === 'capture' && draft.auto_capture">
               窗口 LLM · 每批最多 {{ draft.batch_messages }} 条，达到 {{ draft.batch_chars }} 字或空闲
-              {{ idleLabel(Number(draft.idle_seconds)) }} 也会处理，每窗最多归纳
+              {{ idleLabel(Number(draft.idle_seconds)) }} 也会处理。从首条消息起最长等待
+              {{ idleLabel(Number(draft.max_window_seconds || draft.idle_seconds)) }}，每窗最多归纳
               {{ draft.extract_limit }} 条记忆
             </p>
             <p class="hint" v-if="g.key === 'limits'">
-              同时最多处理 {{ extractionSlots }} 批，发起请求至少间隔
-              {{ draft.extract_interval_ms }} 毫秒。模型总并发大于 1 时为聊天保留一个名额
+              后台共用 {{ backgroundSlots }} 个模型请求名额，提取最多同时处理
+              {{ Math.min(Number(draft.extract_concurrency), backgroundSlots) }} 批，向量索引最多同时处理
+              {{ Math.min(Number(draft.vector_concurrency), backgroundSlots) }} 批。提取请求至少间隔
+              {{ draft.extract_interval_ms }} 毫秒。提取失败后最多自动重试 {{ draft.extract_retries }} 次。
+              模型总并发大于 1 时为聊天保留一个名额
             </p>
             <p class="hint" v-if="g.key === 'prompts'">
-              写下你希望模型如何判断和表达。无需填写变量，证据、权限和输出格式由插件管理。预览使用虚构示例，不发起模型请求
+              可调整取舍和表达方式。同一话题可以合并为一条或几条记忆。会话、用户和群聊由插件根据消息来源确定。预览使用虚构示例，不发起模型请求
             </p>
             <p class="notice warning" v-if="g.key === 'prompts' && (!draft.use_llm || !draft.auto_capture)">
               <TriangleAlert />当前不会调用提取模型，提取和摘要提示词可先保存备用

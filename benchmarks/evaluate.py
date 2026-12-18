@@ -46,19 +46,25 @@ class Local:
 
 
 def _identity(case_id: str, source_data: dict) -> Identity:
-    # Each case has a distinct platform namespace. Accounts and conversations
-    # within it remain independent. Nicknames are deliberately ignored.
+    # This corpus requires isolation per speaker within a group. Use the
+    # host's unique_session UMO shape; "session" in the fixtures is a CID.
     user = source_data.get("current_user", source_data.get("user", "u1"))
     group = source_data.get("group", "")
+    adapter = source_data.get("adapter", "a1")
+    umo = (
+        f"{adapter}:GroupMessage:{user}_{group}"
+        if group
+        else f"{adapter}:FriendMessage:{user}"
+    )
     return Identity(
         case_id + "-" + source_data.get("platform", "qq"),
-        source_data.get("adapter", "a1"),
+        adapter,
         source_data.get("bot", "b1"),
         source_data.get("persona", "p1"),
         user,
         group,
         source_data.get("session", "s1"),
-        group or user,
+        umo,
     )
 
 
@@ -283,7 +289,9 @@ async def evaluate(args):
         json.loads(s) for s in dataset.read_text("utf-8").splitlines() if s.strip()
     ]
     assert len(cases) == len({row["id"] for row in cases})
-    config = {**DEFAULTS, **PRESETS[args.preset]}
+    # The frozen labels forbid sharing across accounts or groups. Apply
+    # this explicit policy to the entire corpus, including positive cases.
+    config = {**DEFAULTS, **PRESETS[args.preset], "default_scope": "session"}
     if not 0 <= args.spacing_seconds <= 60:
         raise SystemExit("Invalid inter-request pause")
     if not 30 <= args.model_timeout <= 300:
@@ -384,6 +392,8 @@ async def evaluate(args):
                 "model_timeout_seconds": config["model_timeout"],
                 "embedding_spacing_seconds": args.spacing_seconds,
                 "preset": args.preset,
+                "retrieval_scope": config["default_scope"],
+                "unique_session": True,
                 "embedding": models.model,
                 "indexing_calls": indexing_calls,
                 "writing": dict(counts),

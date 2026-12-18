@@ -119,15 +119,23 @@ async function refresh(silent = false) {
     const result = await post('overview', {})
     if (id !== request) return
     overview.value = result
-    if (
+    const working =
       result.index.state === 'building' ||
       (result.queue > 0 && !result.window_counts?.paused && !result.window_counts?.quota_exhausted) ||
-      result.jobs.some((j) => j.state === 'running' || j.state === 'pending')
-    ) {
-      poll = setTimeout(() => {
+      result.jobs.some((j) => j.state === 'running')
+    // An empty job queue can still have open windows. Keep the visible
+    // dashboard live even when it was opened before the first message.
+    const next = result.window_counts?.windows[0]?.ready_at
+    const delay =
+      next && !result.window_counts.paused && !result.window_counts.quota_exhausted
+        ? Math.max(8000, Math.min(60000, next * 1000 - Date.now() + 1000))
+        : 60000
+    poll = setTimeout(
+      () => {
         if (!document.hidden && !locked.value) void refresh(true)
-      }, 8000)
-    }
+      },
+      working ? 8000 : delay,
+    )
   } catch (e) {
     if (id !== request) return
     if (overview.value) notify(explain(e), true)

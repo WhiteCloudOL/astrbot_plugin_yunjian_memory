@@ -61,50 +61,21 @@ async def test_deleted_fact_cannot_remove_unrelated_sources_via_summary_or_resto
     assert await db.read(remaining) == (items[1:], refs[1:])
 
 
-@pytest.mark.parametrize("previous", [3, 4, 5, 6, 7])
-async def test_restore_migrates_a_copy_without_reviving_erased_records(db, previous):
+async def test_restore_refuses_foreign_formats_without_mutating_the_live_store(db):
     backups = Backups(db, DEFAULTS)
     item = await db.write(lambda c: _fact(c, ME, "我喜欢喝咖啡"))
     snapshot = backups.folder / await backups.create()
     with closing(sqlite3.connect(snapshot)) as conn:
-        conn.executescript("DROP TABLE persona_bindings; DROP INDEX evidence_persona;")
-        if previous < 7:
-            conn.execute("ALTER TABLE evidence DROP COLUMN capture_scope")
-        if previous < 6:
-            conn.executescript("""
-            ALTER TABLE evidence DROP COLUMN timezone;
-            ALTER TABLE job_reports DROP COLUMN limited;
-            ALTER TABLE job_reports DROP COLUMN first_at;
-            ALTER TABLE job_reports DROP COLUMN last_at;
-        """)
-        if previous < 5:
-            conn.executescript("""
-            DROP INDEX summary_pending;
-            ALTER TABLE evidence DROP COLUMN summary_id;
-            DROP TABLE job_reports;
-        """)
-        if previous == 3:
-            conn.executescript("""
-                DROP INDEX pending_order;
-                DROP INDEX job_thread_queue;
-                ALTER TABLE usage DROP COLUMN cache_write;
-            """)
-        conn.execute(f"PRAGMA user_version={previous}")
+        conn.execute(f"PRAGMA user_version={VERSION - 1}")
     digest = _hash(snapshot)
     old = snapshot.rename(
         snapshot.with_name(snapshot.name.rsplit("-", 1)[0] + f"-{digest}.sqlite3")
     )
     assert await db.write(lambda c: erase(c, [item])) == 1
-    await backups.restore(old.name)
+    with pytest.raises(ValueError, match="架构版本"):
+        await backups.restore(old.name)
     assert _hash(old) == digest
-
-    def check(c):
-        assert c.execute("PRAGMA user_version").fetchone()[0] == VERSION
-        assert not c.execute("SELECT 1 FROM memories").fetchone()
-        assert c.execute("SELECT sum(cache_write) FROM usage").fetchone()[0] is None
-        assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-
-    await db.read(check)
+    assert not await db.read(lambda c: c.execute("SELECT 1 FROM memories").fetchone())
 
 
 async def test_late_historic_versions_erased_as_one_family(db):
@@ -175,7 +146,7 @@ async def test_new_isolation_does_not_merge_into_an_inaccessible_origin(db):
     await db.write(write)
 
 
-async def test_dashboard_omitted_scope_follows_default_on_creation_but_never_on_edit(
+async def test_dashboard_omitted_scope_is_neutral_on_create_and_edit(
     db,
 ):
     admin = Access(ME, DEFAULTS, admin=True)
@@ -185,7 +156,7 @@ async def test_dashboard_omitted_scope_follows_default_on_creation_but_never_on_
         broad = {**DEFAULTS, "default_scope": "user"}
         note = forms.Save(identity=forms.Origin(**asdict(ME)), text="周末练书法")
         original = library.save(c, admin, note, narrow)["memory"]
-        assert original["scope"] == "session"
+        assert original["scope"] == "default"
         edit = note.model_copy(
             update={
                 "id": original["id"],
@@ -194,12 +165,12 @@ async def test_dashboard_omitted_scope_follows_default_on_creation_but_never_on_
             }
         )
         revised = library.save(c, admin, edit, broad)["memory"]
-        assert revised["scope"] == "session"
+        assert revised["scope"] == "default"
         assert {row[0] for row in c.execute("SELECT scope FROM memories")} == {
-            "session"
+            "default"
         }
         with pytest.raises(ValueError, match="确认"):
-            library.save(c, admin, note, broad)
+            library.save(c, admin, note.model_copy(update={"scope": "user"}), broad)
 
     await db.write(exercise)
 

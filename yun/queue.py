@@ -3,11 +3,13 @@
 import sqlite3
 import time
 import uuid
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 
 from .access import Identity, digest
+from .config import DEFAULTS
 from .origin import HostTurn
 from .records import (
     Config,
@@ -30,6 +32,7 @@ REVIEW_ERRORS = (
     "ReviewJSON",
     "ReviewSchema",
     "ReviewEvidence",
+    "ReviewTruncated",
 )
 ADMIN_JOBS = ("reindex", "maintain", "backup", "check", "summarize")
 
@@ -44,7 +47,6 @@ def _message(row: sqlite3.Row) -> Message:
         row["provider"],
         row["message_id"],
         row["timezone"],
-        row["capture_scope"],
     )
 
 
@@ -65,9 +67,9 @@ def prepare(
 ) -> None:
     """Rearm durable windows on startup, restore and configuration changes.
 
-    Old immediate-rule jobs never opt an installation into per-message calls.
     A lease with failed attempts keeps its original retry budget.
     """
+    recover(conn, now, config["extract_retries"])
     conn.execute(
         "DELETE FROM jobs WHERE kind IN ('instant','extract') AND state='pending' "
         "AND NOT EXISTS (SELECT 1 FROM evidence WHERE job_id=jobs.id AND processed=0)"
@@ -77,7 +79,7 @@ def prepare(
         # attempts and terminal failures intact. Claim still enforces quotas.
         conn.execute(
             "UPDATE jobs SET ready_at=? WHERE state='pending' AND kind IN ('extract','instant') "
-            f"AND attempts<3 AND ready_at>? AND error IN ('ProviderBackoff',{','.join('?' for _ in REVIEW_ERRORS)})",
+            f"AND ready_at>? AND error IN ('ProviderBackoff',{','.join('?' for _ in REVIEW_ERRORS)})",
             (now, now, *REVIEW_ERRORS),
         )
     if not config["instant_llm"]:
@@ -109,15 +111,21 @@ def _count_failure(
     )
 
 
-def recover(conn: sqlite3.Connection, now: float) -> None:
+def recover(
+    conn: sqlite3.Connection,
+    now: float,
+    extract_retries: int = DEFAULTS["extract_retries"],
+) -> None:
     """Retire exhausted leases on restart or cancellation without resetting attempts."""
     failed = conn.execute(
-        "UPDATE jobs SET state='failed',error='Interrupted',ticket='',updated_at=? "
-        "WHERE state IN ('running','pending') AND attempts>=3",
-        (now,),
-    ).rowcount
-    if failed:
-        _count_failure(conn, "Interrupted", now, failed)
+        "UPDATE jobs SET state='failed',error=CASE WHEN state='pending' AND error<>'' "
+        "THEN error ELSE 'Interrupted' END,ticket='',updated_at=? "
+        "WHERE state IN ('running','pending') AND attempts >= "
+        "CASE WHEN kind IN ('extract','instant') THEN ? ELSE 3 END RETURNING error",
+        (now, extract_retries + 1),
+    )
+    for error, count in Counter(r[0] for r in failed).items():
+        _count_failure(conn, error, now, count)
     conn.execute(
         "UPDATE jobs SET state='pending',ticket='',ready_at=? WHERE state='running'",
         (now,),
@@ -303,7 +311,12 @@ def summary_status(conn: sqlite3.Connection, config: Config, *, start: bool) -> 
             if report["filtered"]:
                 lines.append(f"低于采信分 {report['filtered']} 项")
             if report["submitted"] and not (
-                report["selected"] or report["filtered"] or report["invalid"]
+                report["selected"]
+                or report["filtered"]
+                or report["invalid"]
+                or report["added"]
+                or report["merged"]
+                or report["revised"]
             ):
                 lines.append("模型未选中可入库的内容")
         if report["kind"] == "summarize":
@@ -355,7 +368,10 @@ def schedule(
         or messages[-1].at + config["idle_seconds"] <= now
         or trigger(messages, now, config)
     )
-    delay = now + 60 if ready else messages[-1].at + config["idle_seconds"]
+    delay = min(
+        messages[-1].at + config["idle_seconds"],
+        messages[0].at + (config["max_window_seconds"] or config["idle_seconds"]),
+    )
     sealed = False
     if progress is not None:
         progress.pending = len(messages)
@@ -410,14 +426,9 @@ def capture(
         ).fetchone()
     ):
         return False
-    scope = (
-        "session"
-        if who.source_session_id in config["isolated_sessions"]
-        else config["default_scope"]
-    )
     if role == "assistant":
         parent = conn.execute(
-            "SELECT capture_scope FROM evidence WHERE thread=? AND message_id=? AND role='user' AND uid=? AND at>=?",
+            "SELECT 1 FROM evidence WHERE thread=? AND message_id=? AND role='user' AND uid=? AND at>=?",
             (
                 who.thread,
                 reply_to,
@@ -427,12 +438,6 @@ def capture(
         ).fetchone()
         if not config["capture_replies"] or not parent:
             return False
-        # A setting change between the request and its delivery receipt
-        # cannot expand the parent's audience.
-        if parent[0] == "session" or (parent[0] == "persona_user" and scope == "user"):
-            scope = parent[0]
-    if scope == "session" and not (who.source_session_id and who.conversation_id):
-        return False
     if pending_count(conn) >= config["queue_limit"]:
         if progress is not None:
             progress.full = True
@@ -448,7 +453,6 @@ def capture(
         reply_to=reply_to,
         provider=provider,
         zone=zone,
-        capture_scope=scope,
         link=link,
     )
     if message is None:
@@ -457,13 +461,12 @@ def capture(
         # Text and an existing caption from the same event enter one request.
         existing = conn.execute(
             "SELECT j.id FROM jobs j JOIN evidence e ON e.job_id=j.id "
-            "WHERE e.thread=? AND e.message_id=? AND e.provider=? AND e.capture_scope=? AND e.timezone=? AND j.kind='instant' "
+            "WHERE e.thread=? AND e.message_id=? AND e.provider=? AND e.timezone=? AND j.kind='instant' "
             "AND j.state='pending' AND j.attempts=0 AND e.summary_id IS NULL LIMIT 1",
             (
                 who.thread,
                 reply_to if role == "assistant" else message_id,
                 provider[:256],
-                scope,
                 zone,
             ),
         ).fetchone()
@@ -599,12 +602,6 @@ def claim(
         ):
             discard_fragments(conn, (r["id"] for r in rows))
             return None
-        if rows[0]["capture_scope"] == "session" and not (
-            rows[0]["conversation_id"] and rows[0]["source_session_id"]
-        ):
-            # An old queue entry with no reliable window cannot be widened on upgrade.
-            finish(conn, job, "UnconfirmedWindow", config=config)
-            return None
         if config:
             expired = [r["id"] for r in rows if r["at"] < cutoff(config, now)]
             if expired:
@@ -638,12 +635,13 @@ def finish(
     conn: sqlite3.Connection, job: Row, error: str = "", *, config: Config | None = None
 ) -> None:
     """Release a ticket with bounded backoff; failed jobs remain manually retryable."""
+    max_attempts = (
+        (config or DEFAULTS)["extract_retries"] + 1
+        if job["kind"] in ("instant", "extract")
+        else 3
+    )
     state = (
-        (
-            "failed"
-            if job["attempts"] >= 3 or error == "UnconfirmedWindow"
-            else "pending"
-        )
+        ("failed" if job["attempts"] >= max_attempts else "pending")
         if error
         else "done"
     )
@@ -662,7 +660,6 @@ def finish(
                 "CancelledError",
                 "Interrupted",
                 "UnavailableTurn",
-                "UnconfirmedWindow",
                 *REVIEW_ERRORS,
             }
             else "OtherError"
@@ -673,7 +670,7 @@ def finish(
         (
             state,
             now,
-            now + min(300, 5 ** job["attempts"]),
+            now + min(300, 5 ** min(job["attempts"], 4)),
             error,
             job["id"],
             job["ticket"],
@@ -698,7 +695,7 @@ def dispatchable(conn: sqlite3.Connection, job: Row, config: Config) -> bool:
     ):
         return False
     rows = conn.execute(
-        "SELECT e.id,e.text,e.at,e.role,e.reply_to,e.provider,e.message_id,e.timezone,e.capture_scope FROM jobs j "
+        "SELECT e.id,e.text,e.at,e.role,e.reply_to,e.provider,e.message_id,e.timezone FROM jobs j "
         "JOIN evidence e ON e.job_id=j.id AND e.thread=j.thread "
         "WHERE j.id=? AND j.ticket=? AND j.state='running' AND j.thread=? AND e.processed=0 "
         "AND NOT EXISTS(SELECT 1 FROM pauses WHERE owner_id=?) ORDER BY e.at,e.id",
@@ -731,7 +728,7 @@ def commit_batch(
     snapshot = {
         r["id"]: _message(r)
         for r in conn.execute(
-            "SELECT id,text,at,role,reply_to,provider,message_id,timezone,capture_scope FROM evidence WHERE job_id=? AND thread=? AND processed=0",
+            "SELECT id,text,at,role,reply_to,provider,message_id,timezone FROM evidence WHERE job_id=? AND thread=? AND processed=0",
             (job["id"], who.thread),
         )
     }
@@ -777,19 +774,34 @@ def commit_batch(
     automated = 0
     applied: set[tuple[int, str]] = set()
     selected_ids: set[int] = set()
+    window_ids = tuple(
+        m.id
+        for m in messages
+        if m.role in {"user", "assistant"}
+        and not (m.role == "user" and explicit_body(m.text) is not None)
+    )
     for draft in drafts:
+        origin = draft.origin_ids
         if (
-            not draft.evidence_ids
-            or not current.issuperset(draft.evidence_ids)
+            not origin
+            or not current.issuperset(origin)
             or len(draft.text) > 2000
             or (draft.kind == "summary" and not config["auto_summary"])
         ):
             continue
-        ref = expected[draft.evidence_ids[0]]
-        if ref.capture_scope not in ("session", "persona_user", "user") or any(
-            expected[k].capture_scope != ref.capture_scope for k in draft.evidence_ids
+        if draft.window_ids and (
+            origin != window_ids
+            or draft.evidence_ids
+            or draft.pinned
+            or draft.kind not in {"episode", "summary"}
+            or draft.subject not in {"context", "reported", "assistant", "dialogue"}
+            or draft.attribute
+            or draft.value
+            or draft.entities
+            or draft.plan_status
         ):
             continue
+        ref = expected[origin[0]]
         if (ref.id, draft.text) in applied or (
             draft.pinned
             and (ref.role != "user" or explicit_body(ref.text) != draft.text)
@@ -800,7 +812,7 @@ def commit_batch(
         applied.add((ref.id, draft.text))
         if draft.valid_from is None:
             draft = replace(draft, valid_from=ref.at)
-        roles = {expected[key].role for key in draft.evidence_ids}
+        roles = {expected[key].role for key in origin}
         if (
             (
                 draft.subject in {"assistant", "dialogue", "reported"}
@@ -820,10 +832,7 @@ def commit_batch(
                     or draft.pinned
                 )
             )
-            or (
-                draft.kind == "summary"
-                and (len(set(draft.evidence_ids)) < 2 or "image" in roles)
-            )
+            or (draft.kind == "summary" and (len(set(origin)) < 2 or "image" in roles))
             or "assistant" in roles
             and (
                 draft.subject not in {"assistant", "dialogue"}
@@ -835,7 +844,10 @@ def commit_batch(
             or (draft.subject == "assistant" and roles != {"assistant"})
             or (
                 draft.subject == "dialogue"
-                and (roles != {"user", "assistant"} or draft.kind != "summary")
+                and (
+                    roles != {"user", "assistant"}
+                    or (draft.kind != "summary" and not draft.window_ids)
+                )
             )
         ):
             continue
@@ -849,16 +861,14 @@ def commit_batch(
         if draft.kind == "summary":
             source_kind = "summary"
             summaries += 1
+        if draft.window_ids:
+            source_kind = "window"
         remember(
             conn,
             who,
             draft,
             config,
             source_kind=source_kind,
-            scope="persona_user"
-            if draft.subject in {"assistant", "dialogue"}
-            and ref.capture_scope == "user"
-            else ref.capture_scope,
             counts=counts,
             turn=digest(who.thread, ref.id),
             now=now,
@@ -897,7 +907,8 @@ def commit_batch(
         ),
     )
     conn.execute(
-        "UPDATE evidence SET processed=1,summary_id=NULL WHERE job_id=?", (job["id"],)
+        "UPDATE evidence SET processed=1,text='',summary_id=NULL WHERE job_id=?",
+        (job["id"],),
     )
     finish(conn, job)
     return count
@@ -918,10 +929,6 @@ def retry(conn: sqlite3.Connection, job_id: int, config: Config) -> None:
             raise ValueError("活跃队列已满")
         if not rows or any(
             not Identity.from_row(row).can_capture(config)
-            or (
-                row["capture_scope"] == "session"
-                and not (row["conversation_id"] and row["source_session_id"])
-            )
             or row["at"] < cutoff(config, time.time())
             or conn.execute(
                 "SELECT 1 FROM pauses WHERE owner_id=?", (row["owner_id"],)

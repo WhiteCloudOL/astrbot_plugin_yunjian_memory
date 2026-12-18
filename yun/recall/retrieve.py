@@ -18,7 +18,6 @@ class Hit(NamedTuple):
 
     doc: int
     score: float
-    evidence_id: int = 0
 
 
 type Paths = dict[str, tuple[Hit, ...]]
@@ -81,28 +80,15 @@ def _text_path(
     fts: bool,
     *,
     audiences: Sequence[str] | None,
-    evidence: bool = False,
     summary: bool = False,
 ) -> tuple[Hit, ...]:
     clause, args = where
-    label = "evidence" if evidence else "memory"
-    table = f"recall_{label}_{'fts' if fts else 'terms'}"
+    table = "recall_memory_fts" if fts else "recall_memory_terms"
     doc = "rowid" if fts else "doc"
-    if evidence and not query.summaries_only:
-        join = (
-            f"CROSS JOIN evidence e ON e.id={table}.{doc} "
-            "CROSS JOIN memory_evidence me ON me.evidence_id=e.id "
-            "CROSS JOIN memories m ON m.id=me.memory_id "
-        )
-        extra = "e.id"
-    else:
-        join = f"CROSS JOIN memories m ON m.id={table}.{doc} "
-        extra = "0"
+    join = f"CROSS JOIN memories m ON m.id={table}.{doc} "
     if summary:
         clause += " AND m.kind='summary'"
-    elif not evidence:
-        clause += " AND m.kind<>'summary'"
-    scores: dict[int, tuple[float, int]] = {}
+    scores: dict[int, float] = {}
     words = query.words
     if (not words and not query.anchors) or audiences == ():
         return ()
@@ -132,29 +118,25 @@ def _text_path(
             )
         if summary:
             filters += ' AND category: "summary"'
-        elif not evidence:
-            filters += ' NOT category: "summary"'
         sql = (
-            f"SELECT m.id,-bm25({table},1,0,0),{extra} FROM {table} {join}"
+            f"SELECT m.id,-bm25({table},1,0,0) FROM {table} {join}"
             f"WHERE {table} MATCH ? AND {clause} ORDER BY {table}.rowid DESC LIMIT 256"
         )
         for expr in groups:
             match = f"tokens: ({expr}){filters}"
-            for memory_id, score, evidence_id in conn.execute(sql, (match, *args)):
-                if score > scores.get(memory_id, (-1, 0))[0]:
-                    scores[memory_id] = (score, evidence_id)
+            for memory_id, score in conn.execute(sql, (match, *args)):
+                scores[memory_id] = max(score, scores.get(memory_id, -1))
     else:
         sql = (
-            f"SELECT m.id,{extra} FROM {table} {join} WHERE {table}.term=? "
+            f"SELECT m.id FROM {table} {join} WHERE {table}.term=? "
             f"AND {clause} ORDER BY {table}.doc DESC LIMIT 96"
         )
         for word in dict.fromkeys((*words, *(w for title in named for w in title))):
-            for memory_id, evidence_id in conn.execute(sql, (word, *args)):
-                points, _ = scores.get(memory_id, (0, 0))
-                scores[memory_id] = (points + 1, evidence_id)
-    best = max((v[0] for v in scores.values()), default=1.0) or 1.0
-    ranked = sorted(scores, key=lambda i: (scores[i][0], i), reverse=True)[:32]
-    return tuple(Hit(i, scores[i][0] / best, scores[i][1]) for i in ranked)
+            for (memory_id,) in conn.execute(sql, (word, *args)):
+                scores[memory_id] = scores.get(memory_id, 0) + 1
+    best = max(scores.values(), default=1.0) or 1.0
+    ranked = sorted(scores, key=lambda i: (scores[i], i), reverse=True)[:32]
+    return tuple(Hit(i, scores[i] / best) for i in ranked)
 
 
 def _entities(
@@ -189,7 +171,6 @@ def primary(
         *,
         kinds: tuple[str, ...] = (),
         attribute: str = "",
-        exclude_summary: bool = False,
     ) -> list[tuple[int, str, str]]:
         # A single ORDER BY across many scopes can scan a huge unrelated
         # audience. Bound work within each known partition before merging.
@@ -217,8 +198,6 @@ def primary(
                 if kind:
                     restrictions += " AND m.kind=?"
                     params.append(kind)
-                elif exclude_summary:
-                    restrictions += " AND m.kind<>'summary'"
                 if attribute:
                     restrictions += " AND m.attribute=?"
                     params.append(attribute)
@@ -240,7 +219,6 @@ def primary(
             rows = recent(
                 40,
                 kinds=(*kinds, "core", "fact") if kinds else (),
-                exclude_summary=False,
             )
             hits = {
                 doc: Hit(doc, 0.84 if kind in kinds else 0.62) for doc, kind, _ in rows
@@ -285,7 +263,7 @@ def secondary(
     access: Access,
     anchors: tuple[int, ...],
 ) -> Paths:
-    """Look for source evidence, session summaries, versions or one extra graph hop."""
+    """Look for episode summaries, versions or one extra graph hop."""
     clause, args = where
     paths: Paths = {}
     if anchors:
@@ -297,38 +275,6 @@ def secondary(
                 (*anchors, *args),
             )
         )
-    raw, raw_args = access.raw_sql("e")
-    owner, owner_args = access.raw_sql("m")
-    roles = (
-        "e.role='assistant'"
-        if query.own_reply
-        else "e.role IN ('user','manual','image','assistant')"
-    )
-    raw_where = (
-        f"{clause} AND {owner} AND {raw} AND {roles}",
-        [*args, *owner_args, *raw_args],
-    )
-    if not query.summaries_only and raw != "(0)" and owner != "(0)":
-        originals = _text_path(
-            conn,
-            raw_where,
-            query,
-            fts,
-            evidence=True,
-            audiences=None if access.admin else (access.identity.owner,),
-        )
-        by_id = {h.doc: h for h in originals}
-        if anchors:
-            marks = ",".join("?" for _ in anchors)
-            rows = conn.execute(
-                "SELECT m.id,e.id FROM memory_evidence me "
-                "JOIN evidence e ON e.id=me.evidence_id JOIN memories m ON m.id=me.memory_id "
-                f"WHERE m.id IN ({marks}) AND {raw_where[0]} ORDER BY e.at DESC LIMIT 24",
-                (*anchors, *raw_where[1]),
-            )
-            for doc, evidence_id in rows:
-                by_id.setdefault(doc, Hit(doc, 0.55, evidence_id))
-        paths["原文"] = tuple(by_id.values())
     if query.historical or query.raw or query.complex:
         summaries = _text_path(
             conn, where, query, fts, summary=True, audiences=access.audiences
@@ -377,7 +323,7 @@ def hydrate(
     config: Mapping[str, Any],
     paths: Paths,
 ) -> Records:
-    """Re-read and authorize each candidate and raw snippet in one database snapshot."""
+    """Re-read and authorize each candidate memory in one database snapshot."""
     docs = {h.doc for hits in paths.values() for h in hits}
     if not docs or not access.valid:
         return {}
@@ -404,34 +350,4 @@ def hydrate(
         item["text"] = body
         item["state"] = state
         records[row["id"]] = item
-    evidence = {
-        (h.evidence_id, h.doc) for h in paths.get("原文", ()) if h.doc in records
-    }
-    if evidence:
-        raw, raw_args = access.raw_sql("e")
-        eids = {eid for eid, _ in evidence}
-        ids = ",".join("?" for _ in eids)
-        if not query.historical:
-            raw += (
-                " AND NOT EXISTS (SELECT 1 FROM memory_evidence x JOIN memories old "
-                "ON old.id=x.memory_id WHERE x.evidence_id=e.id AND "
-                "(old.state IN ('deleted','expired','superseded') OR old.valid_to<=?))"
-            )
-            raw_args.append(now)
-        rows = conn.execute(
-            "SELECT e.*,me.memory_id FROM evidence e JOIN memory_evidence me "
-            f"ON e.id=me.evidence_id WHERE e.id IN ({ids}) AND {raw} "
-            "AND e.role IN ('user','manual','image','assistant') AND e.at>=?",
-            (*eids, *raw_args, now - config.get("evidence_days", 60) * 86400),
-        )
-        for row in rows:
-            doc = row["memory_id"]
-            if (row["id"], doc) not in evidence or not access.allows_raw(row):
-                continue
-            if access.allows_raw(records[doc]) and (body := clean(row["text"])):
-                if query.own_reply and row["role"] != "assistant":
-                    continue
-                records[doc]["_evidence"] = body
-                records[doc]["_role"] = row["role"]
-                records[doc]["_said_at"] = row["at"]
     return records

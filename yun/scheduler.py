@@ -77,7 +77,7 @@ class Scheduler:
             await asyncio.gather(*self._tasks, return_exceptions=True)
             self._tasks.clear()
             await self.db.write(
-                lambda c: queue.recover(c, time.time()),
+                lambda c: queue.recover(c, time.time(), self.config["extract_retries"]),
                 changed=False,
             )
         self._lease.clear()
@@ -187,16 +187,18 @@ class Scheduler:
                 # the correction at the end to retain the reusable prefix.
                 if job["attempts"] > 1 and job["error"] in {
                     "ReviewEvidence",
+                    "ReviewTruncated",
                     "ReviewSchema",
                     "ReviewJSON",
                     "ReviewEmpty",
                 }:
                     prefix, sep, rows = prompt.rpartition("\n")
-                    hint = (
-                        "上次提炼的内容无法从原话核实。保留时间、条件和否定词，只从同一人的原话删减，不要混用双方的内容。"
-                        if job["error"] == "ReviewEvidence"
-                        else "只输出符合格式的 JSON 对象，不要输出解释或代码围栏。"
-                    )
+                    if job["error"] == "ReviewEvidence":
+                        hint = "上次提炼的内容无法从原话核实。这次只写确定的结论，把相关进展合成一条 note。编号不确定时用 evidence=[]。"
+                    elif job["error"] == "ReviewTruncated":
+                        hint = "上次输出被截断。先保留证据最充分的几件事，只写必要字段，省略解释、空字段与跳过清单，确保 JSON 完整。"
+                    else:
+                        hint = "只输出符合格式的 JSON 对象，不要输出解释或代码围栏。"
                     prompt = (
                         prefix
                         + sep

@@ -47,11 +47,11 @@ class AxisModel:
         ]
 
 
-def add(c, key, text, who=ME):
+def add(c, key, text, who=ME, *, scope="default"):
     """Insert real records with identity-specific evidence and index triggers."""
     original = source(c, who, key, text, time.time() - 1, processed=True)
     assert original
-    return remember(c, who, Draft(text, "fact", (original.id,)), DEFAULTS)
+    return remember(c, who, Draft(text, "fact", (original.id,)), DEFAULTS, scope=scope)
 
 
 @pytest.mark.parametrize(
@@ -84,7 +84,9 @@ async def test_vectors_keep_batch_order_and_exclude_unauthorized_neighbors(db):
     first = await db.write(lambda c: add(c, "a", "黄昏漫步"))
     other = await db.write(lambda c: add(c, "b", "青竹书房"))
     close = await db.write(lambda c: add(c, "c", "院子里的青竹"))
-    await db.write(lambda c: add(c, "d", "青竹保密安排", replace(ME, user_id="b")))
+    await db.write(
+        lambda c: add(c, "d", "青竹保密安排", replace(ME, user_id="b"), scope="user")
+    )
     state = await engine.index_batch()
     assert state["dimension"] == 2051 and state["indexed"] == 4
     assert state["bytes"] == 4 * 2051 * 4
@@ -212,6 +214,132 @@ async def test_query_dimension_drift_rebuilds_once_without_lab_side_effects(db):
         query = await engine.search(OWN, "青竹书房", mode="dense")
         assert bool(query["paths"].get("语义")) == (indexed == 3)
     assert state["dimension"] == 257 and state["state"] == "ready"
+
+
+@pytest.mark.parametrize(
+    ("limit", "total", "expected"), [(3, 6, 3), (5, 3, 2), (3, 1, 1)]
+)
+async def test_vector_rebuild_bounds_concurrent_batches_and_reuses_new_dimension(
+    db, limit, total, expected
+):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    config = {
+        **DEFAULTS,
+        "vector_batch": 2,
+        "vector_concurrency": limit,
+        "model_concurrency": total,
+    }
+    engine = RecallEngine(db, model, config)
+    for i in range(9):
+        await db.write(lambda c, i=i: add(c, str(i), f"青竹资料第{i}份"))
+    model.resume.clear()
+    worker = asyncio.create_task(engine.index_batch())
+    try:
+        await asyncio.wait_for(model.started.wait(), 2)
+        await asyncio.sleep(0)
+        assert len(model.calls) == expected
+        assert all(len(texts) == 2 and not query for query, texts, _ in model.calls)
+    finally:
+        model.resume.set()
+        await worker
+    assert (await engine.index_status())["indexed"] == expected * 2
+    for _ in range(5):
+        if (await engine.index_batch())["state"] == "ready":
+            break
+    assert (await engine.index_status())["dimension"] == 13
+    assert (await engine.search(OWN, "青竹", mode="dense"))["paths"]["语义"]
+    # The provider changed its output without changing its public model name.
+    model.size = 37
+    model.calls.clear()
+    await db.write(lambda c: add(c, "new", "青竹新增资料"))
+    state = await engine.index_batch()
+    assert state["dimension"] == 37 and state["indexed"] == 1
+    assert state["pending"] == 9 and state["state"] == "building"
+    assert "语义" not in (await engine.search(OWN, "青竹", mode="dense"))["paths"]
+    resumed = RecallEngine(db, model, config)
+    for _ in range(5):
+        state = await resumed.index_batch()
+        if state["state"] == "ready":
+            break
+    assert state["state"] == "ready" and state["bytes"] == 10 * 37 * 4
+    assert sum(len(texts) for query, texts, _ in model.calls if not query) == 10
+    assert not any((await check_indexes(db)).values())
+
+
+async def test_vector_batch_failure_isolated_and_mixed_dimensions_back_off(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    config = {
+        **DEFAULTS,
+        "vector_batch": 1,
+        "vector_concurrency": 3,
+        "model_concurrency": 4,
+    }
+    engine = RecallEngine(db, model, config)
+    for i in range(3):
+        await db.write(lambda c, i=i: add(c, str(i), f"青竹资料第{i}份"))
+    original = model.embed
+
+    async def flaky(texts, **kw):
+        if "第1" in texts[0]:
+            raise RuntimeError("private provider failure")
+        return await original(texts, **kw)
+
+    model.embed = flaky
+    state = await engine.index_batch()
+    assert state["state"] == "failed" and state["pending"] == 1
+    assert "private" not in repr(state)
+    model.embed = original
+    await db.write(
+        lambda c: c.execute("UPDATE recall_generation SET retry_at=0").rowcount
+    )
+    assert (await engine.index_batch())["state"] == "ready"
+    assert len(model.calls) == 3
+    await engine.rebuild()
+
+    async def inconsistent(texts, **kw):
+        vectors = await original(texts, **kw)
+        if "第1" in texts[0]:
+            vectors[0].append(0.25)
+        return vectors
+
+    model.embed = inconsistent
+    state = await engine.index_batch()
+    assert state["state"] == "failed" and state["indexed"] == 0
+    count = len(model.calls)
+    await engine.index_batch()
+    assert len(model.calls) == count
+    assert not any((await check_indexes(db)).values())
+
+
+async def test_dimension_flapping_does_not_restart_the_shadow_on_every_batch(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    config = {**DEFAULTS, "vector_batch": 1}
+    engine = RecallEngine(db, model, config)
+    for i in range(3):
+        await db.write(lambda c, i=i: add(c, str(i), f"青竹资料第{i}份"))
+        await engine.index_batch()
+    model.size = 71
+    await engine.search(OWN, "青竹资料", mode="dense")
+    state = await engine.index_batch()
+    assert state["dimension"] == 71 and state["indexed"] == 1
+    model.size = 19
+    state = await engine.index_batch()
+    assert state["state"] == "failed" and state["indexed"] == 1
+    calls = len(model.calls)
+    resumed = RecallEngine(db, model, config)
+    assert (await resumed.index_batch())["dimension"] == 71
+    assert len(model.calls) == calls
+    await db.write(
+        lambda c: c.execute("UPDATE recall_generation SET retry_at=0").rowcount
+    )
+    for expected in range(1, 4):
+        state = await resumed.index_batch()
+        assert state["dimension"] == 19 and state["indexed"] == expected
+    assert state["state"] == "ready"
+    assert not any((await check_indexes(db)).values())
 
 
 async def test_failed_shadow_keeps_prior_compatible_index_and_redacts_errors(db):
@@ -433,7 +561,9 @@ async def test_dense_supplements_only_authorized_local_evidence_once(
     engine = RecallEngine(db, model, DEFAULTS)
     distractor = await db.write(lambda c: add(c, "a", "白沙餐厅在海边。"))
     await db.write(
-        lambda c: add(c, "b", "青竹书房在别人的家里。", replace(ME, user_id="other"))
+        lambda c: add(
+            c, "b", "青竹书房在别人的家里。", replace(ME, user_id="other"), scope="user"
+        )
     )
     if case == "lagging":
         await engine.index_batch()

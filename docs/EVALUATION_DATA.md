@@ -53,7 +53,7 @@
 
 - 每题从独立的空白范围开始，不能在不同题间沿用同一用户的事实。固定查询时刻为宿主本地 2026 年 12 月 15 日 18 时。消息的 `day` 是相对查询时刻的有符号天数。按数组顺序处理，同日用序号打破平局。
 - 每条消息的 `text` 是原文，`role` 默认 `user`，另有 `assistant`、`quote`、`image`。`image` 是现成的文字描述，测试不包含图片识别。`nickname` 只用于模拟相同显示名。
-- 消息默认 `user=u1`、`persona=p1`、`bot=b1`、`adapter=a1`、`platform=qq`、`session=s1`，`group` 默认为空即私聊。每条消息可以单独覆盖，前一条的字段不自动传给下一条。查询用户由顶层 `current_user` 给出，其余顶层身份字段沿用相同默认值。`session` 表示会话窗口，群号与用户身份另行指定。
+- 消息默认 `user=u1`、`persona=p1`、`bot=b1`、`adapter=a1`、`platform=qq`、`session=s1`，`group` 为空表示私聊。每条消息可单独覆盖，查询用户由顶层 `current_user` 指定。`session` 表示对话 ID。评估按「会话」范围运行，群聊使用 AstrBot 独立会话的成员和群组合标识
 - `action` 默认 `say`。`remember` 模拟显式记住。`forget` 模拟已经确认并执行的删除，`target` 指向本题中较早的消息序号。删除事件不应再次送入提取器。题集未模拟用户二次确认 UI，确认机制需单独做交互测试。
 - `query` 为当前问题。`recent` 可选，按时间从早到晚排列，供短追问参考，不作为新事实写入。`expected_plan` 可选，16 题带有此字段，分别为 `pending` 9 题、`cancelled` 5 题、`unknown` 和 `completed` 各 1 题。
 - `expected` 和 `forbidden` 使用本题内**从 1 开始**的消息序号，构成不重叠的完整划分。前者表示可以支撑回答的证据，后者表示不应注入的其他消息。禁止项可能是已撤销版本、无关干扰、助手发言、删除操作或越权记录，只有实际越权的情形才计入隐私泄漏。

@@ -39,7 +39,7 @@ defineProps<{ counts: Diagnostics['window_counts']; sources?: Identity[] }>()
       </p>
     </div>
     <p class="hint" v-if="counts.windows.length">
-      按到期时间展示前 8 个窗口。新消息会顺延空闲期限，到期后排队整理
+      按到期时间展示前 8 个窗口。新消息只顺延空闲期限，达到最长等待时间仍会排队整理
     </p>
   </div>
 </template>

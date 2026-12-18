@@ -79,7 +79,14 @@ watch(
     <div class="field-grid">
       <template v-for="(name, k) in identityFields" :key="k">
         <label v-if="k !== 'group_id' || !privateChat" class="field">
-          {{ name }}{{ required.includes(k) || k === 'group_id' || props.requireSession ? '' : '（可选）' }}
+          {{ name
+          }}{{
+            required.includes(k) ||
+            k === 'group_id' ||
+            (k === 'source_session_id' && !!props.requireSession)
+              ? ''
+              : '（可选）'
+          }}
           <Choice
             v-if="k === 'persona_id'"
             free
@@ -93,7 +100,11 @@ watch(
             type="text"
             maxlength="256"
             autocomplete="off"
-            :required="required.includes(k) || k === 'group_id' || props.requireSession"
+            :required="
+              required.includes(k) ||
+              k === 'group_id' ||
+              (k === 'source_session_id' && !!props.requireSession)
+            "
           />
         </label>
       </template>

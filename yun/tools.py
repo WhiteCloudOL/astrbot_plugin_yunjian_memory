@@ -1,13 +1,11 @@
 """Host-bound tools with a shared per-event call, time and output allowance."""
 
 import asyncio
-import re
-import sqlite3
 import time
 from datetime import datetime
 from typing import Any
 
-from .access import Access, digest
+from .access import digest
 from .chat import TURN, Turn
 from .intake import EDIT, own_text, resolve, stamp
 from .origin import WebOrigin
@@ -15,44 +13,9 @@ from .prompts import context_header
 from .recall import count_tokens, truncate_tokens
 from .records import checked
 from .service import Memory
-from .write import clean, lifecycle
-from .write.dates import calendar_zone, local_time
+from .write import clean
+from .write.dates import calendar_zone
 from .write.quality import explicit_body
-
-
-def _evidence(
-    conn: sqlite3.Connection, access: Access, mid: int, revision: int, config: dict
-) -> str:
-    record = checked(conn, access, mid)
-    now = time.time()
-    if (
-        record["revision"] != revision
-        or not access.allows_raw(record)
-        or lifecycle(record, now, config)
-        in {"superseded", "expired", "archived", "deleted"}
-    ):
-        return ""
-    clause, args = access.raw_sql("e")
-    rows = conn.execute(
-        "SELECT e.* FROM memory_evidence link JOIN evidence e ON link.evidence_id=e.id "
-        f"WHERE link.memory_id=? AND {clause} AND e.at>=? "
-        "AND NOT EXISTS (SELECT 1 FROM memory_evidence other JOIN memories m ON m.id=other.memory_id "
-        "WHERE other.evidence_id=e.id AND (m.state IN ('deleted','expired','superseded') OR m.valid_to<=?)) "
-        "ORDER BY e.at DESC LIMIT 2",
-        [mid, *args, now - config["evidence_days"] * 86400, now],
-    )
-    labels = {
-        "assistant": "我当时的回复",
-        "image": "图片描述",
-        "manual": "手动记录",
-        "user": "对方当时说",
-    }
-    return "\n".join(
-        f"【{labels[r['role']]}】【{local_time(r['at'], r['timezone']).isoformat(timespec='seconds')}】"
-        + clean(r["text"])[:220]
-        for r in reversed(list(rows))
-        if r["role"] in labels and access.allows_raw(r)
-    )
 
 
 async def tool(
@@ -79,7 +42,7 @@ async def tool(
         start: Inclusive event time as an ISO date or timestamp.
         end: Exclusive event time as an ISO date or timestamp.
         exclude_seen: Exclude previous results and injected records from this event.
-        other_sessions: Restrict search to other windows for the same speaker and persona.
+        other_sessions: Restrict search to other authorized AstrBot sessions.
 
     Returns:
         A bounded result or None when the action or its evidence is unavailable.
@@ -217,7 +180,7 @@ async def _invoke(
             excluded=excluded,
         )
         lines = [context_header(config, "search").rstrip()]
-        references = config["tool_update"] or config["tool_evidence"]
+        references = config["tool_update"]
         for row in matched.get("selected", [])[:3]:
             prefix = f"[{row['id']}] " if references else ""
             fragment = truncate_tokens(row["rendered"], 150)
@@ -249,7 +212,7 @@ async def _invoke(
             turn.remembered = True
         result = "已记住"
     elif (
-        action in ("update", "evidence")
+        action == "update"
         and str(reference).isdigit()
         and len(str(reference)) <= 16
         and not who.group_id
@@ -258,35 +221,25 @@ async def _invoke(
         if mid not in turn.exposed or not await memory.ledger.verify(memories=(mid,)):
             return None
         revision = turn.exposed[mid]
-        if action == "update":
-            match = EDIT.fullmatch(literal)
-            old = await memory.db.read(lambda c: checked(c, access, mid))
-            if match and match[1] == old["text"] and value == match[2]:
-                web = WebOrigin.read(event)
-                label = stamp(event)
-                await memory.note(
-                    access,
-                    value,
-                    previous_id=mid,
-                    previous_revision=revision,
-                    key=label.key,
-                    at=label.at,
-                    link=await web.bind(memory.context) if web else None,
-                )
-                result = "已修订"
-        elif re.search(r"原文|原话|证据|逐字|quote|verbatim|evidence", literal, re.I):
-            version = memory.db.version
-            snippet = await memory.db.read(
-                lambda c: _evidence(c, access, mid, revision, config)
+        match = EDIT.fullmatch(literal)
+        old = await memory.db.read(lambda c: checked(c, access, mid))
+        if match and match[1] == old["text"] and value == match[2]:
+            web = WebOrigin.read(event)
+            label = stamp(event)
+            await memory.note(
+                access,
+                value,
+                previous_id=mid,
+                previous_revision=revision,
+                key=label.key,
+                at=label.at,
+                link=await web.bind(memory.context) if web else None,
             )
-            if snippet and version == memory.db.version:
-                heading = context_header(config, "evidence")
-                if remaining <= count_tokens(heading) + 12:
-                    return None
-                result = heading + snippet.replace("<", "＜").replace(">", "＞")
+            result = "已修订"
+
     if (
         not result
-        or (action in ("search", "evidence") and not access.valid)
+        or (action == "search" and not access.valid)
         or time.perf_counter() >= deadline
     ):
         return None

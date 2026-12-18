@@ -90,7 +90,7 @@ class RecallEngine:
         return await self._index.rebuild()
 
     async def index_batch(self) -> dict[str, Any]:
-        """Advance one resumable vector batch from the scheduler."""
+        """Advance a bounded set of resumable vector batches."""
         return await self._index.index_batch()
 
     async def neighbors(
@@ -140,9 +140,9 @@ class RecallEngine:
             retrieval_ms: Local work budget.
             deadline: Absolute monotonic cutoff shared with the calling hook or tool.
             speaker: Restrict results to the authenticated actor.
-            other_sessions: Search only that actor’s other authorized windows.
+            other_sessions: Search authorized sources outside this AstrBot session.
             excluded: IDs shown earlier during this same event.
-            summaries_only: Prevent tool search from returning or probing raw evidence.
+            summaries_only: Interpret explicit tool date bounds as event time.
             omit_echo: Remove repeated assertions individually during chat.
 
         Returns:
@@ -346,7 +346,7 @@ class RecallEngine:
             local_paths = dict(primary_paths)
             local_candidates = await self.db.read(lambda c: ranked(c, local_paths))
             stamp("本地检索")
-            # Prepare the original evidence for explicit comparisons before
+            # Prepare summaries and historical versions for comparisons before
             # a slow model can use the time left for optional online work.
             if interactive and mode != "dense" and (q.raw or q.complex or q.compare):
                 local_candidates = await expand(
@@ -516,18 +516,15 @@ class RecallEngine:
                     {
                         "id": hit.doc,
                         "score": round(hit.score, 6),
-                        "text": rows[hit.doc][
-                            "_evidence" if name == "原文" else "text"
-                        ][:512],
+                        "text": rows[hit.doc]["text"][:512],
                     }
                     for hit in hits
                     if hit.doc in rows
-                    and (name != "原文" or "_evidence" in rows[hit.doc])
                 ]
                 for name, hits in paths.items()
             }
             return {
-                "paths": trace,
+                "paths": {name: hits for name, hits in trace.items() if hits},
                 "candidates": [c.explain() for c in ranked_rows],
                 "selected": [{**c.explain(), "rendered": c.rendered} for c in selected],
                 "text": context,
@@ -609,17 +606,17 @@ class RecallEngine:
                 "i": i,
                 "claim": truncate_tokens(c.row["text"], 360),
                 "subject": c.row["subject"],
-                "source_role": c.row.get("_role", ""),
-                "source": truncate_tokens(c.row.get("_evidence", ""), 300),
+                "current_speaker": not c.other_speaker,
+                "current_session": not c.other_session,
                 "state": c.row["state"],
                 "kind": c.row["kind"],
                 "plan_status": c.row["plan_status"],
                 "event_at": local_time(c.row["event_at"], q.zone).isoformat(
                     timespec="seconds"
                 ),
-                "said_at": local_time(
-                    c.row.get("_said_at", c.row["valid_from"]), q.zone
-                ).isoformat(timespec="seconds"),
+                "said_at": local_time(c.row["valid_from"], q.zone).isoformat(
+                    timespec="seconds"
+                ),
                 "polarity": c.row["polarity"],
             }
             for i, c in enumerate(candidates)

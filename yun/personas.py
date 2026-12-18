@@ -82,9 +82,7 @@ class Directory:
                 "SELECT slot,name,host_key FROM persona_bindings"
             )
         }
-        # One-time upgrade: existing, name-based grants keep the same host name.
-        # Once a slot is registered it can only follow its original host key.
-        initial = not rows
+        # A stored name without a host identity needs an explicit binding.
         historical = conn.execute(
             "SELECT DISTINCT persona_id FROM memories UNION SELECT DISTINCT persona_id FROM evidence "
             "UNION SELECT DISTINCT persona_id FROM profiles"
@@ -92,7 +90,7 @@ class Directory:
         for (slot,) in historical:
             if slot in rows or slot == WEB_DEFAULT:
                 continue
-            key = host.get(slot) if initial else None
+            key = None
             rows[slot] = (slot, key)
             conn.execute(
                 "INSERT INTO persona_bindings VALUES (?,?,?)", (slot, slot, key)

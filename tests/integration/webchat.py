@@ -133,8 +133,12 @@ async def check_turns(instance, post):
                 tuple(r)
                 for r in c.execute(
                     "SELECT m.id,e.turn_id FROM memories m JOIN memory_evidence l ON l.memory_id=m.id "
-                    "JOIN evidence e ON l.evidence_id=e.id WHERE m.platform_id='webchat' AND e.text=?",
-                    (text,),
+                    "JOIN evidence e ON l.evidence_id=e.id WHERE m.platform_id='webchat' AND e.text='' AND m.text=?",
+                    (
+                        "明天陪练最后十六小节"
+                        if text == "明天我陪你练最后十六小节"
+                        else text.removeprefix("我"),
+                    ),
                 )
             ]
         )

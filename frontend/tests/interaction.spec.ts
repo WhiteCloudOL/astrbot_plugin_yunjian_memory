@@ -139,6 +139,31 @@ test('rebind requires a fresh selection, occupied target consent and final confi
   await expect(f.locator('button.columns').first()).toContainText('澄月')
 })
 
+test('an open window can populate an idle empty library without a manual refresh', async ({
+  page,
+  host,
+}) => {
+  host.controlClock = true
+  host.rows = []
+  const answer = host.answer.bind(host)
+  host.answer = (request) => {
+    const data = answer(request)
+    if (request.endpoint === 'overview' && data) Object.assign(data, { jobs: [], queue: 0 })
+    return data
+  }
+  const f = await host.open()
+  await navigate(f, '记忆管理', '.empty strong')
+  await expect(f.getByText('没有匹配的记忆')).toBeVisible()
+  const incoming = '周五去看海边的展览'
+  host.rows = [{ ...sample(0), text: incoming }]
+  await page.clock.fastForward(61_000)
+  await expect(f.getByText(incoming)).toBeVisible()
+  expect(host.requests('memories').every((r) => !r.semantic)).toBe(true)
+  await page.clock.fastForward(61_000)
+  await expect.poll(() => host.requests('overview').length).toBeGreaterThanOrEqual(3)
+  expect(host.requests('memories')).toHaveLength(2)
+})
+
 test('empty workspace, host theme sync, provider fallback and building index', async ({ page, host }) => {
   host.rows = []
   host.providers = []
@@ -414,7 +439,7 @@ test('identity links are confirmed and irreversible cleanup uses exactly the rev
   await button(f, '预览清理范围').click()
   const cleanup = button(f, '彻底清理')
   await expect(cleanup).toBeDisabled()
-  await expect(f.getByText(/原文证据 12 条、人物档案 1 份/)).toBeVisible()
+  await expect(f.getByText(/来源标识 12 条、人物档案 1 份/)).toBeVisible()
   const scope = {
     platform_id: 'webchat',
     adapter_id: 'webchat-01',
@@ -657,7 +682,7 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   await expect(choose('轻量')).toHaveAttribute('aria-pressed', 'true')
   await review.click()
   await expect(f.locator('dialog')).toContainText('480')
-  await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多消息数' })).toContainText('50')
+  await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多消息数' })).toContainText('100')
   await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多写入记忆数' })).toContainText('6')
   await button(f, '返回编辑').click()
   await choose('均衡').click()
@@ -684,7 +709,7 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   })
   expect(host.settings.values).toMatchObject({
     embedding_provider: 'bge-text',
-    batch_messages: 10,
+    batch_messages: 30,
     extract_limit: 10,
     idle_seconds: 1800,
     capture_sessions: ['qq:GroupMessage:1000'],
@@ -692,7 +717,6 @@ test('strategy presets only edit the draft and retain provider, access and tool 
     instant_llm: false,
     activity_log: '关闭',
     deny_users: ['private-demo'],
-    tool_evidence: true,
   })
   await expect(review).toBeDisabled()
 })
@@ -812,10 +836,10 @@ test('capture scope and instant writes can be tuned independently with exact ses
   })
 })
 
-test('private scope preview distinguishes new admissions from existing permissions', async ({ host }) => {
+test('retrieval mode applies immediately while ordinary records keep a neutral scope', async ({ host }) => {
   const f = await host.open()
   await navigate(f, '设置', '.config')
-  await f.getByLabel('查找设置').fill('默认私人范围')
+  await f.getByLabel('查找设置').fill('默认检索范围')
   const field = f.locator('[data-setting=default_scope] .choice')
   await expect(field).toContainText('同人格跨会话')
   await pick(field, 'session')
@@ -823,7 +847,7 @@ test('private scope preview distinguishes new admissions from existing permissio
   await pick(field, 'user')
   await button(f, '检查并保存').click()
   const dialog = f.locator('dialog')
-  await expect(dialog).toContainText('已有记忆和排队消息的范围不会改变')
+  await expect(dialog).toContainText('新旧普通记忆立即按新范围检索')
   await expect(dialog).not.toContainText('访问范围或工具权限将变化')
   await expect(dialog.locator('.diff small')).toHaveText('同人格跨会话')
   await expect(dialog.locator('.diff span')).toHaveText('用户')
@@ -832,12 +856,12 @@ test('private scope preview distinguishes new admissions from existing permissio
   expect(host.settings.values.default_scope).toBe('user')
   await navigate(f, '概览', '.trends')
   await button(f, '新建记忆').click()
-  await expect(f.getByLabel('记忆范围')).toHaveAttribute('data-value', 'user')
+  await expect(f.getByLabel('记忆范围')).toHaveAttribute('data-value', 'default')
   await button(f, '关闭').click()
   await navigate(f, '记忆管理', '.entries')
   await f.locator('button.columns').first().click()
   await button(f, '编辑').click()
-  await expect(f.getByLabel('记忆范围')).toHaveAttribute('data-value', 'persona_user')
+  await expect(f.getByLabel('记忆范围')).toHaveAttribute('data-value', 'default')
 })
 
 test('activity logging can be changed without a model or access warning', async ({ host }) => {
@@ -855,7 +879,7 @@ test('activity logging can be changed without a model or access warning', async 
   expect(host.settings.values.activity_log).toBe('详细')
 })
 
-test('a legacy settings import must not reactivate disabled chat commands', async ({ host }) => {
+test('an incomplete settings import cannot reactivate disabled chat commands', async ({ host }) => {
   const f = await host.open()
   await navigate(f, '设置', '.config')
   await f.getByLabel('查找设置').fill('管理员聊天命令')
@@ -870,7 +894,7 @@ test('a legacy settings import must not reactivate disabled chat commands', asyn
   const older = { ...host.settings.values }
   delete older.commands_enabled
   await f.locator('input[type=file]').setInputFiles(upload(JSON.stringify(older)))
-  await expect(f.getByText('文件与当前设置一致')).toBeVisible()
+  await expect(f.getByRole('alert')).toContainText('缺少必要字段')
   await expect(toggle).not.toBeChecked()
   await expect(button(f, '检查并保存')).toBeDisabled()
 })
@@ -898,14 +922,7 @@ test('configuration validation, file preview and replacing the draft with defaul
   const input = f.locator('input[type=file]')
   await input.setInputFiles(upload(JSON.stringify({ ...raw, extra: true })))
   await expect(f.getByRole('alert')).toContainText('未知字段')
-  const oldValues = { ...raw, deny_users: ['other-demo'] }
-  delete oldValues.activity_log
-  delete oldValues.instant_llm
-  delete oldValues.extract_concurrency
-  delete oldValues.extract_interval_ms
-  oldValues.instant_capture = true
-  oldValues.require_model_review = false
-  await input.setInputFiles(upload(JSON.stringify(oldValues)))
+  await input.setInputFiles(upload(JSON.stringify({ ...raw, deny_users: ['other-demo'] })))
   await expect(f.locator('dialog')).toContainText('other-demo')
   await expect(f.locator('dialog .diff')).toHaveCount(1)
   await expect(f.locator('dialog')).toContainText('访问范围或工具权限')
@@ -970,14 +987,15 @@ test('delivered replies stay separate from personal facts and organizing shows a
   host.rows = [own, { ...sample(0), id: 2, text: '我昨天调好了琴弦' }]
   const f = await host.open()
   await f.locator('summary').filter({ hasText: '待整理窗口' }).click()
-  await expect(f.locator('.pending-window')).toContainText('1 / 25 条')
+  await expect(f.locator('.pending-window')).toContainText('1 / 50 条')
   await expect(f.locator('.pending-window')).toContainText('预计整理')
   await expect(f.locator('.pending-windows')).toContainText('每窗最多写入 8 条记忆')
   await navigate(f, '记忆管理', '.entries')
   await expect(f.locator('article.entry').first()).toContainText('自身回复')
   await f.locator('article.entry').first().getByRole('button').first().click()
-  await expect(f.locator('dialog .evidence')).toContainText('自身回复')
-  await expect(f.locator('dialog .evidence')).toContainText('回复消息 source-1')
+  await expect(f.locator('dialog')).toContainText('来源与会话')
+  await expect(f.locator('dialog')).toContainText(host.rows[0].source_session_id)
+  await expect(f.locator('dialog .evidence')).toHaveCount(0)
   await f.page().keyboard.press('Escape')
   await f.getByLabel('选择记忆 1', { exact: true }).check()
   await f.getByLabel('选择记忆 2', { exact: true }).check()
@@ -988,13 +1006,13 @@ test('delivered replies stay separate from personal facts and organizing shows a
   await navigate(f, '设置', '.config')
   await button(f, '维护与备份').click()
   const run = f.locator('.job').filter({ hasText: '会话总结' }).first()
-  await expect(f.locator('.pending-window')).toContainText('1 / 25 条')
+  await expect(f.locator('.pending-window')).toContainText('1 / 50 条')
   await expect(run).toContainText('#5')
   await expect(run).toContainText('整理中')
   await expect(run).toContainText('超出每窗上限 1 项')
   await expect(run).toContainText('整理时段')
   await expect(run).toContainText('已处理 5/7 条')
-  await expect(run).toContainText('引用未通过核验 1 条')
+  await expect(run).toContainText('内容未通过核验 1 条')
   await expect(run).toContainText('新增 1 · 合并 1 · 其中摘要 1')
   await expect(f.locator('.job-list').first()).toContainText('模型未选中')
   await button(f, '整理待处理会话').click()

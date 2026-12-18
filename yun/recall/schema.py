@@ -1,4 +1,4 @@
-"""Rebuildable search structures. The memories and evidence tables own all data."""
+"""Rebuildable search structures. Only saved memory text enters the search index."""
 
 from __future__ import annotations
 
@@ -11,8 +11,6 @@ from .text import terms
 if TYPE_CHECKING:
     from ..db import Database
 
-# Only these fixed table names may enter the SQL templates below.
-_SOURCES = (("memory", "memories"), ("evidence", "evidence"))
 BANDS = 8
 
 _SCHEMA = (
@@ -105,7 +103,7 @@ _SCHEMA = (
 
 
 def install(conn: sqlite3.Connection) -> bool:
-    """Install or reopen indexes without committing the caller's migration.
+    """Install or reopen indexes without committing the caller's transaction.
 
     Args:
         conn: A SQLite connection with foreign keys enabled.
@@ -128,75 +126,61 @@ def install(conn: sqlite3.Connection) -> bool:
     # Keep an existing fallback database searchable across SQLite upgrades.
     was_fts = conn.execute("SELECT fts FROM recall_state WHERE slot=1").fetchone()[0]
     fts = bool(fts and was_fts)
-    for label, source in _SOURCES:
-        table = f"recall_{label}"
-        if fts:
-            columns = [
-                row[1] for row in conn.execute(f"PRAGMA table_info({table}_fts)")
-            ]
-            if columns and columns != ["tokens", "partition", "category"]:
-                # Only rebuild a derived virtual table. The source rows are untouched.
-                conn.execute(f"DROP TABLE {table}_fts")
-                installed = True
+    table = "recall_memory"
+    if fts:
+        columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table}_fts)")]
+        if columns and columns != ["tokens", "partition", "category"]:
+            # Only rebuild a derived virtual table. The source rows are untouched.
+            conn.execute(f"DROP TABLE {table}_fts")
+            installed = True
+        conn.execute(
+            f"CREATE VIRTUAL TABLE IF NOT EXISTS {table}_fts "
+            "USING fts5(tokens, partition, category)"
+        )
+        if sqlite3.sqlite_version_info >= (3, 42, 0):
             conn.execute(
-                f"CREATE VIRTUAL TABLE IF NOT EXISTS {table}_fts "
-                "USING fts5(tokens, partition, category)"
+                f"INSERT INTO {table}_fts({table}_fts,rank) VALUES('secure-delete',1)"
             )
-            if sqlite3.sqlite_version_info >= (3, 42, 0):
-                conn.execute(
-                    f"INSERT INTO {table}_fts({table}_fts,rank) VALUES('secure-delete',1)"
-                )
-            conn.execute(
-                f"CREATE TRIGGER IF NOT EXISTS {table}_delete AFTER DELETE ON {source} "
-                f"BEGIN DELETE FROM {table}_fts WHERE rowid=old.id; END"
-            )
-            if label == "memory":
-                conn.execute(
-                    "CREATE TRIGGER IF NOT EXISTS recall_rescope "
-                    "AFTER UPDATE OF audience,kind ON memories "
-                    "BEGIN UPDATE recall_memory_fts SET partition=new.audience,"
-                    "category=new.kind WHERE rowid=new.id; END"
-                )
-        else:
-            conn.execute("DROP TRIGGER IF EXISTS recall_rescope")
-            conn.execute(f"DROP TRIGGER IF EXISTS {table}_delete")
-            conn.execute(
-                f"CREATE TABLE IF NOT EXISTS {table}_terms("
-                "term TEXT NOT NULL,"
-                f"doc INTEGER NOT NULL REFERENCES {source}(id) ON DELETE CASCADE,"
-                "PRIMARY KEY(term,doc)) WITHOUT ROWID"
-            )
-            conn.execute(
-                f"CREATE INDEX IF NOT EXISTS {table}_doc ON {table}_terms(doc)"
-            )
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS {table}_delete AFTER DELETE ON memories "
+            f"BEGIN DELETE FROM {table}_fts WHERE rowid=old.id; END"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS recall_rescope "
+            "AFTER UPDATE OF audience,kind ON memories "
+            "BEGIN UPDATE recall_memory_fts SET partition=new.audience,"
+            "category=new.kind WHERE rowid=new.id; END"
+        )
+    else:
+        conn.execute("DROP TRIGGER IF EXISTS recall_rescope")
+        conn.execute(f"DROP TRIGGER IF EXISTS {table}_delete")
+        conn.execute(
+            f"CREATE TABLE IF NOT EXISTS {table}_terms("
+            "term TEXT NOT NULL,"
+            f"doc INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,"
+            "PRIMARY KEY(term,doc)) WITHOUT ROWID"
+        )
+        conn.execute(f"CREATE INDEX IF NOT EXISTS {table}_doc ON {table}_terms(doc)")
     if installed or fts != was_fts:
         conn.execute("UPDATE recall_state SET fts=? WHERE slot=1", (fts,))
-        for label, source in _SOURCES:
-            for doc, body in conn.execute(f"SELECT id,text FROM {source}"):
-                _index(conn, label, doc, body, fts=fts)
+        for doc, body in conn.execute("SELECT id,text FROM memories"):
+            _index(conn, doc, body, fts=fts)
     return fts
 
 
-def _index(
-    conn: sqlite3.Connection, label: str, doc: int, body: str, *, fts: bool
-) -> None:
+def _index(conn: sqlite3.Connection, doc: int, body: str, *, fts: bool) -> None:
     words = terms(body, singles=True)
     if fts:
-        origin = (
-            "audience,kind FROM memories"
-            if label == "memory"
-            else "owner_id,role FROM evidence"
-        )
         conn.execute(
-            f"INSERT OR REPLACE INTO recall_{label}_fts(rowid,tokens,partition,category) "
-            f"SELECT id,?,{origin} WHERE id=?",
+            "INSERT OR REPLACE INTO recall_memory_fts(rowid,tokens,partition,category) "
+            "SELECT id,?,audience,kind FROM memories WHERE id=?",
             (" ".join(words), doc),
         )
     else:
-        conn.execute(f"DELETE FROM recall_{label}_terms WHERE doc=?", (doc,))
+        conn.execute("DELETE FROM recall_memory_terms WHERE doc=?", (doc,))
         # An empty sentinel keeps symbol-only records visible to the integrity check.
         conn.executemany(
-            f"INSERT INTO recall_{label}_terms(term,doc) VALUES(?,?)",
+            "INSERT INTO recall_memory_terms(term,doc) VALUES(?,?)",
             ((word, doc) for word in words or ("",)),
         )
 
@@ -204,13 +188,7 @@ def _index(
 def index_memory(conn: sqlite3.Connection, memory_id: int, text: str) -> None:
     """Update the searchable form of a memory in its write transaction."""
     fts = conn.execute("SELECT fts FROM recall_state WHERE slot=1").fetchone()[0]
-    _index(conn, "memory", memory_id, text, fts=fts)
-
-
-def index_evidence(conn: sqlite3.Connection, evidence_id: int, text: str) -> None:
-    """Update the searchable form of one original message in its write transaction."""
-    fts = conn.execute("SELECT fts FROM recall_state WHERE slot=1").fetchone()[0]
-    _index(conn, "evidence", evidence_id, text, fts=fts)
+    _index(conn, memory_id, text, fts=fts)
 
 
 async def rebuild_text(db: Database, batch_size: int = 256) -> int:
@@ -221,73 +199,63 @@ async def rebuild_text(db: Database, batch_size: int = 256) -> int:
         batch_size: Maximum source rows in one write transaction.
 
     Returns:
-        Number of memories and evidence snippets indexed.
+        Number of memories indexed.
     """
     batch_size = max(1, min(1024, batch_size))
     total = 0
-    for label, source in _SOURCES:
-        table = f"recall_{label}_{'fts' if db.fts else 'terms'}"
-        column = "rowid" if db.fts else "doc"
+    table = f"recall_memory_{'fts' if db.fts else 'terms'}"
+    column = "rowid" if db.fts else "doc"
+    await db.write(
+        lambda conn, table=table, column=column: (
+            conn.execute(
+                f"DELETE FROM {table} WHERE {column} NOT IN (SELECT id FROM memories)"
+            ).rowcount
+        )
+    )
+    last = 0
+    while True:
+
+        def step(
+            conn: sqlite3.Connection,
+            last=last,
+            table=table,
+        ) -> tuple[int, int]:
+            if db.fts:
+                rows = conn.execute(
+                    f"SELECT s.id,s.text,s.audience,s.kind,t.tokens,t.partition,t.category "
+                    f"FROM memories s LEFT JOIN {table} t ON s.id=t.rowid "
+                    "WHERE s.id>? ORDER BY s.id LIMIT ?",
+                    (last, batch_size),
+                ).fetchall()
+                for doc, body, scope, kind, tokens, partition, category in rows:
+                    if (tokens, partition, category) != (
+                        " ".join(terms(body, singles=True)),
+                        scope,
+                        kind,
+                    ):
+                        _index(conn, doc, body, fts=True)
+            else:
+                rows = conn.execute(
+                    "SELECT id,text FROM memories WHERE id>? ORDER BY id LIMIT ?",
+                    (last, batch_size),
+                ).fetchall()
+                for doc, body in rows:
+                    _index(conn, doc, body, fts=False)
+            return len(rows), rows[-1][0] if rows else last
+
+        size, last = await db.write(step)
+        total += size
+        if size < batch_size:
+            break
+        await asyncio.sleep(0)
+    if db.fts:
+        # Rebuild postings once per table, without a secure-delete rewrite
+        # of the same posting list for each unchanged source record.
         await db.write(
-            lambda conn, table=table, source=source, column=column: (
-                conn.execute(
-                    f"DELETE FROM {table} WHERE {column} NOT IN (SELECT id FROM {source})"
-                ).rowcount
+            lambda conn, table=table: (
+                conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild')").rowcount
             )
         )
-        last = 0
-        while True:
-
-            def step(
-                conn: sqlite3.Connection,
-                source=source,
-                label=label,
-                last=last,
-                table=table,
-            ) -> tuple[int, int]:
-                if db.fts:
-                    origin = (
-                        "s.audience,s.kind"
-                        if label == "memory"
-                        else "s.owner_id,s.role"
-                    )
-                    rows = conn.execute(
-                        f"SELECT s.id,s.text,{origin},t.tokens,t.partition,t.category "
-                        f"FROM {source} s LEFT JOIN {table} t ON s.id=t.rowid "
-                        "WHERE s.id>? ORDER BY s.id LIMIT ?",
-                        (last, batch_size),
-                    ).fetchall()
-                    for doc, body, scope, kind, tokens, partition, category in rows:
-                        if (tokens, partition, category) != (
-                            " ".join(terms(body, singles=True)),
-                            scope,
-                            kind,
-                        ):
-                            _index(conn, label, doc, body, fts=True)
-                else:
-                    rows = conn.execute(
-                        f"SELECT id,text FROM {source} WHERE id>? ORDER BY id LIMIT ?",
-                        (last, batch_size),
-                    ).fetchall()
-                    for doc, body in rows:
-                        _index(conn, label, doc, body, fts=False)
-                return len(rows), rows[-1][0] if rows else last
-
-            size, last = await db.write(step)
-            total += size
-            if size < batch_size:
-                break
-            await asyncio.sleep(0)
-        if db.fts:
-            # Rebuild postings once per table, without a secure-delete rewrite
-            # of the same posting list for each unchanged source record.
-            await db.write(
-                lambda conn, table=table: (
-                    conn.execute(
-                        f"INSERT INTO {table}({table}) VALUES('rebuild')"
-                    ).rowcount
-                )
-            )
     return total
 
 
@@ -300,25 +268,21 @@ async def check_indexes(db: Database) -> dict[str, int]:
 
     def check(conn: sqlite3.Connection) -> dict[str, int]:
         result: dict[str, int] = {}
-        for label, source in _SOURCES:
-            table = f"recall_{label}_{'fts' if db.fts else 'terms'}"
-            column = "rowid" if db.fts else "doc"
-            result[f"{label}_missing"] = conn.execute(
-                f"SELECT count(*) FROM {source} s WHERE NOT EXISTS "
-                f"(SELECT 1 FROM {table} t WHERE t.{column}=s.id)"
+        table = f"recall_memory_{'fts' if db.fts else 'terms'}"
+        column = "rowid" if db.fts else "doc"
+        result["memory_missing"] = conn.execute(
+            f"SELECT count(*) FROM memories s WHERE NOT EXISTS "
+            f"(SELECT 1 FROM {table} t WHERE t.{column}=s.id)"
+        ).fetchone()[0]
+        result["memory_orphans"] = conn.execute(
+            f"SELECT count(DISTINCT t.{column}) FROM {table} t WHERE NOT EXISTS "
+            f"(SELECT 1 FROM memories s WHERE s.id=t.{column})"
+        ).fetchone()[0]
+        if db.fts:
+            result["memory_stale"] = conn.execute(
+                f"SELECT count(*) FROM memories s JOIN {table} t ON t.rowid=s.id "
+                f"WHERE t.partition IS NOT s.audience OR t.category IS NOT s.kind"
             ).fetchone()[0]
-            result[f"{label}_orphans"] = conn.execute(
-                f"SELECT count(DISTINCT t.{column}) FROM {table} t WHERE NOT EXISTS "
-                f"(SELECT 1 FROM {source} s WHERE s.id=t.{column})"
-            ).fetchone()[0]
-            if db.fts:
-                owner, kind = (
-                    ("audience", "kind") if label == "memory" else ("owner_id", "role")
-                )
-                result[f"{label}_stale"] = conn.execute(
-                    f"SELECT count(*) FROM {source} s JOIN {table} t ON t.rowid=s.id "
-                    f"WHERE t.partition IS NOT s.{owner} OR t.category IS NOT s.{kind}"
-                ).fetchone()[0]
         target, total = conn.execute(
             "SELECT target,total FROM recall_state WHERE slot=1"
         ).fetchone()

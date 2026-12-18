@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 import time
 from collections.abc import Mapping
+from itertools import batched, islice
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ..access import digest
@@ -36,10 +37,11 @@ def _generation(model: str, dimension: int) -> str:
     return digest(model, dimension, "text", "l2-f32le", "gaussian-lsh-8x12-v1")
 
 
-def _prepare(conn: sqlite3.Connection, model: str) -> int:
-    """Create a shadow index. Existing vectors remain searchable until promotion."""
+def _prepare(conn: sqlite3.Connection, model: str, dimension: int = 0) -> int:
+    """Create a shadow index and immediately fence off incompatible old vectors."""
     generation = conn.execute(
-        "INSERT INTO recall_generation(model) VALUES(?) RETURNING id", (model,)
+        "INSERT INTO recall_generation(model,dimension,fingerprint) VALUES(?,?,?) RETURNING id",
+        (model, dimension, _generation(model, dimension) if dimension else ""),
     ).fetchone()[0]
     conn.execute(
         "UPDATE recall_state SET target=?,total=(SELECT count(*) FROM memories),"
@@ -82,7 +84,7 @@ def _retire(conn: sqlite3.Connection) -> None:
 
 
 class VectorIndex:
-    """One background writer with generation guards and no detached workers."""
+    """A bounded encoding pool feeds one generation-checked SQLite writer."""
 
     def __init__(
         self, db: Database, provider: Models, config: Mapping[str, Any]
@@ -90,6 +92,10 @@ class VectorIndex:
         self.db = db
         self.provider = provider
         self._batch = int(config.get("vector_batch", 16))
+        self._parallel = min(
+            int(config.get("vector_concurrency", 1)),
+            max(1, int(config.get("model_concurrency", 2)) - 1),
+        )
         self._capacity = int(config.get("storage_mb", 2048)) * 1024 * 1024
         self._lock = asyncio.Lock()
         size = int(config.get("cache_size", 256))
@@ -97,14 +103,14 @@ class VectorIndex:
         self.documents = Cache(size, ttl)
         self.queries = Cache(size, ttl)
         self.results = Cache(size, ttl)
-        self._dimension_change = ""
+        self._dimension_change = ("", 0)
 
     def clear(self) -> None:
         """Invalidate embedding and candidate caches on policy or configuration changes."""
         self.documents.clear()
         self.queries.clear()
         self.results.clear()
-        self._dimension_change = ""
+        self._dimension_change = ("", 0)
 
     def model(self) -> str:
         """Return an opaque deployment signature, or an empty string when disabled."""
@@ -120,7 +126,7 @@ class VectorIndex:
         model = self.model()
         info = await self.db.read(_head)
         current = bool(
-            model and info["model"] == model and self._dimension_change != model
+            model and info["model"] == model and self._dimension_change[0] != model
         )
         indexed = info["indexed"] if current else 0
         total = info["total"]
@@ -154,15 +160,19 @@ class VectorIndex:
         return await self.status()
 
     async def index_batch(self) -> dict[str, Any]:
-        """Advance one durable batch and back off automatically after provider errors."""
+        """Process at most the configured number of batches, leaving failures pending."""
         async with self._lock:
             model = self.model()
             if not model:
                 return await self.status()
             head = await self.db.read(_head)
-            if head["model"] != model or self._dimension_change == model:
+            changed, dimension = self._dimension_change
+            if head["model"] != model or changed == model:
+                await self.db.write(
+                    lambda c: _prepare(c, model, dimension if changed == model else 0),
+                    changed=False,
+                )
                 self.clear()
-                await self.db.write(lambda c: _prepare(c, model), changed=False)
                 head = await self.db.read(_head)
             if head["retry_at"] > time.time():
                 return await self.status()
@@ -174,14 +184,11 @@ class VectorIndex:
                         "SELECT m.id,m.uid,m.text,m.persona_id,m.audience "
                         "FROM recall_pending p CROSS JOIN memories m ON p.memory_id=m.id "
                         "ORDER BY p.memory_id LIMIT ?",
-                        (self._batch,),
+                        (self._batch * self._parallel,),
                     )
                 ]
             )
             if rows:
-                rows = [
-                    row for row in rows if row["persona_id"] == rows[0]["persona_id"]
-                ]
                 await self._embed_rows(model, head, rows)
             elif (
                 head["active"] != head["target"]
@@ -201,52 +208,111 @@ class VectorIndex:
         version = self.db.version
         gen = head["target"]
         keys = [
-            (version, gen, model, row["audience"], digest(row["text"])) for row in rows
+            (version, gen, model, r["persona_id"], r["audience"], digest(r["text"]))
+            for r in rows
         ]
-        found = {key: self.documents.get(key) for key in keys}
-        new = {
-            key: row["text"]
-            for key, row in zip(keys, rows, strict=True)
-            if found[key] is None
-        }
-        try:
-            if new:
-                values = await self.provider.embed(
-                    list(new.values()), query=False, persona_id=rows[0]["persona_id"]
-                )
-                packed = await self.db.read(lambda _: normalize_batch(values, len(new)))
-                found.update(zip(new, packed, strict=True))
-            vectors = [found[key] for key in keys]
-            if len({len(v) for v in vectors}) != 1:
-                self.documents.clear()
-                raise ValueError("Mixed embedding dimensions")
-            codes = await self.db.read(lambda _: buckets(vectors))
-        except Exception as exc:
-            error = (
-                "向量维度或数值无效，已安排重试"
-                if isinstance(exc, (ValueError, TypeError, OverflowError))
-                else "向量服务暂不可用，已安排重试"
+        found: dict[tuple, bytes] = {}
+        pending: dict[str, dict[tuple, str]] = {}
+        for key, row in zip(keys, rows, strict=True):
+            if cached := self.documents.get(key):
+                found[key] = cached
+            else:
+                pending.setdefault(row["persona_id"], {})[key] = row["text"]
+
+        async def encode(persona: str, batch: tuple[tuple, ...]) -> dict[tuple, bytes]:
+            values = await self.provider.embed(
+                [pending[persona][key] for key in batch],
+                query=False,
+                persona_id=persona,
             )
-            retry_at = time.time() + min(1800, 5 * 2 ** min(10, head["failures"]))
-            await self.db.write(
-                lambda c: (
-                    c.execute(
-                        "UPDATE recall_generation SET error=?, failures=failures+1, "
-                        "retry_at=? WHERE id=?",
-                        (error, retry_at, gen),
-                    ).rowcount
-                ),
-                changed=False,
-            )
-            return
+            packed = await self.db.read(lambda _: normalize_batch(values, len(batch)))
+            return dict(zip(batch, packed, strict=True))
+
+        # Never queue a task per memory. Cancellation joins every child, and
+        # a failed request cannot discard the other batches' completed work.
+        batches = (
+            (persona, batch)
+            for persona, requests in pending.items()
+            for batch in batched(requests, self._batch)
+        )
+        results = await asyncio.gather(
+            *(
+                encode(persona, batch)
+                for persona, batch in islice(batches, self._parallel)
+            ),
+            return_exceptions=True,
+        )
         if epoch != self.documents.epoch or model != self.model():
             return
-        if version == self.db.version:
-            for key in new:
-                self.documents.put(key, found[key])
-        await self.db.write(
-            lambda c: self._commit(c, gen, model, rows, vectors, codes), changed=False
-        )
+        fresh: dict[tuple, bytes] = {}
+        problem: Exception | None = None
+        for result in results:
+            if isinstance(result, Exception):
+                problem = result
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                fresh.update(result)
+        dimensions = {len(vector) // 4 for vector in fresh.values()}
+        # Conflicting sizes in the same round are not a reliable model change.
+        # Discard the round and retry after backoff instead of flipping indexes.
+        if len(dimensions) > 1:
+            problem = ValueError("Inconsistent embedding dimensions")
+            fresh.clear()
+            found.clear()
+        elif dimensions and head["dimension"] and head["dimension"] not in dimensions:
+            found.clear()
+            # A second change during a rebuild may be a rolling deployment.
+            # Back off once before discarding progress on the current shadow.
+            if head["target"] != head["active"] and not head["failures"]:
+                problem = ValueError("Embedding dimension changed during rebuild")
+                fresh.clear()
+        found.update(fresh)
+        accepted = [
+            (row, found[key])
+            for row, key in zip(rows, keys, strict=True)
+            if key in found
+        ]
+        vectors = [data for _, data in accepted]
+        try:
+            codes = await self.db.read(lambda _: buckets(vectors)) if vectors else []
+        except Exception as exc:
+            problem = exc
+            accepted = []
+            codes = []
+        if epoch != self.documents.epoch or model != self.model():
+            return
+        if accepted:
+            if head["dimension"] not in (0, len(vectors[0]) // 4):
+                self.clear()
+            elif version == self.db.version:
+                for key, vector in fresh.items():
+                    self.documents.put(key, vector)
+        error = ""
+        if problem:
+            error = (
+                "向量维度或数值无效，已安排重试"
+                if isinstance(problem, (ValueError, TypeError, OverflowError))
+                else "向量服务暂不可用，已安排重试"
+            )
+
+        def save(conn: sqlite3.Connection) -> None:
+            if _head(conn)["target"] != gen:
+                return
+            if accepted:
+                self._commit(
+                    conn, gen, model, [row for row, _ in accepted], vectors, codes
+                )
+            if error:
+                retry_at = time.time() + min(1800, 5 * 2 ** min(10, head["failures"]))
+                conn.execute(
+                    "UPDATE recall_generation SET error=?,failures=?,retry_at=? "
+                    "WHERE id=(SELECT target FROM recall_state WHERE slot=1) "
+                    "AND model=? AND retry_at<=? AND EXISTS(SELECT 1 FROM recall_pending)",
+                    (error, head["failures"] + 1, retry_at, model, time.time()),
+                )
+
+        await self.db.write(save, changed=False)
 
     def _commit(
         self,
@@ -262,8 +328,9 @@ class VectorIndex:
             return
         size = len(vectors[0]) // 4 if vectors else current["dimension"]
         if current["dimension"] not in {0, size}:
-            _prepare(conn, model)
-            return
+            # Keep this first verified batch. The new generation, pending
+            # rows and first vectors are published in one transaction.
+            generation = _prepare(conn, model, size)
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         pages = conn.execute("PRAGMA page_count").fetchone()[0]
         free = conn.execute("PRAGMA freelist_count").fetchone()[0]
@@ -323,12 +390,12 @@ class VectorIndex:
     async def related(self, memory_id: int, limit: int) -> list[tuple[int, float]]:
         """Find maintenance candidates within exactly one owner and audience."""
         model = self.model()
-        if not model or model == self._dimension_change:
+        if not model or model == self._dimension_change[0]:
             return []
 
         def lookup(conn: sqlite3.Connection) -> list[tuple[int, float]]:
             row = conn.execute(
-                "SELECT m.owner_id,m.audience,v.vector,g.id,g.dimension,g.fingerprint "
+                "SELECT m.owner_id,m.audience,m.group_id,m.source_session_id,m.persona_id,v.vector,g.id,g.dimension,g.fingerprint "
                 "FROM recall_state s JOIN recall_generation g ON s.active=g.id "
                 "JOIN recall_generation t ON s.target=t.id "
                 "JOIN recall_vectors v ON v.generation=g.id "
@@ -340,10 +407,19 @@ class VectorIndex:
             if not row or row["fingerprint"] != _generation(model, row["dimension"]):
                 return []
             where = (
-                "m.owner_id=? AND m.audience=? AND m.id<>? "
+                "m.owner_id=? AND m.audience=? AND m.group_id=? AND m.source_session_id=? AND m.persona_id=? AND m.id<>? "
                 "AND m.state IN ('active','fading','dormant') "
                 "AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?)",
-                [row["owner_id"], row["audience"], memory_id, time.time(), time.time()],
+                [
+                    row["owner_id"],
+                    row["audience"],
+                    row["group_id"],
+                    row["source_session_id"],
+                    row["persona_id"],
+                    memory_id,
+                    time.time(),
+                    time.time(),
+                ],
             )
             if len(row["vector"]) != row["dimension"] * 4:
                 return []
@@ -364,7 +440,7 @@ class VectorIndex:
     ) -> list[tuple[int, float]]:
         """Query only a fully promoted, fingerprint-matched index."""
         model = self.model()
-        if not model or model == self._dimension_change:
+        if not model or model == self._dimension_change[0]:
             raise RuntimeError("Embedding unavailable")
         meta = await self.db.read(
             lambda c: c.execute(
@@ -395,8 +471,15 @@ class VectorIndex:
             result = await self.db.read(lambda _: normalize_batch(values, 1)[0])
             if len(result) != 4 * meta["dimension"]:
                 # Repeated foreground queries must not restart a shadow rebuild.
-                if not lab and meta["target"] == meta["id"]:
-                    self._dimension_change = model
+                if (
+                    not lab
+                    and access.valid
+                    and epoch == self.queries.epoch
+                    and model == self.model()
+                    and meta["target"] == meta["id"]
+                ):
+                    self.clear()
+                    self._dimension_change = (model, len(result) // 4)
                 raise ValueError("Embedding dimension changed")
             return result
 

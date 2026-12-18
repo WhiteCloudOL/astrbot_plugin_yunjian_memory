@@ -175,7 +175,7 @@ async function exportRows() {
         <p v-if="omitted" class="notice warning">
           已排除 {{ omitted }} 条非当前或缺少状态的记录，以免覆盖现有偏好
         </p>
-        <p v-if="picked.some((m) => !['persona_user', 'session'].includes(m.scope))" class="notice warning">
+        <p v-if="picked.some((m) => m.scope !== 'session' || m.group_id)" class="notice warning">
           含共享范围的记忆，可能被其他人格或用户读取，请仔细核对
         </p>
         <h3>导入预览 · {{ picked.length }} 条</h3>
@@ -193,7 +193,7 @@ async function exportRows() {
     </template>
     <template v-else>
       <p class="notice warning">
-        <Info />导出文件含记忆原文与身份，请妥善保管。大文件需按每批 100 条、1 MiB 以内拆分后再导入
+        <Info />导出文件含记忆正文与身份，请妥善保管。大文件需按每批 100 条、1 MiB 以内拆分后再导入
       </p>
       <label class="field"
         >导出范围<Choice

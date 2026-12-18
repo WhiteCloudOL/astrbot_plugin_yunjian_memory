@@ -184,7 +184,7 @@ class YunJianMemory(Star):
         exclude_seen: bool = False,
         other_sessions: bool = False,
     ) -> str | None:
-        """按需跨窗口检索授权记忆摘要。问“还记得我吗”可只选当前发言者，不猜姓名
+        """按需检索授权记忆摘要。问“还记得我吗”可只选当前发言者，不猜姓名
 
         Args:
             query(string): 简短主题，浏览当前发言者或其他会话时可留空
@@ -192,7 +192,7 @@ class YunJianMemory(Star):
             start(string): 事件起点，含。ISO 日期或时间，可留空
             end(string): 事件终点，不含。ISO 日期或时间，可留空
             exclude_seen(boolean): 续查时排除本轮已看过的条目
-            other_sessions(boolean): 仅查同一人格下本人其他对话窗口，保留原群聊与私聊边界
+            other_sessions(boolean): 仅查同人格下其他群聊或私聊共享的记忆，同一会话新开的对话仍属于当前会话
         """
         return await self._call(
             event,
@@ -231,14 +231,3 @@ class YunJianMemory(Star):
             content(string): 指令中的新内容原文
         """
         return await self._call(event, "update", content, reference)
-
-    @filter.llm_tool(name="yunjian_read_memory_evidence")
-    async def read_memory_evidence(
-        self, event: AstrMessageEvent, reference: str
-    ) -> str | None:
-        """用户要求原话时，读取本人私聊记忆的有限证据
-
-        Args:
-            reference(string): 本轮检索已返回的记录编号
-        """
-        return await self._call(event, "evidence", "", reference)

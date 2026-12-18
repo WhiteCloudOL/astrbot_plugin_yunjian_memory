@@ -83,13 +83,15 @@ async def test_raw_wording_follows_exact_grants_after_rescope_and_erasure(
             "a",
             "石桥照片只给青竹看，取景在清晨。",
             who=owner,
+            scope="user",
             claim="清晨拍了石桥照片。",
         )
     )
     query = "还记得石桥照片的原话吗？"
     original = await engine.search(across, query, now=NOW)
     assert "石桥" in original["text"]
-    assert ("青竹" in json.dumps(original, ensure_ascii=False)) == (not group)
+    assert "青竹" not in json.dumps(original, ensure_ascii=False)
+    assert not original["paths"].get("原文")
     assert not (await engine.search(guest, query, now=NOW))["paths"]
     await db.write(lambda c: rescope(c, checked(c, across, key), scope, DEFAULTS))
     for _ in range(2):
@@ -98,9 +100,7 @@ async def test_raw_wording_follows_exact_grants_after_rescope_and_erasure(
         assert "青竹" not in json.dumps(result, ensure_ascii=False)
         assert not result["paths"].get("原文")
     assert any(result["cache"].values())
-    await db.write(
-        lambda c: rescope(c, checked(c, across, key), "persona_user", DEFAULTS)
-    )
+    await db.write(lambda c: rescope(c, checked(c, across, key), "user", DEFAULTS))
     assert not (await engine.search(guest, query, now=NOW, lab=True))["text"]
     assert (await engine.search(across, query, now=NOW))["text"] == original["text"]
     await db.write(lambda c: erase(c, [key]))
@@ -351,7 +351,11 @@ async def test_rerank_rechecks_permission_between_model_and_delivery(db):
     await db.write(lambda c: save(c, "b", "石桥写真采用了红色滤镜。"))
     await db.write(
         lambda c: save(
-            c, "c", "石桥写真采用了保密滤镜。", who=replace(ME, user_id="bob")
+            c,
+            "c",
+            "石桥写真采用了保密滤镜。",
+            who=replace(ME, user_id="bob"),
+            scope="user",
         )
     )
     review.resume.clear()
@@ -440,7 +444,7 @@ async def test_inverted_index_repair_handles_missing_and_deleted_rows(db, fts):
     table = "recall_memory_fts" if db.fts else "recall_memory_terms"
     await db.write(lambda c: c.execute(f"DELETE FROM {table}").rowcount)
     assert (await check_indexes(db))["memory_missing"] == 1
-    assert await rebuild_text(db, batch_size=1) == 2
+    assert await rebuild_text(db, batch_size=1) == 1
     assert not any((await check_indexes(db)).values())
     restored = await engine.search(OWN, query, mode="keyword", now=NOW)
     assert restored["paths"]["全文"][0]["id"] == mid
@@ -486,6 +490,29 @@ async def test_named_subjects_cannot_be_answered_by_the_wrong_person_or_object(d
     affirmative = await engine.search(OWN, "我最喜欢喝什么？", mode="deep", now=NOW)
     assert "椰汁" in affirmative["text"]
     assert not review.prompts
+
+
+async def test_same_second_profiles_prefer_the_active_session_without_rewriting(db):
+    """Host timestamps have second precision even for independent sessions."""
+    group = replace(ME, group_id="garden", source_session_id="room")
+    for who, city in ((ME, "杭州"), (group, "成都")):
+        await db.write(
+            lambda c, who=who, city=city: save(
+                c,
+                city,
+                "我住在" + city,
+                who=who,
+                kind="profile",
+                attribute="profile.city",
+                value=city,
+            )
+        )
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    for who, city, other in ((ME, "杭州", "成都"), (group, "成都", "杭州")):
+        result = await engine.search(
+            Access(who, DEFAULTS), "我住在哪里？", mode="keyword", now=NOW
+        )
+        assert city in result["text"] and other not in result["text"]
 
 
 async def test_other_members_public_profiles_do_not_override_the_speaker(db):
@@ -541,7 +568,12 @@ async def test_speaker_browse_and_continuation_share_event_bounds_not_display_na
     )
     await db.write(
         lambda c: save(
-            c, "4", "另一个群的山茶花。", who=replace(ME, group_id="another")
+            c,
+            "4",
+            "另一个群的山茶花。",
+            who=replace(
+                ME, group_id="another", user_id="another", source_session_id="room"
+            ),
         )
     )
     result = await engine.search(OWN, "你还记得我吗？", now=NOW)
@@ -616,14 +648,17 @@ async def test_other_sessions_is_an_additional_filter_on_authenticated_private_g
         return {row["id"] for row in result["candidates"]}
 
     assert local in await ids(other=False)
-    assert await ids() == {earlier, earlier2}
+    assert earlier in await ids(other=False)
+    assert await ids() == {earlier2}
     assert await ids(excluded=(earlier,)) == {earlier2}
     assert local in await ids(other=False)
-    assert await ids(
-        policy={**opts, "isolated_sessions": [foreign.source_session_id]}
-    ) == {earlier}
+    assert (
+        await ids(policy={**opts, "isolated_sessions": [foreign.source_session_id]})
+        == set()
+    )
     assert not await ids(policy={**opts, "isolated_sessions": [ME.source_session_id]})
-    assert not await ids(replace(ME, conversation_id=""))
+    assert await ids(replace(ME, conversation_id="")) == {earlier2}
+    assert not await ids(replace(ME, source_session_id=""))
     assert not await ids(replace(ME, user_id="bob"))
 
 
@@ -643,7 +678,7 @@ async def test_repeated_fact_removes_only_itself_and_keeps_deliberate_verificati
         OWN, "核实原话：石桥照片用了青色滤镜，对不对？", now=NOW, omit_echo=True
     )
     assert one in {r["id"] for r in verification["selected"]}
-    assert "凌晨" in verification["text"]
+    assert "青色滤镜" in verification["text"] and "凌晨" not in repr(verification)
     abstract = await engine.search(
         OWN, "石桥照片的原话", now=NOW, explicit=True, summaries_only=True
     )

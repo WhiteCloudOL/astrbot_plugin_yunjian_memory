@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 from .access import Access, Identity, digest, visibility
 from .origin import HostTurn
-from .recall.schema import index_evidence, index_memory
+from .recall.schema import index_memory
 from .write import (
     KINDS,
     Draft,
@@ -66,7 +66,6 @@ def source(
     provider: str = "",
     processed: bool = False,
     zone: str = "",
-    capture_scope: str = "",
     link: HostTurn | None = None,
 ) -> Message | None:
     """Persist a sanitized fragment once, even across redelivery or deletion.
@@ -80,7 +79,6 @@ def source(
         role: Trusted source label.
         reply_to: Optional referenced platform message ID.
         provider: Resolved provider instance at capture time.
-        capture_scope: Private scope frozen when entering the durable queue.
         zone: AstrBot calendar zone at admission, if available.
         processed: Whether this is an immediate manual record.
         link: Verified WebChat user history row for this source, if available.
@@ -119,10 +117,9 @@ def source(
             "sender": unquote(who.bot_id.partition("@")[0])
             if role == "assistant"
             else who.user_id,
-            "text": text,
+            "text": "" if processed else text,
             "at": at,
             "timezone": zone,
-            "capture_scope": capture_scope,
             "role": role,
             "reply_to": reply_to[:256],
             "provider": provider[:256],
@@ -134,19 +131,14 @@ def source(
             "INSERT INTO turn_links VALUES (?,?,?)",
             (uid, link.history_id, link.origin_hash),
         )
-    index_evidence(conn, ref, text)
     if role == "assistant":
-        return Message(
-            ref, text, at, role, reply_to, provider, message_id, zone, capture_scope
-        )
+        return Message(ref, text, at, role, reply_to, provider, message_id, zone)
     conn.execute(
         "INSERT INTO activity_days VALUES(?,?,?,1,?) "
         "ON CONFLICT(owner_id,persona_id,day) DO UPDATE SET count=count+1,last_at=max(last_at,excluded.last_at)",
         (who.owner, who.persona_id, date.fromtimestamp(at).isoformat(), at),
     )
-    return Message(
-        ref, text, at, role, reply_to, provider, message_id, zone, capture_scope
-    )
+    return Message(ref, text, at, role, reply_to, provider, message_id, zone)
 
 
 def present(row: Mapping[str, Any], config: Config, now: float | None = None) -> Row:
@@ -225,19 +217,10 @@ def _candidates(
     who: Identity,
     audience: str,
     draft: Draft,
-    config: Config,
     key: str,
 ) -> list[Row]:
-    vals = (audience, who.owner, who.persona_id)
-    excluded = (
-        config["isolated_sessions"]
-        if who.source_session_id not in config["isolated_sessions"]
-        else []
-    )
-    guard = "persona_id=?"
-    if excluded:
-        guard += f" AND source_session_id NOT IN ({','.join('?' for _ in excluded)})"
-    vals = (*vals, *excluded)
+    vals = (audience, who.owner, who.persona_id, who.group_id, who.source_session_id)
+    guard = "persona_id=? AND group_id=? AND source_session_id=?"
     rows = conn.execute(
         f"SELECT * FROM memories WHERE audience=? AND owner_id=? AND {guard} AND dedup_key=? AND {LIVE} "
         "ORDER BY valid_from DESC,id DESC LIMIT 4",
@@ -294,7 +277,7 @@ def remember(
         The surviving record ID, including when an exact duplicate is folded.
     """
     now = time.time() if now is None else now
-    scope = scope or str(config["default_scope"])
+    scope = scope or "default"
     if who.source_session_id in config["isolated_sessions"]:
         scope = "session"
     audience = who.audience(scope)
@@ -306,15 +289,28 @@ def remember(
         or draft.plan_status not in PLAN_STATES
     ):
         raise ValueError("正文不安全、过长或记忆类型无效")
-    if not draft.evidence_ids:
+    if draft.window_ids and (
+        source_kind != "window"
+        or draft.evidence_ids
+        or previous
+        or draft.pinned
+        or not draft.model_reviewed
+        or draft.attribute
+        or draft.value
+        or draft.entities
+        or draft.plan_status
+        or draft.kind not in {"episode", "summary"}
+        or draft.subject not in {"context", "reported", "assistant", "dialogue"}
+    ):
+        raise ValueError("窗口概述不能覆盖个人资料或指定引用")
+    origin = draft.origin_ids
+    if not origin or (source_kind == "window") != bool(draft.window_ids):
         raise ValueError("缺少来源证据")
     refs = conn.execute(
-        f"SELECT id,uid,thread,at,role,timezone FROM evidence WHERE id IN ({','.join('?' for _ in draft.evidence_ids)})",
-        draft.evidence_ids,
+        f"SELECT id,uid,thread,at,role,timezone FROM evidence WHERE id IN ({','.join('?' for _ in origin)})",
+        origin,
     ).fetchall()
-    if len(refs) != len(set(draft.evidence_ids)) or any(
-        r["thread"] != who.thread for r in refs
-    ):
+    if len(refs) != len(set(origin)) or any(r["thread"] != who.thread for r in refs):
         raise ValueError("来源证据已失效")
     zones = {r["timezone"] for r in refs}
     if len(zones) != 1:
@@ -326,7 +322,7 @@ def remember(
     event_at = draft.event_at if draft.event_at is not None else effective
     draft = replace(draft, text=text, valid_from=effective, event_at=event_at)
     key = dedup_key(draft, zone=zone)
-    turn = turn or digest(who.thread, sorted(draft.evidence_ids))
+    turn = turn or digest(who.thread, sorted(origin))
     obsolete, duplicate, related = [], None, []
     end = draft.valid_to
     historic = False
@@ -335,7 +331,10 @@ def remember(
         prior = Identity.from_row(previous)
         if (
             prior.principal != who.principal
-            or (previous["scope"] == "session" and prior != who)
+            or (
+                previous["scope"] == "session"
+                and prior.source_session_id != who.source_session_id
+            )
             or previous["state"] in {"superseded", "expired"}
         ):
             raise ValueError("历史版本不可修改")
@@ -343,7 +342,11 @@ def remember(
             raise ValueError("不能用旧消息修改新版本")
         obsolete.append(previous)
     else:
-        for old in _candidates(conn, who, audience, draft, config, key):
+        for old in _candidates(conn, who, audience, draft, key):
+            if (old["source"] == "window") != bool(draft.window_ids):
+                # A general synopsis cannot reinforce a verified statement,
+                # inherit its quotations or make it dependent on this window.
+                continue
             if (old["source"] == "image") != (source_kind == "image"):
                 continue
             decision = decide(draft, old, zone=zone, candidate_key=key)
@@ -402,7 +405,7 @@ def remember(
                 "uid": uid,
                 "family": family or uid,
                 "scope": scope,
-                "visibility": visibility(scope),
+                "visibility": visibility(scope, who.group_id),
                 "audience": audience,
                 "text": text,
                 "kind": draft.kind,
@@ -467,13 +470,20 @@ def remember(
     return mid
 
 
-def rescope(conn: sqlite3.Connection, row: Row, scope: str, config: Config) -> None:
+def rescope(
+    conn: sqlite3.Connection,
+    row: Row,
+    scope: str,
+    config: Config,
+    *,
+    restrict_history: bool = False,
+) -> None:
     """Revoke past grants without implicitly publishing earlier private versions."""
     who = Identity.from_row(row)
     if who.source_session_id in config["isolated_sessions"] and scope != "session":
         raise ValueError("强制隔离的会话不可共享")
     new = who.audience(scope)
-    if row["scope"] == scope:
+    if row["scope"] == scope and not restrict_history:
         return
     conn.execute(
         "INSERT OR REPLACE INTO erasures SELECT 'grant', uid||':'||audience, ? "
@@ -488,7 +498,7 @@ def rescope(conn: sqlite3.Connection, row: Row, scope: str, config: Config) -> N
         restricted = (
             "session"
             if (scope == "session" or version["scope"] == "session")
-            and (original.conversation_id and original.source_session_id)
+            and original.source_session_id
             else "persona_user"
         )
         conn.execute(
@@ -499,7 +509,13 @@ def rescope(conn: sqlite3.Connection, row: Row, scope: str, config: Config) -> N
     conn.execute(
         "UPDATE memories SET audience=?,scope=?,visibility=?,revision=revision+1,updated_at=? "
         "WHERE id=?",
-        (new, scope, visibility(scope), time.time(), row["id"]),
+        (
+            new,
+            scope,
+            "private" if restrict_history else visibility(scope, who.group_id),
+            time.time(),
+            row["id"],
+        ),
     )
 
 
@@ -548,6 +564,14 @@ def stage_erasure(
         "(SELECT family FROM memories WHERE kind='summary' AND id IN "
         "(SELECT memory_id FROM memory_evidence WHERE evidence_id IN fragments))"
     )
+    # A window synopsis has opaque dependencies only. Erasing any of its
+    # inputs invalidates it, but erasing it must not erase the entire chat.
+    if not replay:
+        conn.execute(
+            "INSERT OR IGNORE INTO wipe SELECT m.id FROM fragments f "
+            "JOIN evidence e ON e.id=f.id JOIN memory_sources s ON s.uid=e.uid "
+            "JOIN memories m ON m.id=s.memory_id WHERE m.source='window'"
+        )
     conn.execute(
         "INSERT OR IGNORE INTO wipe_profiles SELECT p.owner_id,p.persona_id FROM profiles p "
         "WHERE (p.owner_id,p.persona_id) IN "
@@ -630,7 +654,8 @@ def erase_staged(conn: sqlite3.Connection) -> int:
     conn.execute("DELETE FROM profiles WHERE (owner_id,persona_id) IN wipe_profiles")
     conn.execute(
         "INSERT OR IGNORE INTO erasures SELECT 'evidence',uid,? FROM memory_sources "
-        "WHERE memory_id IN wipe AND uid NOT LIKE 'legacy:%' "
+        "WHERE memory_id IN wipe "
+        "AND memory_id NOT IN (SELECT id FROM memories WHERE id IN wipe AND source='window') "
         "AND NOT EXISTS (SELECT 1 FROM memory_sources other WHERE other.uid=memory_sources.uid "
         "AND other.memory_id NOT IN wipe)",
         (now,),

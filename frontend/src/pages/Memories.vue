@@ -179,6 +179,17 @@ function runBatch() {
   if (!chosen.value.length || !action.value) return
   batch.value = { items: chosen.value, action: action.value }
 }
+watch(overview, (next, prev) => {
+  // A background write must not reset a selection or repeat a paid search.
+  if (!next || !prev || results.busy || applied.value.semantic || selected.value.length || transfer.value)
+    return
+  if (
+    next.total !== prev.total ||
+    next.recent[0]?.id !== prev.recent[0]?.id ||
+    next.recent[0]?.updated_at !== prev.recent[0]?.updated_at
+  )
+    void results.run(true)
+})
 watch(changed, () => {
   // Repeating a semantic query after an edit would silently start a paid call.
   if (applied.value.semantic) {

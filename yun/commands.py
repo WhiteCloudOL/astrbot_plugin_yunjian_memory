@@ -87,7 +87,7 @@ def _challenge(
         targets["evidence"] = [
             row[0]
             for row in conn.execute(
-                "SELECT uid FROM evidence WHERE owner_id=? AND persona_id=? AND instr(text,?)>0 LIMIT 501",
+                "SELECT uid FROM evidence WHERE owner_id=? AND persona_id=? AND instr(text,?)>0 AND processed=0 LIMIT 501",
                 args,
             )
         ]
@@ -96,11 +96,11 @@ def _challenge(
             return "匹配范围过大，请使用更精确的关键词"
         if not n and not e:
             return "没有找到你的相关记录"
-        description = f"将删除当前人格下匹配的 {n} 条记忆和 {e} 条原文及关联的历史版本"
-    elif action == "清空":
         description = (
-            "将清空你在当前机器人下所有人格、会话和群聊的个人记忆、原文、档案及身份绑定"
+            f"将删除当前人格下匹配的 {n} 条记忆和 {e} 条暂存消息及关联的历史版本"
         )
+    elif action == "清空":
+        description = "将清空你在当前机器人下所有人格、会话和群聊的个人记忆、暂存消息、档案及身份绑定"
     else:
         description = "重建全文和向量索引可能消耗模型额度"
     token = f"{secrets.randbelow(1000000):06d}"

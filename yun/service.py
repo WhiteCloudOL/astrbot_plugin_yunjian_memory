@@ -83,7 +83,7 @@ class Memory:
             if self.ready:
                 return
             try:
-                await self.db.open()
+                await self.db.open(extract_retries=self.config["extract_retries"])
                 await self.ledger.load()
                 await self._load_personas()
             except BaseException:
@@ -211,7 +211,7 @@ class Memory:
             ):
                 raise ValueError("配置已变化，请刷新后重试")
             old = self.config
-            # These fields are read at admission and do not change existing grants.
+            # A retrieval change revokes readers without disturbing active extraction.
             live = {
                 key: updated[key]
                 for key in ("activity_log", "default_scope", "commands_enabled")
@@ -223,6 +223,8 @@ class Memory:
                 if not await self.native.save_config_async(nested(updated)):
                     raise ValueError("配置已被其他操作更新，请刷新")
                 if in_place:
+                    if old["default_scope"] != updated["default_scope"]:
+                        self.invalidate(cancel_intake=False)
                     old.update(live)
                     self.activity.level = updated["activity_log"]
                 else:
@@ -429,7 +431,6 @@ class Memory:
         if not access.valid or not text or len(text) > 2000:
             raise ValueError("内容为空、过长、包含敏感信息或已暂停记忆")
         who = access.identity
-        scope = self.config["default_scope"]
         now = time.time() if at is None else at
         if not await self.ledger.current(link):
             raise ValueError("来源轮次已撤销")
@@ -448,9 +449,9 @@ class Memory:
                 existing = conn.execute(
                     "SELECT m.id FROM evidence e JOIN memory_evidence l ON e.id=l.evidence_id "
                     "JOIN memories m ON m.id=l.memory_id WHERE e.uid=? AND e.role='manual' "
-                    "AND e.text=? AND m.pinned=1 AND m.state NOT IN ('superseded','expired','archived') "
+                    "AND m.pinned=1 AND m.state NOT IN ('superseded','expired','archived') "
                     "AND m.text=? LIMIT 1",
-                    (digest(who.thread, link.key if link else key, "user"), text, text),
+                    (digest(who.thread, link.key if link else key, "user"), text),
                 ).fetchone()
                 if existing:
                     checked(conn, access, existing[0])
@@ -466,7 +467,8 @@ class Memory:
                 if (
                     prior["subject"] in {"assistant", "dialogue", "reported"}
                     or origin.principal != who.principal
-                    or prior["scope"] not in ("persona_user", "session")
+                    or prior["scope"]
+                    not in ("default", "persona_user", "session", "user")
                     or who.group_id
                     or prior["state"] in ("superseded", "expired")
                 ):
@@ -494,7 +496,7 @@ class Memory:
                 draft,
                 self.config,
                 source_kind="manual",
-                scope=prior["scope"] if prior else scope,
+                scope=prior["scope"] if prior else "default",
                 turn=digest(who.thread, message.id),
                 previous=prior,
                 now=now,

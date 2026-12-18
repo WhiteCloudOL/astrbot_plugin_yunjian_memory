@@ -56,7 +56,8 @@ async def probe(memory) -> None:
     config = {
         **memory.config,
         "model_timeout": seconds,
-        "daily_calls": 5,
+        "daily_calls": 6,
+        "extract_interval_ms": 100,
         "extract_provider": "synthetic",
         "embedding_provider": "synthetic",
         "rerank_provider": "synthetic",
@@ -82,6 +83,7 @@ async def probe(memory) -> None:
                 },
             )
         seen.append(payload["max_tokens"])
+        truncated = payload["max_tokens"] == 1700
         return httpx.Response(
             200,
             json={
@@ -91,9 +93,13 @@ async def probe(memory) -> None:
                 "created": 1,
                 "choices": [
                     {
-                        "message": {"role": "assistant", "content": "{}"},
+                        "message": {
+                            "role": "assistant",
+                            "content": None if truncated else "{}",
+                            "reasoning_content": "pending" if truncated else None,
+                        },
                         "index": 0,
-                        "finish_reason": "stop",
+                        "finish_reason": "length" if truncated else "stop",
                     }
                 ],
                 "usage": {
@@ -139,8 +145,17 @@ async def probe(memory) -> None:
             assert await service.rerank(
                 "test", ["a", "b"], persona_id="demo", lab=True
             ) == [0.3, 0.9]
-        assert seen == [2048, 768, "embedding", "embedding", "rank"], seen
+        assert seen == [8192, 768, "embedding", "embedding", "rank"], seen
         assert chat.provider_config["custom_extra_body"] == {"max_tokens": 9000}
+        chat.provider_config["custom_extra_body"] = {"max_tokens": 1700}
+        try:
+            await service.complete("test", persona_id="demo", lab=True)
+        except RuntimeError as exc:
+            assert type(exc).__name__ == "OutputTruncated"
+        else:
+            raise AssertionError("Accepted a truncated reasoning-only response")
+        assert seen[-1] == 1700
+        assert chat.provider_config["custom_extra_body"] == {"max_tokens": 1700}
         assert (
             ranker.client.timeout.total
             == chat.client.timeout

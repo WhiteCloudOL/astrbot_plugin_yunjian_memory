@@ -25,7 +25,7 @@ const destinations = computed(() => {
       label: v.instant_llm ? '即时 LLM' : '窗口 LLM',
       name: describe(chat, 'llm'),
       content:
-        ['发言者原话', v.capture_replies && '已发送的自身回复', v.image_captions && '已有图片描述']
+        ['当前消息', v.capture_replies && '已发送的自身回复', v.image_captions && '已有图片描述']
           .filter(Boolean)
           .join('、') + '。单条消息也可能在空闲后发送',
     })
@@ -39,13 +39,13 @@ const destinations = computed(() => {
     targets.push({
       label: '重排序',
       name: describe(String(v.rerank_provider), 'rerank'),
-      content: '问题和候选记忆，可能含授权原文',
+      content: '问题和候选记忆',
     })
   if (online && v.deep_llm && v.mode !== 'dense')
     targets.push({
       label: '深度校验',
       name: describe(String(v.deep_provider || chat), 'llm'),
-      content: '问题、候选记忆和授权原文片段',
+      content: '问题和候选记忆',
     })
   return targets
 })

@@ -53,9 +53,9 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             values["extract_limit"],
             values["idle_seconds"],
         ) == {
-            "light": (50, 6, 7200),
-            "balanced": (25, 8, 3600),
-            "deep": (10, 10, 1800),
+            "light": (100, 6, 7200),
+            "balanced": (50, 8, 3600),
+            "deep": (30, 10, 1800),
         }[name]
         assert not {
             "capture_sessions",
@@ -304,14 +304,17 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert [r["text"] for r in only] == ["名字是晨星"] and not only[0]["pinned"], (
             only
         )
-        assert (await read("SELECT reply_to FROM evidence WHERE text='我叫晨星'")) == [
-            {"reply_to": "foreign"}
-        ]
+        assert (
+            await read(
+                "SELECT reply_to FROM evidence WHERE reply_to='foreign' AND text='' AND processed=1"
+            )
+        ) == [{"reply_to": "foreign"}]
         answer = await chat(incoming("我叫什么名字？", group="A"))
         assert (
             answer.extra_user_content_parts
             and "晨星" in answer.extra_user_content_parts[-1].text
         )
+        await set_policy(default_scope="session")
         for other in (
             incoming("我叫什么名字？"),
             incoming("我叫什么名字？", group="B"),
@@ -320,6 +323,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             incoming("我叫什么名字？", group="A", user="other"),
         ):
             assert not (await chat(other)).extra_user_content_parts
+        await set_policy(default_scope="persona_user")
         for order, text in enumerate(
             ("我喜欢吃红豆", "我喜欢吃绿豆", "我喜欢吃黄豆", "我喜欢吃黑豆")
         ):
@@ -339,7 +343,15 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
                     incoming(text, group="A", key=item.message_obj.message_id)
                 )
             await drain()
-            assert len(await read("SELECT id FROM evidence WHERE text=?", text)) == 1
+            assert (
+                len(
+                    await read(
+                        "SELECT e.id FROM evidence e JOIN memory_evidence l ON l.evidence_id=e.id JOIN memories m ON m.id=l.memory_id WHERE e.text='' AND m.text=?",
+                        text.removeprefix("我"),
+                    )
+                )
+                == 1
+            )
             assert await read(
                 "SELECT reinforcements FROM memories WHERE text=?",
                 text.removeprefix("我"),
@@ -348,7 +360,8 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         await dispatch(uncertain)
         await drain()
         assert await read(
-            "SELECT processed FROM evidence WHERE text=?", uncertain.message_str
+            "SELECT processed FROM evidence WHERE text='' AND message_id=?",
+            uncertain.message_obj.message_id,
         ) == [{"processed": 1}]
         assert not await read(
             "SELECT id FROM memories WHERE text=?", uncertain.message_str
@@ -445,7 +458,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert await read(
             "SELECT role,text FROM evidence WHERE message_id=?",
             explicit.message_obj.message_id,
-        ) == [{"role": "manual", "text": "我喜欢喝普洱茶"}]
+        ) == [{"role": "manual", "text": ""}]
         cfg["wake_prefix"] = ["/"]
         for note, extra, keep in (
             ("不要记录这张图片", [], False),
@@ -464,8 +477,8 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         await set_policy(
             auto_capture=False,
             tool_search=True,
-            tool_calls=5,
-            tool_evidence=True,
+            tool_calls=3,
+            tool_update=True,
             max_tokens=2400,
             tool_tokens=1800,
             tool_ms=2000,
@@ -484,37 +497,30 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         notes = incoming("给我看看证据和原话")
         await chat(notes)
         speaker = await instance.search_memory(notes, current_speaker=True)
-        assert speaker and "星露" not in speaker
+        assert speaker and "荔枝" not in speaker
         refs = re.findall(r"\[(\d+)\]", speaker)
         assert 1 <= len(refs) <= 3, speaker
-        assert not await instance.read_memory_evidence(notes, "999999")
+        assert not hasattr(instance, "read_memory_evidence")
         continuation = await instance.search_memory(
             notes, current_speaker=True, exclude_seen=True
         )
         assert continuation and all(f"[{r}]" not in continuation for r in refs)
-        raw = await instance.read_memory_evidence(notes, refs[0])
-        assert raw and "历史原文" in raw
         outside = await instance.search_memory(
             notes, current_speaker=True, end="2000-01-01"
         )
         assert outside == "暂无可靠记忆"
         assert not await instance.search_memory(notes, "芒果")
-        assert (
-            sum(len(r.encode()) for r in (speaker, continuation, raw, outside)) <= 1800
-        )
+        assert sum(len(r.encode()) for r in (speaker, continuation, outside)) <= 1800
         private_event = incoming("你还记得我吗？")
         own = await chat(private_event)
         assert own.extra_user_content_parts
         first = await instance.search_memory(private_event, "芒果")
         assert first and "芒果" in first
         [ref] = re.findall(r"\[(\d+)\]", first)
-        assert not await instance.read_memory_evidence(private_event, ref)
         stranger = incoming("请给我看原话", user="other")
         await chat(stranger)
-        assert not await instance.read_memory_evidence(stranger, ref)
-        assert (
-            await instance.search_memory(stranger, "你还记得我吗？") == "暂无可靠记忆"
-        )
+        personal = await instance.search_memory(stranger, "你还记得我吗？")
+        assert personal and "荔枝" in personal and "芒果" not in personal, personal
         assert (
             await instance.search_memory(private_event, "芒果", other_sessions=True)
             == "暂无可靠记忆"
@@ -524,20 +530,22 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         )
         another = incoming("请给我看看另一个窗口说过的原话")
         await chat(another)
-        cross = await instance.search_memory(another, "芒果", other_sessions=True)
-        assert cross and "芒果" in cross and f"[{ref}]" in cross, cross
-        snippet = await instance.read_memory_evidence(another, ref)
-        assert snippet and "我喜欢吃芒果" in snippet
-        more = await instance.search_memory(
-            another, other_sessions=True, exclude_seen=True
-        )
-        assert more and "芒果" not in more and re.search(r"\[\d+\]", more), more
         assert (
-            await instance.search_memory(stranger, "芒果", other_sessions=True)
+            await instance.search_memory(another, "芒果", other_sessions=True)
+            == "暂无可靠记忆"
+        )
+        current = await instance.search_memory(another, "芒果")
+        assert current and "芒果" in current and f"[{ref}]" in current
+        cross = await instance.search_memory(stranger, "芒果", other_sessions=True)
+        assert cross and "芒果" in cross and "其他用户" in cross, cross
+        assert (
+            await instance.search_memory(
+                stranger, "芒果", other_sessions=True, current_speaker=True
+            )
             == "暂无可靠记忆"
         )
         print(
-            "Host tool can browse, continue and verify an authorized previous window: OK"
+            "Host UMO and speaker filters remain independent across conversations: OK"
         )
         # Simulate slow host authorization. Failures and no-result calls share the same budget.
         await set_policy(tool_ms=250)
@@ -610,6 +618,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
                     assert elapsed <= 400, elapsed
                     assert len(req.extra_user_content_parts) == 1
                     assert "杭州" in req.extra_user_content_parts[0].text
+                    assert "成都" not in req.extra_user_content_parts[0].text
                     states = {item["state"] for item in mem.activity.recent}
                     assert {
                         "online_wait",
@@ -639,7 +648,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             encoders.pop()
             await set_policy(auto_capture=True, chat_recall_ms=2000)
         print(
-            "Speaker tools, continuation, event bounds, evidence authorization and shared budgets: OK"
+            "Speaker tools, continuation, event bounds, access controls and shared budgets: OK"
         )
         await set_policy(
             auto_capture=True,

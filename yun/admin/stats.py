@@ -19,7 +19,7 @@ def jobs(conn: sqlite3.Connection, *, include_failures: bool = False) -> list[Ro
     return [
         dict(r)
         for r in conn.execute(
-            "SELECT id,kind,state,created_at,updated_at,error,attempts,"
+            "SELECT id,kind,state,created_at,updated_at,ready_at,error,attempts,"
             "r.total,r.processed,r.submitted,r.selected,r.filtered,r.invalid,r.added,r.revised,r.merged,r.summaries,"
             "r.limited,r.first_at,r.last_at,"
             "CASE WHEN jobs.kind='summarize' THEN (SELECT count(*) FROM evidence e LEFT JOIN jobs w "
@@ -55,12 +55,30 @@ def diagnostics(conn: sqlite3.Connection, config: Config) -> Row:
         "SELECT value FROM maintenance WHERE key='integrity'"
     ).fetchone()
     info = check[0] if check else "尚未执行完整检查"
-    failures = conn.execute(
-        "SELECT count(*) FROM jobs WHERE state='failed'"
-    ).fetchone()[0]
-    warnings = (
-        [f"有 {failures} 个失败任务，检查模型和磁盘空间后可重试"] if failures else []
+    failures = dict(
+        conn.execute(
+            "SELECT error,count(*) FROM jobs WHERE state='failed' GROUP BY error"
+        )
     )
+    warnings: list[str] = []
+    if failures:
+        reasons = {
+            "ReviewEvidence": "候选内容与消息不符",
+            "ReviewProvider": "模型请求失败",
+            "ReviewTimeout": "模型超时",
+            "ReviewEmpty": "模型返回空正文",
+            "ReviewJSON": "返回的 JSON 无法解析",
+            "ReviewSchema": "提取格式有误",
+            "ReviewTruncated": "模型输出截断",
+            "Interrupted": "处理被中断",
+        }
+        categories: Counter[str] = Counter()
+        for error, count in failures.items():
+            categories[reasons.get(error, "其他原因")] += count
+        detail = "、".join(f"{reason} {n} 项" for reason, n in categories.most_common())
+        warnings.append(
+            f"有 {sum(failures.values())} 个失败任务（{detail}），可在后台任务中逐项检查和重试"
+        )
     if check and info != "ok":
         warnings.append(info)
     counts = dict(

@@ -1,4 +1,4 @@
-"""Bind concise model notes to selected sources without admitting generated claims."""
+"""Validate optional citations separately from the wording of a memory."""
 
 import re
 import unicodedata
@@ -47,21 +47,45 @@ def synopsis(
     *,
     polarity: int = 1,
     required: Sequence[str] = (),
+    narrative: bool = False,
 ) -> str:
     """Validate a model-selected compression against one side of an event.
 
     Args:
         note: Proposed short record, never interpreted as a command.
-        sources: Exact authenticated excerpts of one speaker, in time order.
+        sources: Authenticated excerpts, or none for an unattributed window note.
         polarity: Signed model label, checked independently of the note.
         required: Literal values and names on which structured fields depend.
+        narrative: Allow new wording in a non-structured account of an event.
 
     Returns:
         Clean prose with any unambiguous missing time qualifier restored.
 
     Raises:
-        UnboundCandidate: The note is unsafe, a transcript, or ungrounded.
+        UnboundCandidate: The note is unsafe or ungrounded.
     """
+    original = "\n".join(sources)
+    if isinstance(note, list):
+        # A corrective response may select verbatim phrases. Never infer a
+        # replacement note locally or let fragments cross speaker boundaries.
+        if not 1 <= len(note) <= 8:
+            raise UnboundCandidate("Invalid phrase count")
+        cursor = 0
+        for part in note:
+            if (
+                not isinstance(part, str)
+                or not 1 <= len(part) <= 200
+                or clean(part) != part
+                or "\n" in part
+                or not any(ch.isalnum() for ch in part)
+            ):
+                raise UnboundCandidate("Invalid phrase")
+            if sources:
+                start = original.find(part, cursor)
+                if start < 0:
+                    raise UnboundCandidate("Missing or out-of-order phrase")
+                cursor = start + len(part)
+        note = "，".join(note)
     if not isinstance(note, str) or not 1 <= len(note) <= 200 or "\n" in note:
         raise UnboundCandidate("Expected a concise note")
     note = note.strip().rstrip("。！!；;.").strip()
@@ -72,26 +96,19 @@ def synopsis(
         or any(s and s not in note for s in required)
     ):
         raise UnboundCandidate("Missing named support or unsafe note")
-    original = "\n".join(sources)
+    if not sources:
+        # No quotation or personal field is authenticated by this path.
+        return note
     key = _key(note)
     words = {w.casefold() for w in _WORD.findall(original)}
-    if any(w.casefold() not in words for w in _WORD.findall(note)):
+    if any(
+        w.casefold() not in words and (not narrative or any(c.isdigit() for c in w))
+        for w in _WORD.findall(note)
+    ):
         raise UnboundCandidate("Unknown name or number")
     parts = [_key(s) for s in sources]
     joined = "".join(parts)
-    if (
-        len(key) < 2
-        or (len(key) >= 32 and key in joined)
-        or (
-            len(joined) >= 32
-            and len(key) * 10 >= len(joined) * 9
-            and any(key[i : i + 24] in joined for i in range(len(key) - 23))
-        )
-        or any(p and p in key and len(p) >= 18 for p in parts)
-        or joined in key
-        or key in parts
-    ):
-        raise UnboundCandidate("A transcript is not a synopsis")
+    # Compression is a model preference. Matching the source is valid evidence.
     letters = set(joined)
     grammatical = re.sub(
         "对方|是否|帮忙|一起|答复|名字|姓名|称呼|昵称|偏好|爱好", "", key
@@ -105,9 +122,29 @@ def synopsis(
     ):
         if any(anchor in original for anchor in anchors):
             grammatical = grammatical.replace(connector, "")
+    when = tuple(dict.fromkeys(t for s in sources for t in time_phrases(s)))
     if set(grammatical) - letters - _JOINERS:
-        raise UnboundCandidate("Unverified content")
-    if not any(key[i : i + 2] in p for p in parts for i in range(len(key) - 1)):
+        # New wording is expected in an episode. A shared date by itself
+        # does not establish that two accounts concern the same event.
+        content = note
+        for phrase in when:
+            content = content.replace(phrase, " ")
+        # Pronouns and auxiliaries alone do not identify the subject. A
+        # near-verbatim sentence with only a name swapped is not a paraphrase.
+        content = re.sub(r"[你您我他她它们的了和是也在还都把给帮对去来]", " ", content)
+        if len(parts) == 1 and len(key) == len(joined):
+            mismatched = [i for i, c in enumerate(key) if c != joined[i]]
+            if mismatched and mismatched[-1] - mismatched[0] < 2:
+                raise UnboundCandidate("Unsupported substitution")
+        if not narrative or not any(
+            content[i : i + 2] in original
+            for i in range(len(content) - 1)
+            if content[i : i + 2].isalnum()
+        ):
+            raise UnboundCandidate("Unverified content")
+    if key not in parts and not any(
+        key[i : i + 2] in p for p in parts for i in range(len(key) - 1)
+    ):
         raise UnboundCandidate("No matching source phrase")
     # A compressed note cannot turn a conditional, negative or tentative
     # statement into a new affirmative. The model can narrow its selection
@@ -120,10 +157,13 @@ def synopsis(
         raise UnboundCandidate("Lost negative qualifier")
     if _NEGATIVE.search(claim) and not _NEGATIVE.search(statement):
         raise UnboundCandidate("Invented negative qualifier")
-    guarded = set(_MARKERS.findall(statement))
-    if any(t not in note for t in guarded if t not in {"不", "没", "未", "别", "勿"}):
+    # Both forms express the same negation. Presence and polarity are
+    # checked above, independently from longer conditions and intentions.
+    guarded = set(_MARKERS.findall(statement.replace("没有", "没")))
+    if not narrative and any(
+        t not in note for t in guarded if t not in {"不", "没", "未", "别", "勿"}
+    ):
         raise UnboundCandidate("Lost condition or change of state")
-    when = tuple(dict.fromkeys(t for s in sources for t in time_phrases(s)))
     # Adjacent answers may supply the calendar day and clock separately.
     if any(t not in original and t not in "".join(when) for t in time_phrases(note)):
         raise UnboundCandidate("Unverified calendar phrase")
@@ -134,8 +174,6 @@ def synopsis(
         if len(when) != 1 or len(missing[0]) > 48 or time_phrases(note):
             raise UnboundCandidate("Incomplete event timing")
         note = missing[0] + "，" + note
-        if _key(note) in parts or _key(note) == joined:
-            raise UnboundCandidate("Uncompressed event")
     if len(note) > 200:
         raise UnboundCandidate("Restored note exceeds the size limit")
     return note

@@ -60,6 +60,7 @@ const origins: Record<string, string> = {
   auto: '自动提取',
   assistant: '自动提取',
   summary: '情景摘要',
+  window: '窗口记忆',
   manual: '手动记录',
   admin: '管理员录入',
   image: '图片描述',
@@ -67,12 +68,6 @@ const origins: Record<string, string> = {
   web: '控制台',
   import: '数据导入',
   tool: '记忆工具',
-}
-const roles: Record<string, string> = {
-  user: '用户',
-  assistant: '自身回复',
-  image: '图片描述',
-  manual: '手动录入',
 }
 watch(
   () => props.source,
@@ -112,7 +107,7 @@ async function apply(action: BatchAction) {
       memoryOwner(m) +
         '\n「' +
         compact(m.text, 95) +
-        '」\n选择任一版本都会删除整条历史版本链，以及关联的原文和派生摘要，无法撤销',
+        '」\n选择任一版本都会删除整条历史版本链，以及关联的来源标识和派生摘要，无法撤销',
       '彻底删除',
       true,
     ))
@@ -205,8 +200,8 @@ async function apply(action: BatchAction) {
             <dd>{{ percent(memory.activity) }}</dd>
           </div>
         </dl>
-        <p v-if="memory.source === 'auto'" class="hint">
-          置信度是写入时的参考分，不能当作真实准确率。请结合来源消息核对
+        <p v-if="['auto', 'window', 'summary', 'assistant'].includes(memory.source)" class="hint">
+          置信度反映模型写入时的判断，记忆有误时可以编辑修订
         </p>
         <dl class="kv">
           <dt>动态半衰期</dt>
@@ -255,29 +250,8 @@ async function apply(action: BatchAction) {
         </div>
       </section>
       <details class="fold" open>
-        <summary>
-          <MessageSquareText /> 来源消息 <small>{{ detail.value.evidence.length }} 条</small>
-        </summary>
+        <summary><MessageSquareText /> 来源与会话</summary>
         <div class="stack">
-          <p v-if="!detail.value.evidence.length" class="hint">没有可展示的来源片段，原文可能已过保留期</p>
-          <article v-for="e in detail.value.evidence" :key="e.id" class="evidence inset stack tight">
-            <div class="row between wrap">
-              <strong class="row tight"
-                ><span v-if="e.role === 'assistant'">{{ personaName(memory.persona_id) }}</span
-                ><QQBadge
-                  v-else-if="isQQ(memory) && memory.user_id === e.sender"
-                  :identity="memory"
-                  show-id
-                /><span v-else>{{ e.sender }}</span> · {{ roles[e.role] || e.role }}</strong
-              ><time class="hint">{{ stamp(e.at) }}</time>
-            </div>
-            <p class="pre">{{ e.text }}</p>
-            <small v-if="e.role === 'assistant'" class="muted">回复消息 {{ e.reply_to || '—' }}</small>
-            <small v-else class="muted"
-              >消息 {{ e.message_id || '—' }} <span v-if="e.reply_to"> · 引用 {{ e.reply_to }}</span></small
-            >
-            <small v-if="e.source_session_id" class="muted">会话 {{ e.source_session_id }}</small>
-          </article>
           <dl class="kv">
             <template v-for="(name, k) in identityFields" :key="k"
               ><dt>{{ name }}</dt>
@@ -375,9 +349,6 @@ h3 .lucide {
 }
 .metric-grid dd {
   font-size: 20px;
-}
-.evidence {
-  font-size: 13px;
 }
 .icon-btn.danger {
   color: var(--red);

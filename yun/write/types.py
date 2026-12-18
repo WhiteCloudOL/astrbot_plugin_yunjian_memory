@@ -25,6 +25,10 @@ HALF_LIVES = {
 KINDS = tuple(HALF_LIVES)
 
 
+class OutputTruncated(RuntimeError):
+    """The provider explicitly reported an incomplete completion."""
+
+
 @dataclass(slots=True)
 class ExtractionStats:
     """Window request and candidate counts before database admission."""
@@ -53,7 +57,6 @@ class Message:
     provider: str = ""
     key: str = ""
     zone: str = ""
-    capture_scope: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -80,3 +83,11 @@ class Draft:
     valid_from: float | None = None
     pinned: bool = False
     model_reviewed: bool = False
+    # These IDs are a revocation dependency, never a claim about which
+    # message contained a fact. Only the worker can supply this window.
+    window_ids: tuple[int, ...] = ()
+
+    @property
+    def origin_ids(self) -> tuple[int, ...]:
+        """Return the local IDs that must still be valid at commit time."""
+        return self.window_ids or self.evidence_ids

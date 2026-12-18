@@ -12,7 +12,9 @@ RecordID = Annotated[int, Field(ge=1, le=9_007_199_254_740_991)]
 Timestamp = Annotated[float, Field(ge=0, le=32_503_680_000)]
 Ratio = Annotated[float, Field(ge=0, le=1)]
 Content = Annotated[str, Field(min_length=1, max_length=2000)]
-Scope = Literal["persona_user", "session", "user", "group", "persona", "bot", "custom"]
+Scope = Literal[
+    "default", "persona_user", "session", "user", "group", "persona", "bot", "custom"
+]
 Kind = Literal[
     "working",
     "status",
@@ -73,7 +75,7 @@ class Save(Form):
     revision: RecordID | None = None
     text: Content
     kind: Kind = "fact"
-    scope: Scope = "persona_user"
+    scope: Scope = "default"
     importance: Ratio = 0.6
     pinned: bool = False
     event_at: Timestamp | None = None
@@ -190,7 +192,7 @@ class Filters(People, Window):
     source_session_id: Short = ""
     kind: Kind | None = None
     scope: Scope | None = None
-    visibility: Literal["private", "group", "public", "custom"] | None = None
+    visibility: Literal["default", "private", "group", "public", "custom"] | None = None
     state: (
         Literal["active", "fading", "dormant", "archived", "superseded", "expired"]
         | None

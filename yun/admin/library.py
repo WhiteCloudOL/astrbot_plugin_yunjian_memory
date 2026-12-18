@@ -82,7 +82,7 @@ def listing(
 
 
 def detail(conn: sqlite3.Connection, access: Access, mid: int, config: Config) -> Row:
-    """Collect linked records and separately authorized raw evidence for one drawer."""
+    """Collect linked memories and authorized version history for one drawer."""
     record = checked(conn, access, mid)
     clause, args = access.sql()
     versions = [
@@ -101,30 +101,6 @@ def detail(conn: sqlite3.Connection, access: Access, mid: int, config: Config) -
             (mid,),
         )
     ]
-    refs = []
-    if access.allows_raw(record):
-        raw, params = access.raw_sql("e")
-        refs = [
-            {
-                k: r[k]
-                for k in (
-                    "id",
-                    "message_id",
-                    "text",
-                    "sender",
-                    "at",
-                    "role",
-                    "reply_to",
-                    "source_session_id",
-                )
-            }
-            for r in conn.execute(
-                f"SELECT e.* FROM memory_evidence a JOIN evidence e ON e.id=a.evidence_id "
-                f"WHERE a.memory_id=? AND {raw} ORDER BY e.at DESC LIMIT 30",
-                [mid, *params],
-            )
-            if access.allows_raw(r)
-        ]
     related = [
         present(r, config)
         for r in conn.execute(
@@ -152,7 +128,6 @@ def detail(conn: sqlite3.Connection, access: Access, mid: int, config: Config) -
         "related": related,
         "reason": record["reason"],
         "entities": entities,
-        "evidence": refs,
     }
 
 
@@ -174,20 +149,21 @@ def save(
     old = checked(conn, access, item.id) if item.id else None
     if old and (old["revision"] != item.revision or Identity.from_row(old) != who):
         raise ValueError("来源身份或记录版本已变化，请刷新详情")
-    if "scope" not in item.model_fields_set:
+    if "scope" not in item.model_fields_set or (
+        old is None and item.scope == "default"
+    ):
         scope = (
             old["scope"]
             if old
             else (
                 "session"
                 if who.source_session_id in config["isolated_sessions"]
-                else config["default_scope"]
+                else "default"
             )
         )
         item = item.model_copy(update={"scope": scope})
     if (
-        item.scope not in ("session", "persona_user")
-        or (old and old["scope"] != item.scope)
+        item.scope not in ("session", "default") or (old and old["scope"] != item.scope)
     ) and not item.confirm:
         raise ValueError("调整共享范围前需要确认")
     if who.source_session_id in config["isolated_sessions"] and item.scope != "session":
@@ -199,6 +175,7 @@ def save(
             old,
             "session" if old["scope"] == "session" else "persona_user",
             config,
+            restrict_history=True,
         )
     now = time.time()
     msg = source(
@@ -300,6 +277,7 @@ def _merge(
         or row["audience"] != first["audience"]
         or row["owner_id"] != first["owner_id"]
         or Identity.from_row(row).principal != Identity.from_row(first).principal
+        or row["source_session_id"] != first["source_session_id"]
         or row["state"] in ("expired", "superseded")
         for row in rows
     ):

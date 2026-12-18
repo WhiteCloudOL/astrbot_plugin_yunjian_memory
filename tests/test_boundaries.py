@@ -3,7 +3,7 @@
 import asyncio
 import sqlite3
 import time
-from dataclasses import asdict, replace
+from dataclasses import replace
 
 import pytest
 
@@ -13,8 +13,8 @@ from yun.backup import Backups
 from yun.config import DEFAULTS
 from yun.db import Database
 from yun.maintenance import inspect_storage
-from yun.records import checked, erase, insert, remember, rescope, source
-from yun.schema import BASE, OPERATIONS, VERSION
+from yun.records import checked, erase, remember, rescope, source
+from yun.schema import VERSION
 from yun.write import local_extract, manual
 
 ME = Identity("qq", "instance-a", "bot", "rain", "1001", "", "c1", "origin")
@@ -63,11 +63,9 @@ async def test_conversation_handoff_and_exact_identity_boundaries(db):
         assert visible(c, Access(ME, DEFAULTS)) == {across, session}
         for field in (
             "persona_id",
-            "user_id",
             "platform_id",
             "adapter_id",
             "bot_id",
-            "group_id",
         ):
             principal = replace(ME, **{field: "other"})
             assert not visible(c, Access(principal, DEFAULTS))
@@ -97,7 +95,7 @@ async def test_authorized_sharing_does_not_share_private_evidence(db):
     other_group = replace(ME, group_id="another")
 
     def exercise(c):
-        own = save(c)
+        own = save(c, scope="session")
         shared = save(c, author, "我们计划明天去露营", scope="group")
         assert visible(c, Access(guest, DEFAULTS)) == {shared}
         assert not visible(c, Access(other_group, DEFAULTS))
@@ -116,13 +114,18 @@ async def test_authorized_sharing_does_not_share_private_evidence(db):
         assert visible(c, Access(guest, grants)) == {shared}
         target = Access(guest, {**grants, "private_to_group": True})
         assert visible(c, target) == {own, shared}
-        assert not target.allows_raw(checked(c, target, own))
-        assert not target.allows_raw(checked(c, target, shared))
+        from yun.admin.library import detail
+
+        for mid in (own, shared):
+            assert "evidence" not in detail(c, target, mid, DEFAULTS)
         changed = replace(ME, platform_id="tg", user_id="204")
         bound = Access(changed, DEFAULTS, linked=[ME])
         selected = save(c, ME, "我喜欢吃苹果", key="2")
         assert visible(c, bound) == {selected}
-        assert not bound.allows_raw(checked(c, bound, selected))
+        assert "evidence" not in detail(c, bound, selected, DEFAULTS)
+        assert not c.execute(
+            "SELECT 1 FROM evidence WHERE processed=1 AND text<>''"
+        ).fetchone()
 
     await db.write(exercise)
 
@@ -235,173 +238,16 @@ async def test_parallel_redelivery_single_commit_and_cold_restart(db):
         await reopened.close()
 
 
-async def test_v2_upgrade_preserves_support_and_never_guesses_host_turns(tmp_path):
-    db = Database(tmp_path)
-    c = sqlite3.connect(db.path)
-    try:
-        c.executescript(BASE + OPERATIONS + "PRAGMA user_version=2;")
-        owner = {**asdict(ME), "owner_id": ME.owner}
-        source_id = insert(
-            c,
-            "evidence",
-            {
-                **owner,
-                "uid": "raw",
-                "message_id": "original",
-                "text": "我喜欢喝茶",
-                "sender": ME.user_id,
-                "at": NOW,
-                "role": "user",
-                "thread": ME.thread,
-                "processed": 1,
-            },
-        )
-        for uid, text in (("has-source", "我喜欢喝茶"), ("aged-out", "我喜欢游泳")):
-            mid = insert(
-                c,
-                "memories",
-                {
-                    **owner,
-                    "uid": uid,
-                    "family": uid,
-                    "scope": "persona_user",
-                    "visibility": "private",
-                    "audience": ME.audience("persona_user"),
-                    "text": text,
-                    "kind": "fact",
-                    "importance": 0.7,
-                    "confidence": 1,
-                    "event_at": NOW,
-                    "created_at": NOW,
-                    "updated_at": NOW,
-                    "valid_from": NOW,
-                    "reinforced_at": NOW,
-                    "source": "auto",
-                    "dedup_key": uid,
-                },
-            )
-            if uid == "has-source":
-                c.execute("INSERT INTO memory_evidence VALUES (?,?)", (mid, source_id))
-        c.executemany(
-            "INSERT INTO jobs(kind,state,attempts,created_at,updated_at,ready_at,error) "
-            "VALUES ('check',?,?,0,0,0,?)",
-            [
-                ("running", 2, ""),
-                ("running", 3, ""),
-                ("failed", 3, "private provider text"),
-            ],
-        )
-        c.commit()
-    finally:
-        c.close()
-    try:
-        await db.open()
-        assert len(list(tmp_path.glob("before-v2-*.sqlite3"))) == 1
-
-        def verify(conn):
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == VERSION
-            assert visible(conn, Access(ME, DEFAULTS)) == {1, 2}
-            assert not conn.execute("SELECT 1 FROM turn_links").fetchone()
-            assert conn.execute("SELECT turn_id FROM evidence").fetchone()[0] == ""
-            assert dict(conn.execute("SELECT memory_id,uid FROM memory_sources")) == {
-                1: "raw",
-                2: "legacy:aged-out",
-            }
-            assert dict(conn.execute("SELECT id,state FROM jobs")) == {
-                1: "pending",
-                2: "failed",
-                3: "failed",
-            }
-            assert dict(conn.execute("SELECT category,total FROM failure_counts")) == {
-                "LegacyFailure": 1,
-                "Interrupted": 1,
-            }
-            assert not conn.execute(
-                "SELECT 1 FROM jobs WHERE error LIKE '%private%'"
-            ).fetchone()
-            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
-
-        await db.read(verify)
-    finally:
-        await db.close()
-
-
-async def test_pre_scope_pending_window_cannot_inherit_a_broader_default(tmp_path):
-    """An upgrade must preserve stored grants, constrain old queues and skip unknown windows."""
-    old = Database(tmp_path)
-    cfg = {**DEFAULTS, "default_scope": "user", "instant_llm": True}
-    await old.open()
-    try:
-
-        def seed(c):
-            save(c, scope="persona_user")
-            save(c, note="我喜欢喝绿茶", key="secret", scope="session")
-            assert queue.capture(c, ME, "later", "本周开始学习木雕", NOW, cfg)
-            assert queue.capture(
-                c,
-                replace(ME, conversation_id=""),
-                "missing",
-                "今天计划去散步",
-                NOW,
-                cfg,
-            )
-            return [
-                tuple(row) for row in c.execute("SELECT * FROM memories ORDER BY id")
-            ]
-
-        before = await old.write(seed)
-    finally:
-        await old.close()
-    c = sqlite3.connect(old.path)
-    try:
-        c.executescript(
-            "DROP TABLE persona_bindings; DROP INDEX evidence_persona;"
-            "ALTER TABLE evidence DROP COLUMN capture_scope; PRAGMA user_version=6;"
-        )
-    finally:
-        c.close()
-    new = Database(tmp_path)
-    await new.open()
-    try:
-
-        def verify(c):
-            assert [
-                tuple(row) for row in c.execute("SELECT * FROM memories ORDER BY id")
-            ] == before
-            now = time.time() + 1
-            valid = queue.claim(c, extraction=True, config=cfg, now=now)
-            [message] = valid["messages"]
-            assert message.capture_scope == "session" and message.key == "later"
-            assert queue.claim(c, extraction=True, config=cfg, now=now) is None
-            [failed] = c.execute("SELECT id,error FROM jobs WHERE state='failed'")
-            assert failed["error"] == "UnconfirmedWindow"
-            with pytest.raises(ValueError):
-                queue.retry(c, failed["id"], cfg)
-            assert queue.pending_count(c) == 1
-            assert list(c.execute("PRAGMA foreign_key_check")) == []
-
-        await new.write(verify)
-        assert len(list(tmp_path.glob("before-v6-*.sqlite3"))) == 1
-    finally:
-        await new.close()
-
-
-async def test_migration_rollback_and_backup_before_revision_change(
+async def test_new_schema_creation_is_atomic_and_incompatible_files_are_untouched(
     tmp_path, monkeypatch
 ):
-    db = Database(tmp_path)
-    c = sqlite3.connect(db.path)
-    c.executescript(BASE)
-    c.execute("PRAGMA user_version=1")
-    c.execute("INSERT INTO pauses VALUES ('account',123)")
-    c.commit()
-    c.close()
     import yun.recall.schema as schema
 
+    db = Database(tmp_path)
     real = schema.install
 
-    def interrupted(conn):
-        real(conn)
+    def interrupted(c):
+        real(c)
         raise RuntimeError("interrupted")
 
     try:
@@ -409,17 +255,58 @@ async def test_migration_rollback_and_backup_before_revision_change(
             patch.setattr(schema, "install", interrupted)
             with pytest.raises(RuntimeError, match="interrupted"):
                 await db.open()
-        assert list(tmp_path.glob("before-v1-*.sqlite3"))
         c = sqlite3.connect(db.path)
-        assert c.execute("PRAGMA user_version").fetchone()[0] == 1
-        assert not c.execute(
-            "SELECT name FROM sqlite_master WHERE name='usage'"
-        ).fetchall()
-        c.close()
-        await db.open()
-        assert (
-            await db.read(lambda c: c.execute("SELECT at FROM pauses").fetchone()[0])
-            == 123
-        )
+        try:
+            assert not c.execute(
+                "SELECT name FROM sqlite_master WHERE name='memories'"
+            ).fetchall()
+            c.execute(f"PRAGMA user_version={VERSION - 1}")
+            c.execute("CREATE TABLE sentinel(id INTEGER)")
+            c.commit()
+        finally:
+            c.close()
+        original = db.path.read_bytes()
+        with pytest.raises(RuntimeError, match="Unsupported"):
+            await db.open()
+        assert original == db.path.read_bytes()
+        assert not list(tmp_path.glob("before-*.sqlite3"))
     finally:
         await db.close()
+
+
+async def test_dynamic_retrieval_modes_keep_one_store_and_respect_host_sessions(db):
+    room = replace(ME, group_id="room", source_session_id="a:GroupMessage:room")
+    peer = replace(room, user_id="peer", conversation_id="another")
+    outsider = replace(peer, group_id="new", source_session_id="a:GroupMessage:new")
+
+    def exercise(c):
+        ordinary = save(c, room, scope="default")
+        fixed = save(c, room, key="fixed", scope="session")
+        other = save(c, ME, key="private", scope="default")
+        foreign = replace(ME, persona_id="other")
+
+        def get(who, scope, **kw):
+            return visible(c, Access(who, {**DEFAULTS, "default_scope": scope, **kw}))
+
+        assert get(peer, "session") == {ordinary, fixed}
+        assert get(replace(peer, source_session_id="separate"), "session") == set()
+        assert get(replace(ME, conversation_id=""), "session") == {other}
+        assert get(outsider, "session") == set()
+        assert get(outsider, "persona_user", cross_groups=False) == {ordinary, other}
+        assert get(outsider, "persona_user", deny_users=[room.user_id]) == set()
+        assert get(outsider, "persona_user", deny_groups=["room"]) == {other}
+        assert get(
+            outsider, "persona_user", isolated_sessions=[room.source_session_id]
+        ) == {other}
+        assert get(
+            peer, "persona_user", isolated_sessions=[room.source_session_id]
+        ) == {ordinary, fixed}
+        assert get(foreign, "user") == {ordinary, other}
+        assert get(foreign, "persona_user") == set()
+        assert get(outsider, "user") == set()
+        for field in ("bot_id", "adapter_id", "platform_id"):
+            assert not get(replace(room, **{field: "other"}), "persona_user")
+        assert get(outsider, "persona_user") == {ordinary, other}
+        assert c.execute("SELECT count(*) FROM memories").fetchone()[0] == 3
+
+    await db.write(exercise)

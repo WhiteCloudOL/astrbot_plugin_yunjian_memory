@@ -50,15 +50,16 @@ def _snapshot(conn):
     }
 
 
-async def test_upgrade_follows_a_stable_record_but_not_a_reused_id_or_name(db):
+async def test_rename_follows_a_stable_record_but_not_a_reused_id_or_name(db):
     host = _instance(db.directory, "旧名").context
     row = host.persona_manager.personas[0]
 
-    def upgrade(conn):
+    def exercise(conn):
+        directory = Directory.load(conn, catalog(host))
         msg = source(
             conn,
             ORIGIN,
-            "legacy",
+            "before-rename",
             "喜欢鹤望兰",
             time.time(),
             role="manual",
@@ -66,7 +67,6 @@ async def test_upgrade_follows_a_stable_record_but_not_a_reused_id_or_name(db):
         )
         remember(conn, ORIGIN, manual(msg), DEFAULTS)
         stored = _snapshot(conn)
-        directory = Directory.load(conn, catalog(host))
         assert directory.active == {"旧名": "旧名"}
         row.persona_id = "新名"
         row.created_at = START.replace(tzinfo=None)
@@ -86,7 +86,7 @@ async def test_upgrade_follows_a_stable_record_but_not_a_reused_id_or_name(db):
         with pytest.raises(ValueError, match="冲突"):
             catalog(host)
 
-    await db.write(upgrade)
+    await db.write(exercise)
 
 
 async def test_manual_move_rechecks_both_sides_and_preserves_grants_across_restore(
@@ -184,11 +184,21 @@ async def test_manual_move_rechecks_both_sides_and_preserves_grants_across_resto
         assert not (
             await mem.recall(await mem.access(active), "茉莉花茶", explicit=True)
         )["text"]
+        for shared in (
+            replace(active, group_id="other", source_session_id="room2"),
+            replace(active, group_id="", source_session_id="private"),
+            replace(active, user_id="other"),
+        ):
+            assert (
+                "桂花乌龙"
+                in (
+                    await mem.recall(
+                        await mem.access(shared), "桂花乌龙", explicit=True
+                    )
+                )["text"]
+            )
         for wrong in (
             replace(active, persona_id=mem.directory.active["旧名"]),
-            replace(active, group_id="other"),
-            replace(active, group_id=""),
-            replace(active, user_id="other"),
             replace(active, adapter_id="other"),
             replace(active, bot_id="other"),
         ):

@@ -117,6 +117,8 @@ def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) ->
             first["owner_id"] != second["owner_id"]
             or first["audience"] != second["audience"]
             or first["persona_id"] != second["persona_id"]
+            or first["group_id"] != second["group_id"]
+            or first["source_session_id"] != second["source_session_id"]
             or first["kind"] != second["kind"]
         ):
             continue

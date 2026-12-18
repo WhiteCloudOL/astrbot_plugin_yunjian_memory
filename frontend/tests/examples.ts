@@ -81,8 +81,8 @@ export function sample(i: number): Memory {
     id: i + 1,
     text,
     kind,
-    scope: 'persona_user',
-    visibility: 'private',
+    scope: 'default',
+    visibility: 'default',
     state:
       i > 6 && i % 6 === 0
         ? 'archived'
@@ -238,7 +238,6 @@ export function demoSettings(): Settings {
     if (schema[k].type === 'object') add(k, schema[k].description, schema[k].items)
   }
   values.embedding_provider = 'bge-text'
-  values.tool_evidence = true
   values.deny_users = ['private-demo']
   const keys = [
     'mode',
@@ -272,7 +271,7 @@ export function demoSettings(): Settings {
         mode: 'keyword',
         extract_detail: '精简',
         chat_recall_ms: 800,
-        batch_messages: 50,
+        batch_messages: 100,
         extract_limit: 6,
         batch_chars: 8000,
         idle_seconds: 7200,
@@ -286,7 +285,7 @@ export function demoSettings(): Settings {
         chat_recall_ms: 3200,
         idle_seconds: 1800,
         batch_chars: 4000,
-        batch_messages: 10,
+        batch_messages: 30,
         extract_limit: 10,
         max_tokens: 2000,
         retrieval_ms: 4000,

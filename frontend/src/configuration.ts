@@ -69,35 +69,6 @@ export function invalid(key: string, v: unknown, settings: Settings) {
 export function validateFile(raw: unknown, settings: Settings): Values {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('配置必须是 JSON 对象')
   const values = { ...(raw as Values) }
-  // An old local shortcut never authorizes a per-message model request.
-  for (const key of ['instant_capture', 'require_model_review']) {
-    if (!Object.hasOwn(values, key)) continue
-    if (typeof values[key] !== 'boolean') throw new Error('旧版入库选项必须为布尔值')
-    if (key === 'instant_capture' && !Object.hasOwn(values, 'instant_llm')) values.instant_llm = false
-    delete values[key]
-  }
-  // Missing fields in older exports must not reset a newer access decision.
-  for (const key of [
-    'activity_log',
-    'commands_enabled',
-    'full_capture',
-    'instant_llm',
-    'capture_replies',
-    'extract_detail',
-    'extract_limit',
-    'capture_whitelist_enabled',
-    'capture_sessions',
-    'chat_recall_ms',
-    'tool_ms',
-    'pending_days',
-    'extract_concurrency',
-    'extract_interval_ms',
-    'model_min_confidence',
-    ...(settings.groups.find((g) => g.key === 'prompts')?.keys ?? []),
-  ]) {
-    if (settings.schema[key] && !Object.hasOwn(values, key))
-      values[key] = structuredClone(settings.values[key])
-  }
   const keys = Object.keys(settings.schema)
   if (Object.keys(values).length !== keys.length || keys.some((k) => !Object.hasOwn(values, k)))
     throw new Error('文件含未知字段或缺少必要字段。请使用当前版本的设置导出文件')

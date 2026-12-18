@@ -20,12 +20,13 @@ function report(job: Job) {
   const removed = job.total - (job.processed || 0) - (job.remaining || 0) - (job.failed || 0)
   if (removed > 0) details.push(`已移除 ${removed}`)
   if (job.submitted) {
-    if (job.selected) details.push(`选中 ${job.selected} 条`)
-    else if (!job.filtered && !job.invalid) details.push('模型未选中')
+    if (job.selected) details.push(`关联消息 ${job.selected} 条`)
+    else if (!job.filtered && !job.invalid && !job.added && !job.revised && !job.merged)
+      details.push('模型未选中')
   }
   if (job.limited) details.push(`超出每窗上限 ${job.limited} 项`)
   if (job.filtered) details.push(`低于采信分 ${job.filtered} 项`)
-  if (job.invalid) details.push((job.selected ? '部分采纳 · ' : '') + `引用未通过核验 ${job.invalid} 条`)
+  if (job.invalid) details.push((job.selected ? '部分采纳 · ' : '') + `内容未通过核验 ${job.invalid} 条`)
   if (job.added) details.push(`新增 ${job.added}`)
   if (job.revised) details.push(`修订 ${job.revised}`)
   if (job.merged) details.push(`合并 ${job.merged}`)
@@ -65,9 +66,12 @@ function report(job: Job) {
         >
       </small>
       <small v-if="j.total != null" class="hint">{{ report(j) }}</small>
-      <small v-if="j.error" class="warning"
-        >已尝试 {{ j.attempts }} 次 · {{ jobErrors[j.error] || j.error }}</small
-      >
+      <small v-if="j.error" class="warning">
+        已尝试 {{ j.attempts }} 次 · {{ jobErrors[j.error] || j.error }}
+        <template v-if="j.state === 'pending' && j.ready_at">
+          · 预计重试 {{ stamp(j.ready_at, 'short') }}
+        </template>
+      </small>
     </div>
     <p v-if="!items.length" class="hint">暂无任务记录</p>
   </div>
