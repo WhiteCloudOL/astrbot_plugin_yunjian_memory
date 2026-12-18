@@ -1,12 +1,9 @@
 name: astrbot_plugin_yunjian_memory
 author: 清蒸云鸭
-version: "1.4.1"
-desc: >-
-  将一段对话整理成可追溯的长期记忆，在相关话题出现时按权限跨会话回忆。
-  支持向量与全文检索、人格绑定、自然遗忘和可视化管理。
-  记忆保存在本地，默认开启全量采集，未唤醒的群消息也可能交给已配置的模型整理
+version: "1.4.2"
+desc: 自动提取对话中的偏好、约定和事件，结合全文检索与向量检索实现跨会话召回。支持人格隔离、原文追溯、自然遗忘和记忆图谱
 display_name: 云笺记忆
-short_desc: 自动整理对话，跨会话回忆偏好、约定和共同经历，可随时追溯原文
+short_desc: 自动提取对话记忆，支持跨会话召回、原文追溯与自然遗忘
 repo: https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory
 category: ai_context
 tags: [长期记忆, 跨会话, 对话总结, 向量检索, 自然遗忘]
@@ -45,4 +42,4 @@ views:
   - name: dashboard
     target: plugin_page
     title: 云笺记忆
-    description: 管理记忆、人物与关系，检验召回并调整遗忘策略
+    description: 管理记忆与人物关系，追溯消息来源，调试召回和遗忘策略
