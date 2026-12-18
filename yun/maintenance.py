@@ -133,7 +133,7 @@ def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) ->
             valid_from=second["valid_from"],
             valid_to=second["valid_to"],
         )
-        decision = decide(draft, first, score)
+        decision = decide(draft, first, score, candidate_key=second["dedup_key"])
         if (
             decision == "duplicate"
             and first["source"] == second["source"] == "auto"

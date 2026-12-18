@@ -5,10 +5,9 @@ import math
 import re
 import unicodedata
 from collections.abc import Mapping
-from datetime import date
 from typing import Any
 
-from .dates import canonical_date
+from .dates import canonical_date, local_time
 from .types import Draft
 
 _END = re.compile(r"[，,。！!.、\s]+$")
@@ -35,18 +34,23 @@ def _normalize(text: str) -> str:
     return _SPACE.sub(" ", _END.sub("", normalized))
 
 
-def dedup_key(draft: Draft) -> str:
+def dedup_key(draft: Draft, *, zone: str = "") -> str:
     """Return a content key for checking duplicates within the same owner scope.
 
-    Repeated events on distinct days remain separate. The store scopes this
-    digest and keeps obsolete versions outside the live uniqueness constraint.
+    Args:
+        draft: Candidate verified by the writer.
+        zone: Calendar recorded with the original evidence.
+
+    Returns:
+        A stable digest that separates occurrences on different local days.
     """
     day = ""
     text = _normalize(draft.text)
     if draft.kind in _PERIODIC and draft.event_at is not None:
-        day = date.fromtimestamp(draft.event_at).isoformat()
+        local_day = local_time(draft.event_at, zone).date()
+        day = local_day.isoformat()
         if draft.kind in {"episode", "important", "summary"}:
-            text = canonical_date(text, draft.event_at)
+            text = canonical_date(text, local_day)
     payload = "\0".join(
         (
             _normalize(draft.subject),
@@ -86,6 +90,9 @@ def decide(
     draft: Draft,
     old: Mapping[str, Any],
     similarity: float | None = None,
+    *,
+    zone: str = "",
+    candidate_key: str = "",
 ) -> str:
     """Classify a pair without granting authority to vector proximity.
 
@@ -93,6 +100,8 @@ def decide(
         draft: A grounded proposal from the same owner and access partition.
         old: An existing memory in that partition.
         similarity: Optional compatible-model cosine used to suggest a link.
+        zone: Calendar used to compare pending plans.
+        candidate_key: Digest already computed by the writer or read from storage.
 
     Returns:
         duplicate for consolidation, supersede for a new effective version,
@@ -114,7 +123,9 @@ def decide(
         and old["valid_to"] <= start
     ):
         return "independent"
-    if old.get("dedup_key") and old["dedup_key"] == dedup_key(draft):
+    if old.get("dedup_key") and old["dedup_key"] == (
+        candidate_key or dedup_key(draft, zone=zone)
+    ):
         return "duplicate"
 
     previous = _normalize(str(old.get("value") or ""))
@@ -130,8 +141,9 @@ def decide(
                 return "related"
             if draft.plan_status == old.get("plan_status"):
                 if draft.event_at is not None and old.get("event_at") is not None:
-                    if date.fromtimestamp(draft.event_at) != date.fromtimestamp(
-                        old["event_at"]
+                    if (
+                        local_time(draft.event_at, zone).date()
+                        != local_time(old["event_at"], zone).date()
                     ):
                         return "related"
                 return "duplicate"

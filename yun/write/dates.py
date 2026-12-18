@@ -2,7 +2,7 @@
 
 import calendar
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -133,7 +133,7 @@ def local_time(at: float, zone: str = "") -> datetime:
     return datetime.fromtimestamp(at).astimezone()
 
 
-def canonical_date(text: str, event_at: float) -> str:
+def canonical_date(text: str, day: date) -> str:
     """Unify alternative spellings of the same verified calendar date.
 
     Only a single explicit day is normalized. Unclear ranges, relative terms
@@ -143,14 +143,13 @@ def canonical_date(text: str, event_at: float) -> str:
     if not match or _DATE.search(text, match.end()):
         return text
     try:
-        instant = datetime.fromtimestamp(event_at)
-        if (_int(match["month"]), _int(match["day"])) != (instant.month, instant.day):
+        if (_int(match["month"]), _int(match["day"])) != (day.month, day.day):
             return text
-        if match["year"] and int(match["year"]) != instant.year:
+        if match["year"] and int(match["year"]) != day.year:
             return text
     except (ValueError, OSError, OverflowError):
         return text
-    return text[: match.start()] + instant.date().isoformat() + text[match.end() :]
+    return text[: match.start()] + day.isoformat() + text[match.end() :]
 
 
 def event_time(text: str, at: float, future: bool = False, *, zone: str = "") -> float:

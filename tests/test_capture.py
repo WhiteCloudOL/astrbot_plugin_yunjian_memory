@@ -3,6 +3,7 @@
 import json
 import time
 from dataclasses import replace
+from datetime import datetime
 
 import pytest
 
@@ -111,6 +112,39 @@ async def test_immediate_uses_the_model_even_for_obvious_facts_and_empty_decisio
     assert not await extract([Message(12, "我叫小禾，不要记录", NOW)], DEFAULTS, decide)
     [explicit] = await extract([Message(13, "请记住我叫松子", NOW)], DEFAULTS, decide)
     assert explicit.pinned and len(calls) == count
+
+
+@pytest.mark.parametrize(
+    ("zone", "midnight"),
+    [
+        ("Asia/Shanghai", "2026-12-19T00:00:00+08:00"),
+        ("America/New_York", "2026-07-03T00:00:00-04:00"),
+    ],
+)
+async def test_event_deduplication_uses_the_admitted_calendar(db, zone, midnight):
+    at = datetime.fromisoformat(midnight).timestamp()
+
+    def exercise(conn):
+        for kind in ("episode", "plan"):
+            ids = []
+            for index, moment in enumerate((at - 1, at, at + 1)):
+                text = "准备去散步" if kind == "plan" else "沿着河边散步"
+                msg = source(
+                    conn, ME, f"{kind}-{index}", text, moment, zone=zone, processed=True
+                )
+                draft = Draft(
+                    text,
+                    kind,
+                    (msg.id,),
+                    event_at=moment,
+                    attribute="plan" if kind == "plan" else "",
+                    plan_status="pending" if kind == "plan" else "",
+                    value="散步",
+                )
+                ids.append(remember(conn, ME, draft, DEFAULTS, now=at + 30))
+            assert ids[0] != ids[1] == ids[2]
+
+    await db.write(exercise)
 
 
 def _reviewed(messages):

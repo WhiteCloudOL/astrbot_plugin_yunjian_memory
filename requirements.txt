@@ -1,3 +1,5 @@
 # Numeric indexing and input validation. No inference runtime is required.
 numpy>=1.26
 pydantic>=2.12.5
+# Fall back to IANA data on Windows and minimal container images.
+tzdata>=2024.1

@@ -10,9 +10,10 @@
 | [Python](https://docs.python.org/3/license.html) 3.12+、[SQLite](https://sqlite.org/copyright.html) | PSF 许可及所附声明，SQLite 核心为公有领域 | 使用标准库 sqlite3，FTS5 可选。无独立数据库服务 |
 | [NumPy](https://github.com/numpy/numpy/blob/main/LICENSE.txt) ≥1.26 | BSD-3-Clause，具体轮子可能附带 BLAS 等其他许可 | 向量校验、归一化和分块相似度。通过宿主依赖管理安装 |
 | [Pydantic](https://github.com/pydantic/pydantic/blob/main/LICENSE) ≥2.12.5 | MIT | 表单和模型输出验证。沿用宿主 Python 环境 |
+| [tzdata](https://pypi.org/project/tzdata/) ≥2024.1 | [Apache-2.0](https://github.com/python/tzdata/blob/master/LICENSE) | 系统缺少 IANA 时区库时供 Python 标准库使用，覆盖 Windows 和精简容器 |
 | Vue、Lucide、D3 | MIT 与 ISC，版本与来源见 [前端明细](FRONTEND_LICENSES.md) | 已构建到原生插件页面，随包附 [第三方声明](../views/dashboard/licenses.md) |
 
-[requirements.txt](../requirements.txt) 只列两项额外直接 Python 依赖。由 AstrBot 提供的 HTTP、模型 SDK 等使用宿主已解析的版本。没有随包分发模型权重、第三方记忆插件或外部向量服务。使用在线模型须另行考虑服务条款、数据保留、费用及可用区域。
+[requirements.txt](../requirements.txt) 列出三个直接依赖。由 AstrBot 提供的 HTTP、模型 SDK 等使用宿主已解析的版本。没有随包分发模型权重、第三方记忆插件或外部向量服务。使用在线模型须另行考虑服务条款、数据保留、费用及可用区域。
 
 ## 开发和测量
 

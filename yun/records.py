@@ -221,7 +221,12 @@ def _replace_old(conn: sqlite3.Connection, old: Row, at: float, now: float) -> N
 
 
 def _candidates(
-    conn: sqlite3.Connection, who: Identity, audience: str, draft: Draft, config: Config
+    conn: sqlite3.Connection,
+    who: Identity,
+    audience: str,
+    draft: Draft,
+    config: Config,
+    key: str,
 ) -> list[Row]:
     vals = (audience, who.owner, who.persona_id)
     excluded = (
@@ -236,7 +241,7 @@ def _candidates(
     rows = conn.execute(
         f"SELECT * FROM memories WHERE audience=? AND owner_id=? AND {guard} AND dedup_key=? AND {LIVE} "
         "ORDER BY valid_from DESC,id DESC LIMIT 4",
-        (*vals, dedup_key(draft)),
+        (*vals, key),
     )
     prior = {row["id"]: dict(row) for row in rows}
     if draft.attribute:
@@ -304,18 +309,23 @@ def remember(
     if not draft.evidence_ids:
         raise ValueError("缺少来源证据")
     refs = conn.execute(
-        f"SELECT id,uid,thread,at,role FROM evidence WHERE id IN ({','.join('?' for _ in draft.evidence_ids)})",
+        f"SELECT id,uid,thread,at,role,timezone FROM evidence WHERE id IN ({','.join('?' for _ in draft.evidence_ids)})",
         draft.evidence_ids,
     ).fetchall()
     if len(refs) != len(set(draft.evidence_ids)) or any(
         r["thread"] != who.thread for r in refs
     ):
         raise ValueError("来源证据已失效")
+    zones = {r["timezone"] for r in refs}
+    if len(zones) != 1:
+        raise ValueError("同一条记忆的来源时区不一致")
+    zone = zones.pop()
     effective = (
         draft.valid_from if draft.valid_from is not None else max(r["at"] for r in refs)
     )
     event_at = draft.event_at if draft.event_at is not None else effective
     draft = replace(draft, text=text, valid_from=effective, event_at=event_at)
+    key = dedup_key(draft, zone=zone)
     turn = turn or digest(who.thread, sorted(draft.evidence_ids))
     obsolete, duplicate, related = [], None, []
     end = draft.valid_to
@@ -333,10 +343,10 @@ def remember(
             raise ValueError("不能用旧消息修改新版本")
         obsolete.append(previous)
     else:
-        for old in _candidates(conn, who, audience, draft, config):
+        for old in _candidates(conn, who, audience, draft, config, key):
             if (old["source"] == "image") != (source_kind == "image"):
                 continue
-            decision = decide(draft, old)
+            decision = decide(draft, old, zone=zone, candidate_key=key)
             if source_kind == "image" and decision != "duplicate":
                 continue
             if decision == "duplicate":
@@ -413,7 +423,7 @@ def remember(
                 "reinforced_at": min(effective, now),
                 "last_round": turn,
                 "source": source_kind,
-                "dedup_key": dedup_key(draft),
+                "dedup_key": key,
                 "supersedes": obsolete[0]["id"] if obsolete else None,
             },
         )
