@@ -64,6 +64,20 @@ def _identity(case_id: str, source_data: dict) -> Identity:
 
 async def _prepare(db: Database, rows: list[dict], config: dict) -> Counter:
     counts = Counter()
+    # Frozen source-only annotations are independent of the query, expected
+    # answers and visibility constraints. Replay tests the writer and reader,
+    # not the accuracy of an online model. Never fall back on a live provider.
+    labels = json.loads((BASE / "annotations.json").read_text("utf8"))
+
+    async def replay(prompt: str) -> str:
+        facts = []
+        for row in json.loads(prompt.splitlines()[-1]):
+            label = labels[row["text"]]
+            if label is not None:
+                facts.append({"evidence": row["n"], "quote": row["text"], **label})
+        counts["replayed_windows"] += 1
+        return json.dumps({"facts": facts, "summary": []}, ensure_ascii=False)
+
     for case in rows:
         case_id = case["id"]
         for number, message in enumerate(case["messages"], 1):
@@ -118,7 +132,9 @@ async def _prepare(db: Database, rows: list[dict], config: dict) -> Counter:
                         return None
                     counts["accepted"] += 1
                     queue.schedule(conn, who.thread, at, config, force=True)
-                    job = queue.claim(conn, extraction=True, now=at)
+                    job = queue.claim(
+                        conn, extraction=True, instant=False, now=at, config=config
+                    )
                     assert job and job["identity"] == who
                     return job
 
@@ -126,7 +142,7 @@ async def _prepare(db: Database, rows: list[dict], config: dict) -> Counter:
 
             job = await db.write(submit())
             if job:
-                proposals = await extract(job["messages"], config, llm=None)
+                proposals = await extract(job["messages"], config, llm=replay)
                 counts["drafts"] += await db.write(
                     lambda c, j=job, p=proposals, t=timestamp: queue.commit_batch(
                         c, j, p, config, now=t
@@ -371,6 +387,10 @@ async def evaluate(args):
                 "embedding": models.model,
                 "indexing_calls": indexing_calls,
                 "writing": dict(counts),
+                "ingestion": "frozen source annotations, one idle flush per event",
+                "annotations_sha256": hashlib.sha256(
+                    (BASE / "annotations.json").read_bytes().replace(b"\r\n", b"\n")
+                ).hexdigest(),
                 "records": len(refs),
                 "retrieval": _aggregate(scores),
                 "answer_model": None,

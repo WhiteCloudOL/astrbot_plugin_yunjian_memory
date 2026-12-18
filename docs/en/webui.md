@@ -4,6 +4,8 @@
 
 Sign in as the AstrBot dashboard administrator. Expand **Extensions** and open **云笺记忆**. If your sidebar groups views by plugin, expand the plugin first. On narrow screens, tap the current page name in the header to switch views. The theme control offers host, light and dark modes. The dashboard currently uses Chinese labels. This guide includes those labels to help you locate each control.
 
+Use arrow keys to navigate a dropdown, Enter to select and Esc to close. Long lists offer search. On aiocqhttp, members appear with their group card or QQ nickname and groups with their current name. Check the underlying IDs for duplicate names. The browser requests visible avatars from QQ using those numbers. See [privacy details](../SCOPE_AND_PRIVACY.md)
+
 The plugin includes the compiled interface. Opening the page through AstrBot requires no separate server, port, Node.js installation or local inference engine. All screenshots linked from this guide show the production interface with fictional demonstration data.
 
 **Protect administrator access.** The dashboard can display source messages and identities across users. Keep signed view URLs, exports and backups private. If access is denied, sign back in to AstrBot and reconnect. If a write times out, refresh and check the result before trying again.
@@ -11,6 +13,8 @@ The plugin includes the compiled interface. Opening the page through AstrBot req
 ## Overview · 概览
 
 The trend panel shows new memories, successful retrievals, average injected tokens and retrieval latency for the current server day. Choose 7 or 14 days. Hover, tap or focus a chart and use the arrow keys to read individual points. Record details use the browser's local time zone.
+
+Expand **待整理窗口** to see each sampled window’s source, message count, characters, time span and idle trigger. Windows are separate for each speaker and conversation. Reports distinguish processed messages from selected evidence, new memories, merges, excess items and failures. Open the detail view to verify event times, sources and the separate attribution of your own delivered replies.
 
 The status ring opens the full list. Select a state to filter the list. The “other” segment covers expired and superseded records. Expand **模型状态** to check which services are selected for extraction, embeddings, reranking and deep recall. A registered service may still fail because of connectivity or quota limits. The running task list and index progress refresh periodically while the page is visible and work is pending.
 
@@ -24,6 +28,8 @@ The status ring opens the full list. Select a state to filter the list. The “o
 4. Open a record to review its owner, facts, period of validity, confidence, reinforcement history, decay curve and last retrieval reason. Expand **来源消息** for evidence and **历史版本** for revisions. Evidence can expire under the retention policy. Superseded and expired records are read-only.
 
 ### Create, update or remove
+
+New records use the saved private default. Editing a record keeps its existing grant unless you explicitly confirm a change. See [default private scope](../images/scope.png) and [pending windows](../images/windows.png).
 
 - Select **新建记忆** and choose a recent conversation, or enter stable platform IDs manually. Platform, adapter instance, bot, persona and user are required. Group chats also need a group ID. Session-scoped records require both the conversation and source session IDs. Changing between group and private chat clears the previous group and conversation identifiers.
 - **编辑** keeps the original identity. Check the event time, scope and entities before saving. Text is limited to 2,000 characters. If a revision conflicts, reopen the latest record and reapply the change.
@@ -60,21 +66,35 @@ Choose a memory type and forecast 7, 30, 90, 180 or 365 days ahead. The multipli
 
 ## Usage · 用量
 
-Filter by date, persona, model and task. Switch between actual (**实际**), estimated (**估算**), injected (**注入**) and per-model (**模型**) trends. Per-task totals combine reported and estimated usage. Check provider billing for actual charges. Missing provider cache metrics appear as **不可用**. P50, P95 and P99 reflect matching retrieval samples. Storage, index size and queue length describe current system state independently of the historical filters.
+Filter by date, persona, model and task. Switch between **实际**, **估算**, **注入** and **模型** to compare reported, estimated, injected and model usage. Storage and queues show current state. **供应商输入缓存** weights reported cache hits by input tokens. Unreported rows are excluded. Usage covers only this plugin. Host chat is excluded even for older data. Extraction and verification appear separately. **本地检索缓存** measures local reuse per check. The maintenance page shows the separate cache for AstrBot token estimates
 
 ## Settings · 设置
 
 ### Parameters · 参数设置
 
-All models are optional. Select services already configured in AstrBot and manage their credentials there. A blank extraction setting follows the conversation model. A blank deep recall setting reuses the extraction model. Embedding and reranking services can remain unset. Local keyword search needs no model runtime.
+Automatic extraction and summaries need an AstrBot chat provider. Blank extraction settings follow the conversation. Verification can reuse the extraction or chat model. Embeddings and reranking are optional. Manual notes and local retrieval work without a model runtime
 
-**本地检索预算（毫秒）** controls local lookup and processing. Each extraction, embedding, reranking or deep verification request gets its own **单次模型超时（秒）**. The default is 60 seconds per request, configurable between 30 and 300 seconds. Presets preserve this value. A series of requests can take longer. The browser leaves these deadlines to the server for semantic searches and model-enabled experiments. Local-only experiments keep the ordinary read timeout. The provider, proxy or host may still end a connection earlier.
+**首回复召回总预算（毫秒）** gives the entire chat memory hook 2,000 ms by default. Queueing, lookup, online work, final authorization and temporary insertion share this deadline. The hook can fall back to verified local results or skip injection. **本地检索预算（毫秒）** applies to local preparation. Tools share **每轮工具累计用时（毫秒）**, initially 6,000 ms per turn. Background jobs and lab requests retain **单次模型超时（秒）** at 60 seconds per call, adjustable from 30 to 300 seconds.
+
+Under **记忆采集**, all presets enable **全量记忆**. Unaddressed group messages may be collected. Turn it off for LLM-request-only capture. Enable **采集白名单** to restrict collection to exact session IDs. Pick a group or direct conversation and click **加入**. An enabled empty list blocks automatic collection. Switching presets disables this filter but preserves the entries, grants and retention settings. Review the draft before saving and re-enable the filter if needed.
+
+Review **候选文本去向** for each provider. Applying a preset turns off **即时 LLM**. Enable it after choosing a preset to queue new messages individually. In busy groups, use windows to limit request volume. Turning off **启用自动模型处理** pauses extraction while retention limits still apply. Turning off **自动采集** stops both automatic paths. Wide screens use the category sidebar. Narrow screens use a single dropdown.
+
+Under **记忆范围与隐私 → 默认私人范围**, **同人格跨会话** lets the model look up the same person's memories in other windows with the same persona. **会话** restricts a memory to the original window. **用户** allows access across personas for that account. Group and direct chat boundaries still apply. Changing this default preserves saved memories and queued sources. Edit existing grants separately under **记忆管理**.
+
+Adjust message count, character limit, idle duration, extraction detail, maximum automatic writes and **记忆自身回复** under **记忆采集**. Open **模型与资源预算** to set queue capacity, total concurrency, extraction concurrency, minimum request spacing and daily quota.
+
+In **记忆提示词**, edit extraction, summary, recall review, conversation guidance or any of the four tool descriptions. **预览** renders the draft with fictional examples and makes no model call. Keep credentials out of prompts. A blank field uses the built-in guidance.
+
+The ↺ icon appears beside each non-default setting, including saved overrides. It resets only that field. Undo restores its last saved value. The footer action **恢复默认** replaces the whole draft. Review and confirm before changes take effect.
 
 | Preset | Typical use | Effect |
 | --- | --- | --- |
-| Light · 轻量 | Lower overhead | Local keyword retrieval and smaller local retrieval and injection budgets |
-| Balanced · 均衡 | Default daily use | Intent-based retrieval with the default budgets |
-| Deep · 深度 | More evidence for difficult queries | Higher local processing, source-retention and token budgets. Enables reranking and model verification when available, which may increase cost |
+| Light · 轻量 | Fewer calls | 50 messages, 8,000 characters or 2 idle hours. Up to 6 writes. Keyword lookup within 800 ms |
+| Balanced · 均衡 | Everyday use | 25 messages, 6,000 characters or 1 idle hour. Up to 8 writes. Intent-based lookup within 2,000 ms |
+| Enhanced · 增强 | More detail | 10 messages, 4,000 characters or 30 idle minutes. Up to 10 writes. Reranking and verification within 3,200 ms |
+
+When an embedding provider is configured, all presets build vectors in the background. Automatic summaries count toward the window cap. Manual notes are independent.
 
 All three share the same identity isolation and joint evidence selection. Presets preserve provider choices, sharing permissions and tool access. They only update the draft. Use **查找设置**, the group selector or **高级参数** to refine it. Press **检查并保存**, review the changes and warnings, then press **确认保存**. Imported settings and restored defaults also require confirmation. Configuration exports contain the active settings and can include private identifiers and sharing rules. On a version conflict, refresh and reapply the intended edits.
 
@@ -84,5 +104,7 @@ Under **记忆采集 → 记忆日志详细程度**, choose Off (关闭), Standa
 
 Check database integrity and index status, retry failed jobs or process pending conversations. Rebuilding the index, processing conversations and retrying jobs can call paid providers. Filter AstrBot logs by the plugin name for further diagnostics. Remove private information before sharing logs.
 
+Click **刷新诊断** for open, queued, running and failed fragments, capacity and token estimate reuse. **最近处理** shows up to 32 status events in memory, including intake, model rejection, rate limiting, writes, errors, misses and fallback. It contains no message text
+
 - **立即备份** creates a local backup on the server. To restore an existing backup, select it, type **恢复** and confirm. Restoration first backs up the current state and applies deletion protection. Old backup files may still contain subsequently deleted records. Protect them and remove obsolete copies separately.
-- **按用户、人格或会话清理** requires at least one user, persona or source session. Blank fields leave that dimension unrestricted. Click **预览清理范围** and check the memory, source evidence and profile counts. Even a zero-memory scope may contain evidence. Type **清理** to confirm permanent removal. If the affected data changes, preview the scope again.
+- **按用户、人格或会话清理** offers six linked selectors. Search by identifier or a loaded display name. Choose **不限** to clear a filter. Select at least one user, persona or source session. Click **预览清理范围** to check IDs, memories, raw evidence and profiles. Type **清理** to confirm permanent removal. If the data changes, preview the scope again

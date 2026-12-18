@@ -1,15 +1,28 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+import { isQQ, qqName } from '../qq'
 import { computed, ref, useId } from 'vue'
-import { Plus, RotateCcw } from '@lucide/vue'
+import { Eye, Plus, RotateCcw, Undo2 } from '@lucide/vue'
 import { displayValue, invalid, normalized } from '../configuration'
 import { compact, memoryOwner } from '../format'
 import { modes, scopes, providerSlots, type Identity, type Settings, type Value } from '../types'
 import { overview } from '../workspace'
 
 const props = defineProps<{ name: string; settings: Settings }>()
+const emit = defineEmits<{ preview: [key: string] }>()
 const v = defineModel<Value>({ required: true })
+
 const input = useId()
 const field = computed(() => props.settings.schema[props.name])
+const title = computed(() => field.value.description)
+const help = computed(() => field.value.hint)
+const nonDefault = computed(
+  () => JSON.stringify(normalized(field.value, v.value)) !== JSON.stringify(field.value.default),
+)
+function restore(defaults: boolean) {
+  const value = defaults ? field.value.default : props.settings.values[props.name]
+  v.value = Array.isArray(value) ? [...value] : value
+}
 const limits = computed(() => props.settings.bounds[props.name])
 const changed = computed(
   () =>
@@ -31,6 +44,42 @@ const lists = computed({
   get: () => (Array.isArray(v.value) ? v.value.join('\n') : ''),
   set: (value: string) => (v.value = value.split(/\r?\n/)),
 })
+const session = ref('')
+const sessionChoices = computed(() =>
+  [
+    ...new Set([
+      ...props.settings.sessions,
+      ...(overview.value?.identities.map((item) => item.source_session_id) ?? []),
+    ]),
+  ].filter((s) => /^[^:\s]+:(?:GroupMessage|FriendMessage):.+$/.test(s)),
+)
+const sessionOptions = computed(() =>
+  sessionChoices.value.map((value) => {
+    const identity = overview.value?.identities.find((i) => i.source_session_id === value && isQQ(i))
+    const group = value.includes(':GroupMessage:')
+    const label = identity ? qqName(identity, group) : ''
+    return {
+      value,
+      label: (group ? '群聊 · ' : '私聊 · ') + (label || value),
+      hint: label ? value : '',
+      identity,
+      group,
+    }
+  }),
+)
+function addSession() {
+  if (!session.value) return
+  lists.value = [
+    ...new Set([
+      ...lists.value
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean),
+      session.value,
+    ]),
+  ].join('\n')
+  session.value = ''
+}
 const tag = ref(-1)
 const recipient = ref(-1)
 function pickRule() {
@@ -65,15 +114,50 @@ function optionLabel(i: Identity) {
 <template>
   <div
     class="setting-row"
-    :class="{ flag: field.type === 'bool', wide: field.type === 'list' }"
+    :class="{
+      flag: field.type === 'bool',
+      wide: field.type === 'list' || field.type === 'text',
+    }"
     :data-setting="name"
   >
     <div class="label">
-      <label :for="input"
-        >{{ field.description }} <span class="dot accent" v-if="changed" title="未保存"></span
-      ></label>
-      <p v-if="field.hint" class="hint" :id="input + '-hint'">{{ field.hint }}</p>
-      <small class="soft" v-if="field.type !== 'bool' && field.type !== 'list'"
+      <div class="row tight wrap setting-title">
+        <label :for="input"
+          >{{ title }} <span class="dot accent" v-if="changed" title="未保存"></span
+        ></label>
+        <button
+          type="button"
+          class="icon-btn ghost reset-field"
+          v-if="nonDefault"
+          :aria-label="'将' + title + '重置为默认值'"
+          title="重置为默认值"
+          @click="restore(true)"
+        >
+          <RotateCcw />
+        </button>
+        <button
+          v-if="changed"
+          type="button"
+          class="icon-btn ghost reset-field"
+          :aria-label="'撤销' + title + '的修改'"
+          title="撤销这项修改，回到已保存的值"
+          @click="restore(false)"
+        >
+          <Undo2 />
+        </button>
+        <button
+          class="btn small ghost preview"
+          v-if="field.type === 'text'"
+          type="button"
+          :disabled="!!issue"
+          :aria-label="'预览' + title + '提示词'"
+          @click="emit('preview', name)"
+        >
+          <Eye />预览
+        </button>
+      </div>
+      <p v-if="help" class="hint" :id="input + '-hint'">{{ help }}</p>
+      <small class="soft" v-if="!['bool', 'text', 'list'].includes(field.type)"
         >默认
         {{
           compact(
@@ -106,18 +190,29 @@ function optionLabel(i: Identity) {
             :aria-invalid="!!issue"
           />
         </template>
-        <select v-else-if="field._special?.startsWith('select_provider')" :id="input" v-model="v">
-          <option value="">{{ providerSlots[name as keyof typeof providerSlots].fallback }}</option>
-          <option v-if="v && !models.some((m) => m.id === v)" :value="v">{{ v }}（不可用）</option>
-          <option v-for="m of models" :key="m.id" :value="m.id">
-            {{ m.id }}{{ m.model && m.model !== m.id ? ' · ' + m.model : '' }}
-          </option>
-        </select>
-        <select v-else-if="field.options && field.type !== 'list'" :id="input" v-model="v">
-          <option v-for="(option, i) in field.options" :key="option" :value="option">
-            {{ field.labels?.[i] ?? options[option] ?? option }}
-          </option>
-        </select>
+        <Choice
+          v-else-if="field._special?.startsWith('select_provider')"
+          :id="input"
+          v-model="v"
+          :options="[
+            { value: '', label: providerSlots[name as keyof typeof providerSlots].fallback },
+            ...(typeof v === 'string' && v && !models.some((m) => m.id === v)
+              ? [{ value: v, label: v + '（不可用）' }]
+              : []),
+            ...models.map((m) => ({
+              value: m.id,
+              label: m.id + (m.model && m.model !== m.id ? ' · ' + m.model : ''),
+            })),
+          ]"
+        />
+        <Choice
+          v-else-if="field.options && field.type !== 'list'"
+          :id="input"
+          v-model="v"
+          :options="
+            field.options.map((o, i) => ({ value: o, label: field.labels?.[i] ?? options[o] ?? o }))
+          "
+        />
         <textarea
           v-else-if="field.type === 'list'"
           :id="input"
@@ -127,7 +222,17 @@ function optionLabel(i: Identity) {
           placeholder="每行一项，留空表示空列表"
           :aria-invalid="!!issue"
         />
-        <textarea v-else-if="field.type === 'text'" :id="input" v-model="textValue" maxlength="256" />
+        <textarea
+          v-else-if="field.type === 'text'"
+          :id="input"
+          v-model="textValue"
+          :rows="name === 'prompt_extract' ? 6 : 3"
+          spellcheck="false"
+          class="prompt-input"
+          :placeholder="String(field.default)"
+          :aria-describedby="input + '-hint'"
+          :aria-invalid="!!issue"
+        />
         <input
           v-else
           :id="input"
@@ -137,29 +242,55 @@ function optionLabel(i: Identity) {
           autocomplete="off"
           :aria-invalid="!!issue"
         />
-        <button
-          v-if="changed"
-          class="icon-btn ghost"
-          type="button"
-          :aria-label="'撤销' + field.description + '的修改'"
-          title="撤销这项修改"
-          @click="v = settings.values[name]"
-        >
-          <RotateCcw />
-        </button>
+      </div>
+      <div v-if="field.type === 'text'" class="row between wrap counter">
+        <small>{{ nonDefault ? '已自定义' : '使用默认提示词' }} · 留空恢复默认</small>
+        <small :class="{ danger: !!issue }">{{ [...textValue].length }} / {{ field._max_chars }} 字</small>
+      </div>
+      <div
+        class="rule-builder input-line"
+        v-if="name === 'capture_sessions' || name === 'isolated_sessions'"
+      >
+        <Choice
+          v-model="session"
+          :aria-label="'选择' + field.description + '会话'"
+          placeholder="从最近的会话中选择"
+          searchable
+          :options="sessionOptions"
+        />
+        <button type="button" class="btn" :disabled="!session" @click="addSession"><Plus />加入</button>
       </div>
       <div
         v-if="['shared_bots', 'custom_rules'].includes(name) && overview?.identities.length"
         class="rule-builder input-line"
       >
-        <select v-model="tag" aria-label="选择共享来源">
-          <option :value="-1" disabled>选择已有来源</option>
-          <option v-for="(i, n) in overview.identities" :key="n" :value="n">{{ optionLabel(i) }}</option>
-        </select>
-        <select v-if="name === 'custom_rules'" v-model="recipient" aria-label="选择授权对象">
-          <option :value="-1" disabled>选择授权对象</option>
-          <option v-for="(i, n) in overview.identities" :key="n" :value="n">{{ optionLabel(i) }}</option>
-        </select>
+        <Choice
+          v-model="tag"
+          aria-label="选择共享来源"
+          :options="[
+            { value: -1, label: '选择已有来源', disabled: true },
+            ...overview.identities.map((i, n) => ({
+              value: n,
+              label: optionLabel(i),
+              identity: i,
+              hint: i.user_id,
+            })),
+          ]"
+        />
+        <Choice
+          v-if="name === 'custom_rules'"
+          v-model="recipient"
+          aria-label="选择授权对象"
+          :options="[
+            { value: -1, label: '选择授权对象', disabled: true },
+            ...overview.identities.map((i, n) => ({
+              value: n,
+              label: optionLabel(i),
+              identity: i,
+              hint: i.user_id,
+            })),
+          ]"
+        />
         <button
           type="button"
           class="btn"
@@ -173,7 +304,7 @@ function optionLabel(i: Identity) {
       <small
         class="warning"
         v-if="field._special?.startsWith('select_provider') && v && !models.some((m) => m.id === v)"
-        >此实例当前不可用，请核对 AstrBot 的模型配置。</small
+        >此实例当前不可用，请核对 AstrBot 的模型配置</small
       >
     </div>
   </div>
@@ -189,6 +320,33 @@ function optionLabel(i: Identity) {
 }
 .setting-row + .setting-row {
   border-top: 1px solid var(--line);
+}
+.setting-title {
+  min-height: 30px;
+}
+.setting-title .reset-field {
+  width: 30px;
+  height: 30px;
+  flex: none;
+  color: var(--muted);
+}
+.setting-title .reset-field:hover,
+.setting-title .reset-field:focus-visible {
+  color: var(--primary);
+}
+.setting-title .reset-field svg {
+  width: 16px;
+  height: 16px;
+}
+.preview {
+  margin-left: auto;
+}
+.prompt-input {
+  line-height: 1.65;
+  resize: vertical;
+}
+.counter {
+  color: var(--muted);
 }
 .setting-row.flag {
   grid-template-columns: minmax(0, 1fr) auto;
@@ -219,6 +377,10 @@ function optionLabel(i: Identity) {
 }
 .rule-builder {
   align-items: center;
+}
+.rule-builder .choice {
+  flex: 1;
+  min-width: 0;
 }
 .wide {
   grid-template-columns: minmax(0, 1fr);

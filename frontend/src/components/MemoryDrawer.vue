@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import QQBadge from './QQBadge.vue'
+import { isQQ } from '../qq'
 import { computed, ref, watch } from 'vue'
 import {
   Archive,
@@ -18,6 +20,7 @@ import {
 import { post, useLoad } from '../api'
 import { compact, dayText, memoryOwner, numberText, percent, stamp } from '../format'
 import {
+  speakerLabels,
   entityKinds,
   identityFields,
   planStates,
@@ -55,6 +58,8 @@ const chart = computed(() => {
 })
 const origins: Record<string, string> = {
   auto: '自动提取',
+  assistant: '自动提取',
+  summary: '情景摘要',
   manual: '手动记录',
   admin: '管理员录入',
   image: '图片描述',
@@ -65,7 +70,7 @@ const origins: Record<string, string> = {
 }
 const roles: Record<string, string> = {
   user: '用户',
-  assistant: '机器人',
+  assistant: '自身回复',
   image: '图片描述',
   manual: '手动录入',
 }
@@ -81,10 +86,7 @@ watch(
 )
 async function close(cancel = false) {
   if (mutation.value) return
-  if (
-    dirty.value &&
-    !(await confirmAction('舍弃编辑内容？', '已填写但尚未保存的内容会丢失。', '舍弃', true))
-  )
+  if (dirty.value && !(await confirmAction('舍弃编辑内容？', '已填写但尚未保存的内容会丢失', '舍弃', true)))
     return
   dirty.value = false
   if (cancel && props.source.id) editing.value = false
@@ -110,7 +112,7 @@ async function apply(action: BatchAction) {
       memoryOwner(m) +
         '\n「' +
         compact(m.text, 95) +
-        '」\n选择任一版本都会删除整条历史版本链，以及关联的原文和派生摘要，无法撤销。',
+        '」\n选择任一版本都会删除整条历史版本链，以及关联的原文和派生摘要，无法撤销',
       '彻底删除',
       true,
     ))
@@ -146,7 +148,11 @@ async function apply(action: BatchAction) {
             <h3>
               {{ types[memory.kind] }} <Pin v-if="memory.pinned" class="accent" aria-label="已固定" />
             </h3>
-            <span class="hint">{{ memoryOwner(memory) }}</span>
+            <span v-if="isQQ(memory)" class="row tight wrap hint"
+              ><QQBadge :identity="memory" /><span>· {{ memory.persona_id }}</span
+              ><QQBadge v-if="memory.group_id" :identity="memory" group
+            /></span>
+            <span v-else class="hint">{{ memoryOwner(memory) }}</span>
           </div>
           <span class="badge" :class="memory.state"><i class="dot" />{{ states[memory.state] }}</span>
         </div>
@@ -155,7 +161,15 @@ async function apply(action: BatchAction) {
           <template v-if="memory.attribute"
             ><dt>关联事实</dt>
             <dd>
-              {{ [memory.subject, memory.attribute, memory.value].filter(Boolean).join(' · ') }}
+              {{
+                [
+                  speakerLabels[memory.subject] || (memory.subject === 'image' ? '图片描述' : '发言者'),
+                  memory.attribute,
+                  memory.value,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')
+              }}
             </dd></template
           >
           <template v-if="memory.plan_status"
@@ -166,14 +180,15 @@ async function apply(action: BatchAction) {
         <div class="row wrap tight">
           <span class="badge indigo"><Shield />{{ scopes[memory.scope] }}</span>
           <span class="badge">{{ visibilityLabels[memory.visibility] }}</span>
+          <span v-if="speakerLabels[memory.subject]" class="badge indigo">{{
+            speakerLabels[memory.subject]
+          }}</span>
           <span class="badge">{{ origins[memory.source] || memory.source }}</span>
           <span class="hint push">修订 {{ memory.revision }}</span>
         </div>
         <p v-if="detail.value.reason" class="notice"><Sparkles />最近召回 · {{ detail.value.reason }}</p>
         <p v-else class="hint">暂无最近召回原因</p>
-        <p v-if="historical" class="notice warning">
-          <Info />历史版本只读。请通过历史版本列表查看后续修订。
-        </p>
+        <p v-if="historical" class="notice warning"><Info />历史版本只读。请通过历史版本列表查看后续修订</p>
       </div>
       <section class="inset stack">
         <dl class="metric-grid">
@@ -190,6 +205,9 @@ async function apply(action: BatchAction) {
             <dd>{{ percent(memory.activity) }}</dd>
           </div>
         </dl>
+        <p v-if="memory.source === 'auto'" class="hint">
+          置信度是写入时的参考分，不能当作真实准确率。请结合来源消息核对
+        </p>
         <dl class="kv">
           <dt>动态半衰期</dt>
           <dd>{{ dayText(memory.half_life) }}</dd>
@@ -208,9 +226,9 @@ async function apply(action: BatchAction) {
             :maximum="100"
             unit="%"
           />
-          <p class="hint">按当前半衰期推算，假设之后不再强化。</p>
+          <p class="hint">按当前半衰期推算，假设之后不再强化</p>
         </template>
-        <p v-if="memory.pinned" class="hint">固定后不自然衰减，召回仍取决于相关性和预算。</p>
+        <p v-if="memory.pinned" class="hint">固定后不自然衰减，召回仍取决于相关性和预算</p>
       </section>
       <section class="stack">
         <h3 class="row"><CalendarDays class="accent" />时间信息</h3>
@@ -241,16 +259,21 @@ async function apply(action: BatchAction) {
           <MessageSquareText /> 来源消息 <small>{{ detail.value.evidence.length }} 条</small>
         </summary>
         <div class="stack">
-          <p v-if="!detail.value.evidence.length" class="hint">
-            没有可展示的来源片段，原文可能已过保留期。
-          </p>
+          <p v-if="!detail.value.evidence.length" class="hint">没有可展示的来源片段，原文可能已过保留期</p>
           <article v-for="e in detail.value.evidence" :key="e.id" class="evidence inset stack tight">
             <div class="row between wrap">
-              <strong>{{ e.sender }} · {{ roles[e.role] || e.role }}</strong
+              <strong class="row tight"
+                ><span v-if="e.role === 'assistant'">{{ memory.persona_id }}</span
+                ><QQBadge
+                  v-else-if="isQQ(memory) && memory.user_id === e.sender"
+                  :identity="memory"
+                  show-id
+                /><span v-else>{{ e.sender }}</span> · {{ roles[e.role] || e.role }}</strong
               ><time class="hint">{{ stamp(e.at) }}</time>
             </div>
             <p class="pre">{{ e.text }}</p>
-            <small class="muted"
+            <small v-if="e.role === 'assistant'" class="muted">回复消息 {{ e.reply_to || '—' }}</small>
+            <small v-else class="muted"
               >消息 {{ e.message_id || '—' }} <span v-if="e.reply_to"> · 引用 {{ e.reply_to }}</span></small
             >
             <small v-if="e.source_session_id" class="muted">会话 {{ e.source_session_id }}</small>
@@ -258,7 +281,10 @@ async function apply(action: BatchAction) {
           <dl class="kv">
             <template v-for="(name, k) in identityFields" :key="k"
               ><dt>{{ name }}</dt>
-              <dd>{{ memory[k] || '—' }}</dd></template
+              <dd v-if="isQQ(memory) && (k === 'user_id' || (k === 'group_id' && memory.group_id))">
+                <QQBadge :identity="memory" :group="k === 'group_id'" show-id />
+              </dd>
+              <dd v-else>{{ memory[k] || '—' }}</dd></template
             >
           </dl>
         </div>

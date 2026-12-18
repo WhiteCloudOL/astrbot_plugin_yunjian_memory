@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import PurgeChoice from './PurgeChoice.vue'
 import { computed, reactive } from 'vue'
 import { ShieldAlert, Trash2 } from '@lucide/vue'
 import { post, explain } from '../api'
@@ -31,8 +32,8 @@ async function run() {
   }
   const { count, evidence_count, profile_count, snapshot } = preview
   if (!snapshot || ![count, evidence_count, profile_count].every((n) => Number.isSafeInteger(n) && n >= 0))
-    return notify('清理预览不完整，请刷新后重试。', true)
-  if (!count && !evidence_count && !profile_count) return notify('该范围内没有可清理的数据。')
+    return notify('清理预览不完整，请刷新后重试', true)
+  if (!count && !evidence_count && !profile_count) return notify('该范围内没有可清理的数据')
   const summary =
     '记忆 ' +
     numberText(count) +
@@ -40,11 +41,11 @@ async function run() {
     numberText(evidence_count) +
     ' 条、人物档案 ' +
     numberText(profile_count) +
-    ' 份。'
+    ' 份'
   if (
     !(await confirmAction(
       '彻底清理所选范围？',
-      scope + '\n' + summary + '\n未指定的条件包括全部来源。清理包含对应的历史版本与派生摘要，无法撤销。',
+      scope + '\n' + summary + '\n未指定的条件包括全部来源。清理包含对应的历史版本与派生摘要，无法撤销',
       '彻底清理',
       true,
       '清理',
@@ -63,8 +64,8 @@ async function run() {
     <p class="notice danger">
       <ShieldAlert />清理会彻底删除范围内的记忆。{{
         identity
-          ? '包括此身份在该人格下的私聊和群聊记录。'
-          : '至少指定用户、人格或来源会话。留空的字段不限制范围。'
+          ? '包括此身份在该人格下的私聊和群聊记录'
+          : '至少指定用户、人格或来源会话。留空的字段不限制范围'
       }}
     </p>
     <dl v-if="identity" class="kv">
@@ -75,13 +76,30 @@ async function run() {
         ></template
       >
     </dl>
-    <div v-else class="field-grid">
-      <label class="field" v-for="k in keys" :key="k"
-        >{{ identityFields[k]
-        }}<input type="text" v-model.trim="filters[k]" maxlength="256" :disabled="mutation"
-      /></label>
-    </div>
+    <template v-else
+      ><p class="hint">
+        选择任一条件后，其他菜单只列出与之匹配的记录。按名称或 ID 搜索，确认时以原始 ID 为准
+      </p>
+      <div class="field-grid">
+        <PurgeChoice
+          v-for="k in keys"
+          :key="k"
+          :filters="filters"
+          :field="k"
+          :disabled="mutation"
+          v-model="filters[k]"
+        /></div
+    ></template>
     <div class="row end">
+      <button
+        v-if="!identity"
+        type="button"
+        class="btn ghost"
+        :disabled="mutation || !Object.values(filters).some(Boolean)"
+        @click="keys.forEach((k) => (filters[k] = ''))"
+      >
+        清空条件
+      </button>
       <button type="submit" class="btn danger" :disabled="mutation || !valid">
         <Trash2 />预览清理范围
       </button>

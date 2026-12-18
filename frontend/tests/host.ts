@@ -1,9 +1,17 @@
 import { readFileSync, existsSync } from 'node:fs'
 import { extname, resolve, sep } from 'node:path'
-import { expect, type Page, type Frame } from '@playwright/test'
+import { expect, type Page, type Frame, type Locator } from '@playwright/test'
 import { identityOf } from '../src/format'
 import type { Memory, Model, Routes } from '../src/types'
 import { demoSettings, exampleGraph, jobs, labResult, models, person, sample, trend } from './examples'
+
+export async function pick(trigger: Locator, value: string) {
+  await trigger.click()
+  await expect(trigger).toHaveAttribute('aria-expanded', 'true')
+  const list = trigger.locator('xpath=ancestor::html').getByRole('listbox')
+  await list.locator('[role="option"][data-value=' + JSON.stringify(value) + ']').click()
+  await expect(list).toHaveCount(0)
+}
 
 type Command = { [K in keyof Routes]: { endpoint: K; body: Routes[K][0] } }[keyof Routes]
 const parentOrigin = 'https://yunjian.test'
@@ -81,6 +89,10 @@ export class Sandbox {
   large = false
   delay = 0
   private hold?: Promise<void>
+  photos: string[] = []
+  photoActive = 0
+  photoPeak = 0
+  mockQQ = false
   controlClock = false
   settings = demoSettings()
   rows = Array.from({ length: 36 }, (_, i) => sample(i))
@@ -115,6 +127,28 @@ export class Sandbox {
     }
     const warnings = this.offline ? ['已选向量模型不可用，当前使用本地检索。'] : []
     const state = {
+      window_counts: {
+        messages: 25,
+        chars: 6000,
+        max_writes: 8,
+        windows: [
+          {
+            size: 1,
+            chars: 36,
+            first_at: 1797534000,
+            last_at: 1797534000,
+            ready_at: 1797537600,
+          },
+        ],
+        open: 1,
+        pending: 1,
+        running: 0,
+        failed: 1,
+        active: 2,
+        limit: 1000,
+        paused: false,
+        quota_exhausted: false,
+      },
       models: this.providers,
       db_bytes: 28475392,
       jobs,
@@ -126,6 +160,8 @@ export class Sandbox {
       case 'overview': {
         return {
           ...state,
+          default_scope: this.settings.values.default_scope,
+          window_sources: [identityOf(sample(0))],
           total: !this.rows.length ? 0 : this.large ? 100000 : 852,
           active: this.rows.length ? (this.large ? 99496 : 486) : 0,
           fading: this.rows.length ? 172 : 0,
@@ -151,6 +187,12 @@ export class Sandbox {
       }
       case 'settings':
         return this.settings
+      case 'preview_prompt':
+        return {
+          text: String(request.body.values[request.body.field]) + '\n示例材料',
+          estimated_tokens: 120,
+          counter: 'AstrBot',
+        }
       case 'configure': {
         this.settings = { ...this.settings, version: 'fixture-2', values: request.body.values }
         return this.settings
@@ -195,8 +237,8 @@ export class Sandbox {
               text: m.text,
               sender: m.user_id,
               at: m.created_at,
-              role: 'user',
-              reply_to: '',
+              role: m.subject === 'assistant' ? 'assistant' : 'user',
+              reply_to: m.subject === 'assistant' ? 'source-1' : '',
               source_session_id: m.source_session_id,
             },
           ],
@@ -220,6 +262,23 @@ export class Sandbox {
             if (action === 'pin' || action === 'unpin') m.pinned = action === 'pin'
           }
         return { count: ids.length }
+      }
+      case 'qq_display':
+        return {
+          items: request.body.targets.map((i) => ({
+            user: i.group_id ? '云朵同学' : '晴空',
+            group: i.group_id ? '摄影小组' : '',
+          })),
+        }
+      case 'purge_options': {
+        const { field, filters, q, after } = request.body
+        const rows = new Map()
+        for (const m of this.rows) {
+          if (Object.entries(filters).some(([k, v]) => m[k as keyof Memory] !== v)) continue
+          const value = m[field]
+          if (value > after && value.includes(q)) rows.set(value, { value, identity: identityOf(m) })
+        }
+        return { items: Array.from(rows.values()).slice(0, 60), more: rows.size > 60 }
       }
       case 'purge':
         return {
@@ -291,8 +350,8 @@ export class Sandbox {
           trend.reduce((s, row) => s + row[k], 0)
         return {
           ...state,
-          models: ['demo-chat', 'bge-text'],
-          tasks: ['recall', 'chat'],
+          models: ['memory-llm', 'bge-text'],
+          tasks: ['recall', 'extract', 'embedding', 'rerank', 'deep', 'tool'],
           trend,
           input: sum('input'),
           output: sum('output'),
@@ -303,9 +362,38 @@ export class Sandbox {
           rerank: sum('rerank'),
           extract: sum('extract'),
           deep: sum('deep'),
-          cache_read: null,
-          cache_miss: null,
+          cache_read: Math.round(sum('input') * 0.38),
+          cache_miss: sum('input') - Math.round(sum('input') * 0.38),
+          cache_write: null,
           cache_rate: 0.724,
+          checks: 250,
+          hits: 181,
+          estimate_source: 'AstrBot',
+          provider_cache_rate: 0.38,
+          sources: [
+            {
+              task: 'extract',
+              input: sum('input') - 8_000,
+              output: sum('output') - 400,
+              cache_read: Math.round(sum('input') * 0.38) - 2000,
+              cache_miss: sum('input') - Math.round(sum('input') * 0.38) - 6000,
+              cache_write: null,
+              reported: 60,
+              samples: 60,
+              provider_cache_rate: (Math.round(sum('input') * 0.38) - 2000) / (sum('input') - 8000),
+            },
+            {
+              task: 'deep',
+              input: 8000,
+              output: 400,
+              cache_read: 2000,
+              cache_miss: 6000,
+              cache_write: null,
+              reported: 8,
+              samples: 8,
+              provider_cache_rate: 0.25,
+            },
+          ],
           p50: 12.4,
           p95: 59.6,
           p99: 113.5,
@@ -319,7 +407,15 @@ export class Sandbox {
         return {
           ...state,
           fts: true,
-          schema_version: 1,
+          schema_version: 7,
+          counter: { source: 'AstrBot', hits: 33, checks: 50 },
+          activity: [
+            { state: 'waiting', at: 1797534000 },
+            { state: 'instant', at: 1797533999 },
+            { state: 'online_timeout', at: 1797533998 },
+          ],
+          pending_evidence: 3,
+          failure_counts: [{ category: 'TimeoutError', total: 3, last_at: 1797533999 }],
           integrity: 'ok',
           backups: [{ name: 'example-backup.sqlite', bytes: 5898253, created_at: 1797534000 }],
         }
@@ -347,6 +443,19 @@ export class Sandbox {
     })
     await page.route('**/*', async (route) => {
       const url = new URL(route.request().url())
+      if (this.mockQQ && ['https://p.qlogo.cn', 'https://q1.qlogo.cn'].includes(url.origin)) {
+        if (route.request().headers().referer) this.errors.push('Referrer sent to avatar host')
+        this.photos.push(url.href)
+        this.photoPeak = Math.max(this.photoPeak, ++this.photoActive)
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        this.photoActive--
+        if (url.searchParams.get('nk') === '22334455')
+          return route.fulfill({ contentType: 'image/png', body: 'unavailable' })
+        return route.fulfill({
+          contentType: 'image/svg+xml',
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><circle cx="50" cy="50" r="50" fill="#435ac8"/><path d="M24 60L45 40L56 50L66 40L81 60Z" fill="white"/></svg>',
+        })
+      }
       if (url.origin !== parentOrigin) {
         this.errors.push('Unexpected external request')
         return route.abort()

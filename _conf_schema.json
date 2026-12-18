@@ -3,28 +3,28 @@
     "description": "记忆提取模型",
     "type": "string",
     "default": "",
-    "hint": "留空时使用消息所选的对话模型。无可用模型时使用本地规则。",
+    "hint": "留空时使用采集时所在会话的对话模型。自动写入需要 LLM，失败保留任务并有限重试",
     "_special": "select_provider"
   },
   "embedding_provider": {
     "description": "向量模型",
     "type": "string",
     "default": "",
-    "hint": "可留空。未配置时使用本地全文、事实和关系检索。",
+    "hint": "可留空。未配置时使用本地全文、事实和关系检索",
     "_special": "select_provider_embedding"
   },
   "rerank_provider": {
     "description": "重排序模型",
     "type": "string",
     "default": "",
-    "hint": "仅在启用重排序且候选需要区分时调用。",
+    "hint": "仅在启用重排序且候选需要区分时调用",
     "_special": "select_provider_rerank"
   },
   "deep_provider": {
     "description": "深度回忆模型",
     "type": "string",
     "default": "",
-    "hint": "仅启用深度校验时使用，留空复用提取模型。",
+    "hint": "仅启用深度校验时使用，留空复用提取模型",
     "_special": "select_provider",
     "_advanced": true
   },
@@ -37,19 +37,71 @@
         "description": "自动采集",
         "type": "bool",
         "default": true,
-        "hint": "仅处理触发模型请求的本人消息，可用 /云笺 暂停 逐人关闭。"
+        "hint": "关闭后，被动和模型请求两条自动采集路径都停止。手动记住与召回独立。可用 /云笺 暂停 逐人关闭"
       },
-      "use_llm": {
-        "description": "批量使用提取模型",
+      "full_capture": {
+        "description": "全量记忆",
         "type": "bool",
         "default": true,
-        "hint": "关闭后仍可本地提取和手动记住。"
+        "hint": "未唤醒的群消息也可能被采集。仅处理宿主转交且可核实身份的有效内容。关闭后仅在进入 LLM 请求时自动采集"
+      },
+      "capture_whitelist_enabled": {
+        "description": "启用采集白名单",
+        "type": "bool",
+        "default": false,
+        "hint": "仅影响自动采集。开启且名单为空时不采集。原有允许、排除、暂停和隔离规则始终生效"
+      },
+      "capture_sessions": {
+        "description": "采集白名单",
+        "type": "list",
+        "default": [],
+        "hint": "每项为完整会话标识 UMO，如 qq:GroupMessage:123 或 qq:FriendMessage:456。精确匹配，保留会话隔离后缀"
+      },
+      "instant_llm": {
+        "description": "即时 LLM",
+        "type": "bool",
+        "default": false,
+        "hint": "默认按窗口合并请求。开启后新消息逐条排队交给 LLM，仍受并发和间隔限制。群聊可能显著增加费用，消息之间也缺少上下文。手动记住不受影响"
+      },
+      "use_llm": {
+        "description": "启用自动模型处理",
+        "type": "bool",
+        "default": true,
+        "hint": "关闭后只暂存合格消息，不发送提取请求，也不改由本地规则入库。恢复时在容量和保留期限内继续。要停止采集，请关闭自动采集"
+      },
+      "extract_detail": {
+        "description": "记忆提取侧重",
+        "type": "string",
+        "default": "日常",
+        "options": [
+          "精简",
+          "日常",
+          "细致"
+        ],
+        "hint": "精简优先保留一件事的主要经过和结论，日常兼顾相处细节与长期信息，细致多关注不同人物、尝试和反馈。三档共用你编辑的提示词"
+      },
+      "model_min_confidence": {
+        "description": "模型最低采信分",
+        "type": "float",
+        "default": 0.65,
+        "hint": "仅接受能对应来源且达到此分值的归纳。分数由模型提供，不能当作统计准确率",
+        "slider": {
+          "min": 0.5,
+          "max": 1,
+          "step": 0.05
+        }
+      },
+      "capture_replies": {
+        "description": "记忆自身回复",
+        "type": "bool",
+        "default": true,
+        "hint": "将宿主确认已发送的自身文字回复与当前对话一起交给提取模型，独立标注说话方。未发出的草稿、其他账号的自动消息和无法确认发送的片段会跳过"
       },
       "image_captions": {
         "description": "利用已有图片描述",
         "type": "bool",
         "default": true,
-        "hint": "仅处理宿主已提供的文字说明，不保存图片。"
+        "hint": "仅处理宿主已提供的文字说明，不保存图片"
       },
       "activity_log": {
         "description": "记忆日志详细程度",
@@ -60,46 +112,58 @@
           "标准",
           "详细"
         ],
-        "hint": "标准在 INFO 显示写入和召回结果。详细增加写入分类、候选数与预算。排队、模型调用与检索阶段在 DEBUG 显示，可在 AstrBot 实时日志搜索 YunJian model。关闭不影响警告与错误。"
+        "hint": "标准在 INFO 显示写入和召回结果。详细增加写入分类、候选数与预算。排队、模型调用与检索阶段在 DEBUG 显示，可在 AstrBot 实时日志搜索 YunJian model。关闭不影响警告与错误"
       },
       "batch_messages": {
-        "description": "每批有效消息数",
+        "description": "每个窗口最多消息数",
         "type": "int",
-        "default": 8,
-        "hint": "单人单会话独立计数。",
+        "default": 25,
+        "hint": "同一发言者、会话、人格和模型独立计数，含允许采集的自身回复。达到条数、字数或空闲期限就整理。即时 LLM 开启后不等待窗口",
         "slider": {
           "min": 2,
+          "max": 100,
+          "step": 1
+        }
+      },
+      "extract_limit": {
+        "description": "每个窗口最多写入记忆数",
+        "type": "int",
+        "default": 8,
+        "hint": "一个窗口只发起一次提取请求，优先把同一件事的进展归纳在一起。单独的事实和情景摘要合计不超过此值，内容少时可以一条都不写。手动记住不占名额",
+        "slider": {
+          "min": 1,
           "max": 32,
           "step": 1
         }
       },
       "batch_chars": {
-        "description": "按累计字数提前整理",
+        "description": "窗口字数上限",
         "type": "int",
-        "default": 1800,
+        "default": 6000,
         "slider": {
           "min": 200,
           "max": 8000,
           "step": 1
         },
-        "_advanced": true
+        "_advanced": true,
+        "hint": "达到上限时提前处理。首条超出窗口字数时单独处理，不截断正文"
       },
       "idle_seconds": {
-        "description": "空闲后整理（秒）",
+        "description": "窗口空闲等待（秒）",
         "type": "int",
-        "default": 900,
+        "default": 3600,
         "slider": {
           "min": 30,
           "max": 86400,
           "step": 1
         },
-        "_advanced": true
+        "hint": "从最后一条消息开始计时，新消息会顺延。空闲到期、条数或字数达到上限时整理，跨天和切换模型会分窗。手动总结可提前处理"
       },
       "auto_summary": {
         "description": "保存有依据的情景摘要",
         "type": "bool",
         "default": true,
-        "hint": "不递归压缩旧摘要。",
+        "hint": "优先把一段时间内同一件事的进展、结果和回应归纳成一条，来源可单独查看。关闭后只整理独立信息，仍使用概述",
         "_advanced": true
       }
     }
@@ -113,7 +177,8 @@
         "description": "默认私人范围",
         "type": "string",
         "default": "persona_user",
-        "hint": "persona_user 同人格跨会话，session 限当前会话，user 允许同一用户跨人格。",
+        "hint": "只影响之后采集的消息和新建的手动记忆，已有记忆和排队消息保留原范围。同人格跨会话允许按需查询同一用户在其他对话窗口的记忆。会话仅限原窗口。用户允许本人跨人格回忆。群聊与私聊仍按原授权隔离",
+        "labels": ["同人格跨会话", "会话", "用户"],
         "options": [
           "persona_user",
           "session",
@@ -124,75 +189,75 @@
         "description": "读取本群公共记忆",
         "type": "bool",
         "default": true,
-        "hint": "只读明确设为群聊可见的内容。"
+        "hint": "只读明确设为群聊可见的内容"
       },
       "cross_groups": {
         "description": "人格公共记忆跨群",
         "type": "bool",
         "default": false,
-        "hint": "允许当前人格对其他群公开的 persona 记录跨群使用。",
+        "hint": "允许当前人格对其他群公开的 persona 记录跨群使用",
         "_advanced": true
       },
       "group_to_private": {
         "description": "私聊回忆自己的群发言",
         "type": "bool",
         "default": false,
-        "hint": "私聊可回忆本人在群中留下的同人格事实，不包含群原文。",
+        "hint": "私聊可回忆本人在群中留下的同人格事实，不包含群原文",
         "_advanced": true
       },
       "private_to_group": {
         "description": "允许定向共享到群",
         "type": "bool",
         "default": false,
-        "hint": "同时要求设为 custom 且命中精确授权规则。",
+        "hint": "同时要求设为 custom 且命中精确授权规则",
         "_advanced": true
       },
       "shared_bots": {
         "description": "共享的机器人实例",
         "type": "list",
         "default": [],
-        "hint": "每行填一个 JSON 数组 [平台类型,适配器实例,机器人]。仅限同平台类型、同用户、同人格的指定机器人私聊。",
+        "hint": "每行填一个 JSON 数组 [平台类型,适配器实例,机器人]。仅限同平台类型、同用户、同人格的指定机器人私聊",
         "_advanced": true
       },
       "custom_rules": {
         "description": "自定义共享规则",
         "type": "list",
         "default": [],
-        "hint": "每项为 JSON 对象，from 和 to 各含平台类型、适配器实例、机器人、人格、用户、群六个字符串的数组。仅匹配 custom 记录。",
+        "hint": "每项为 JSON 对象，from 和 to 各含平台类型、适配器实例、机器人、人格、用户、群六个字符串的数组。仅匹配 custom 记录",
         "_advanced": true
       },
       "isolated_sessions": {
         "description": "强制隔离会话",
         "type": "list",
         "default": [],
-        "hint": "每项为完整来源会话标识 UMO，不参与其他共享。"
+        "hint": "每项为完整来源会话标识 UMO，不参与其他共享"
       },
       "allow_users": {
         "description": "允许的用户",
         "type": "list",
         "default": [],
-        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先。",
+        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先",
         "_advanced": true
       },
       "deny_users": {
         "description": "排除的用户",
         "type": "list",
         "default": [],
-        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先。",
+        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先",
         "_advanced": true
       },
       "allow_groups": {
         "description": "允许的群聊",
         "type": "list",
         "default": [],
-        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先。",
+        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先",
         "_advanced": true
       },
       "deny_groups": {
         "description": "排除的群聊",
         "type": "list",
         "default": [],
-        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先。",
+        "hint": "每项一个精确 ID。允许列表为空表示不限制，排除优先",
         "_advanced": true
       }
     }
@@ -206,7 +271,7 @@
         "description": "检索策略",
         "type": "string",
         "default": "auto",
-        "hint": "auto 按意图选择。keyword 仅本地，dense 使用向量，hybrid 混合，deep 允许多视角检验。",
+        "hint": "auto 按需使用向量。keyword 聊天仅本地检索，已配置的后台向量化仍继续。dense 优先向量，hybrid 混合，deep 对复杂问题复核",
         "options": [
           "auto",
           "keyword",
@@ -219,18 +284,29 @@
         "description": "注入 Token 上限",
         "type": "int",
         "default": 1200,
-        "hint": "包含临时文本与本轮工具输出。设为 0 关闭注入。",
+        "hint": "按 AstrBot 计数器估算，包含临时文本与本轮工具输出。设为 0 关闭注入",
         "slider": {
           "min": 0,
           "max": 8000,
           "step": 1
         }
       },
+      "chat_recall_ms": {
+        "description": "首回复召回总预算（毫秒）",
+        "type": "int",
+        "default": 2000,
+        "hint": "聊天从进入钩子到临时注入共用此时限，包含排队、模型和最终授权。到时使用可用的本地结果或跳过注入。后台任务仍用单次模型超时",
+        "slider": {
+          "min": 100,
+          "max": 30000,
+          "step": 100
+        }
+      },
       "retrieval_ms": {
         "description": "本地检索预算（毫秒）",
         "type": "int",
         "default": 1200,
-        "hint": "仅计算本地检索与整理。在线模型另按单次模型超时计时，超时保留可用的本地结果。",
+        "hint": "本地检索与整理的上限。聊天时还受首回复总预算约束",
         "slider": {
           "min": 50,
           "max": 10000,
@@ -241,13 +317,13 @@
         "description": "候选重排序",
         "type": "bool",
         "default": false,
-        "hint": "需要已选的重排序模型。"
+        "hint": "需要已选的重排序模型"
       },
       "deep_llm": {
         "description": "深度回忆模型校验",
         "type": "bool",
         "default": false,
-        "hint": "可能产生额外模型费用，默认只做本地核对。"
+        "hint": "可能产生额外模型费用，默认只做本地核对"
       },
       "cache_size": {
         "description": "每级缓存上限",
@@ -275,7 +351,7 @@
         "description": "每批向量条数",
         "type": "int",
         "default": 16,
-        "hint": "对显存有限的本地模型可调小。",
+        "hint": "对显存有限的本地模型可调小",
         "slider": {
           "min": 1,
           "max": 128,
@@ -287,21 +363,21 @@
         "description": "向量模型修订号",
         "type": "string",
         "default": "",
-        "hint": "服务地址不变但模型权重替换时修改此值。",
+        "hint": "服务地址不变但模型权重替换时修改此值",
         "_advanced": true
       },
       "query_prefix": {
         "description": "查询前缀",
         "type": "string",
         "default": "",
-        "hint": "仅按模型要求填写，保留末尾空格。",
+        "hint": "仅按模型要求填写，保留末尾空格",
         "_advanced": true
       },
       "document_prefix": {
         "description": "文档前缀",
         "type": "string",
         "default": "",
-        "hint": "变更将触发后台索引重建。",
+        "hint": "变更将触发后台索引重建",
         "_advanced": true
       }
     }
@@ -315,7 +391,7 @@
         "description": "短暂状态半衰期（天）",
         "type": "float",
         "default": 0.5,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -327,7 +403,7 @@
         "description": "工作记忆半衰期（天）",
         "type": "float",
         "default": 1,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -338,7 +414,7 @@
         "description": "情绪事件半衰期（天）",
         "type": "float",
         "default": 14,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -350,7 +426,7 @@
         "description": "普通经历半衰期（天）",
         "type": "float",
         "default": 30,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -361,7 +437,7 @@
         "description": "稳定偏好半衰期（天）",
         "type": "float",
         "default": 180,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -372,7 +448,7 @@
         "description": "人物关系半衰期（天）",
         "type": "float",
         "default": 120,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -384,7 +460,7 @@
         "description": "重要经历半衰期（天）",
         "type": "float",
         "default": 365,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -396,7 +472,7 @@
         "description": "已解除固定的核心记忆半衰期（天）",
         "type": "float",
         "default": 365,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -408,7 +484,7 @@
         "description": "语义事实半衰期（天）",
         "type": "float",
         "default": 180,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -420,7 +496,7 @@
         "description": "人物档案半衰期（天）",
         "type": "float",
         "default": 365,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -432,7 +508,7 @@
         "description": "计划与约定半衰期（天）",
         "type": "float",
         "default": 30,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -444,7 +520,7 @@
         "description": "情景摘要半衰期（天）",
         "type": "float",
         "default": 60,
-        "hint": "固定记录不自然衰减。",
+        "hint": "固定记录不自然衰减",
         "slider": {
           "min": 0.05,
           "max": 3650,
@@ -456,7 +532,7 @@
         "description": "最大强化倍率",
         "type": "float",
         "default": 8,
-        "hint": "同一轮不会重复强化。",
+        "hint": "同一轮不会重复强化",
         "slider": {
           "min": 1,
           "max": 64,
@@ -475,31 +551,31 @@
         "description": "主动回忆",
         "type": "bool",
         "default": true,
-        "hint": "使用当前用户与人格的权限。"
+        "hint": "可按主题、时间或当前发言者搜索，也可单独查询同人格下本人其他会话的记忆。不会读取隔离窗口或其他用户的私人记忆"
       },
       "tool_remember": {
         "description": "按明确要求记住",
         "type": "bool",
         "default": false,
-        "hint": "默认关闭，授权后仍核验原始请求。"
+        "hint": "默认关闭，授权后仍核验原始请求"
       },
       "tool_update": {
         "description": "按明确要求修订",
         "type": "bool",
         "default": false,
-        "hint": "默认关闭，授权后仍核验原始请求。"
+        "hint": "默认关闭，授权后仍核验原始请求"
       },
       "tool_evidence": {
         "description": "读取本人来源片段",
         "type": "bool",
         "default": false,
-        "hint": "默认关闭，授权后仍核验原始请求。"
+        "hint": "默认关闭，授权后仍核验原始请求"
       },
       "tool_calls": {
         "description": "每轮工具次数",
         "type": "int",
         "default": 3,
-        "hint": "重复查询会被拦截。",
+        "hint": "重复查询会被拦截",
         "slider": {
           "min": 1,
           "max": 8,
@@ -507,17 +583,92 @@
         },
         "_advanced": true
       },
+      "tool_ms": {
+        "description": "每轮工具累计用时（毫秒）",
+        "type": "int",
+        "default": 6000,
+        "hint": "同一轮内搜索、续查与读取原文等操作共享，包含模型等待时间",
+        "slider": {
+          "min": 100,
+          "max": 120000,
+          "step": 100
+        },
+        "_advanced": true
+      },
       "tool_tokens": {
         "description": "每轮工具输出 Token 上限",
         "type": "int",
         "default": 500,
-        "hint": "同时受注入预算限制。",
+        "hint": "同时受注入预算限制",
         "slider": {
           "min": 30,
           "max": 2000,
           "step": 1
         },
         "_advanced": true
+      }
+    }
+  },
+  "prompts": {
+    "type": "object",
+    "description": "记忆提示词",
+    "collapsed": true,
+    "items": {
+      "prompt_extract": {
+        "description": "批量提取",
+        "type": "text",
+        "default": "先读完整个时间窗口，再按话题回看补充、否定和改口。把能让下次对话接得上的内容写成简洁的记忆，不逐句复读，不按消息数量分配条目。日常小事也值得记，重要性低不等于证据不足\n分清对方的经历、对方提到的他人和我的回应。保留谁做了什么、进展和结果，第三人须留原主语。我的提议或承诺只能证明我这样答过。不要把提议写成同意，把待办写成完成，把软件崩溃写成人的情绪\n保留时间、条件、否定和并列对象。有人说‘我平常喜欢骑行和摄影，你呢’，归纳为‘喜欢骑行和摄影’，保留两个爱好。以前的称呼仅作为互动经历。明确的空闲安排、身心感受、失败尝试也可记录\n跳过空泛的寒暄、孤立的追问、已收回的玩笑、重复复述和没有实际行动的操作预告。‘我去看看日志’通常没有进展，‘换了电源还是启动不了’已经是一次尝试。只保留能独立回答具体问题的记录",
+        "hint": "适用于窗口处理和即时 LLM。可调整日常经历、互动与长期资料的取舍，身份和引用由插件核对",
+        "_max_chars": 2400
+      },
+      "prompt_summary": {
+        "description": "情景摘要",
+        "type": "text",
+        "default": "把这一段时间按事件整理。先确定主题和参与者，再把分散在多条消息里的起因、尝试、变化和最终进度浓缩成一条自然的陈述。缺少结果就保留进度，不补结局。不要粘贴聊天记录、逐行摘录或写成流水账\n同一话题即使被插话打断也可合并。例如先聊到首次烤面包，后来提到忘了看发酵时间、成品发酸，可以记成‘首次烤面包时忘了看发酵时间，成品发酸’。提议和回应可放在同一条里，分开写双方的意思。独立的个人资料、明确修订或不同日期的独立事件单独整理",
+        "hint": "和批量提取共用一次请求。可描述如何合并同一事件、保留进展与时间。关闭情景摘要后不发送这段文字",
+        "_max_chars": 1000
+      },
+      "prompt_verify": {
+        "description": "召回复核",
+        "type": "text",
+        "default": "先确定问题问的是谁、哪件事和哪个时间，先分清发言时间和事情发生的时间，再逐条核对来源、主语、否定与进度。对方转述的经历保留转述关系，我提出建议只能证明我说过，不能证明对方采纳了\n问现在时用有效的新说法，问经过时保留必要的前后步骤，问结果时不能只凭计划作答。比较或求证时可同时保留原话和修订。只删无关或冲突且不能消解的项，不因一条已在本轮出现就清空其余证据。没有直接依据时留空",
+        "hint": "用于深度回忆模型，针对复杂或有冲突的候选做筛选。不能增加新记忆",
+        "_max_chars": 1500
+      },
+      "prompt_inject": {
+        "description": "对话引用",
+        "type": "text",
+        "default": "顺着话题自然接续，分清我和对方、当时和现在。只说有依据的部分，不念记录",
+        "hint": "用于本轮临时记忆和工具读回的材料。随正文计入输出预算，过长可能减少命中条数",
+        "_max_chars": 240
+      },
+      "prompt_search": {
+        "description": "主动回忆工具",
+        "type": "text",
+        "default": "线索不足时按主题查授权记忆，可跨窗口。问“另一个会话聊了什么”用 other_sessions=true，只看同人格下对方其他窗口的记忆，不用猜会话编号。问“记得我吗”用 current_speaker=true，主题可留空，不用昵称认人。问我当时的回复用“你当时说了什么”或具体话题。查经过可限定事件日期，续查用 exclude_seen=true",
+        "hint": "让聊天模型判断何时查找记忆。仅在主动回忆工具可用时发送",
+        "_max_chars": 360
+      },
+      "prompt_evidence": {
+        "description": "查看原文工具",
+        "type": "text",
+        "default": "对方明确要求核实、比较或引用原话且摘要不足时，凭本轮检索返回的编号读少量私聊原文。区分对方原话、自身回复和转述，不猜编号",
+        "hint": "仅在读取证据工具可用时发送，权限和引用范围仍由插件复核",
+        "_max_chars": 300
+      },
+      "prompt_remember": {
+        "description": "记住工具",
+        "type": "text",
+        "default": "仅在对方本轮明确要求记住时，原样保存请求中的正文。保留否定和条件，别把我的话、推测或他人的经历当作对方的资料。已处理的请求不要再写一次",
+        "hint": "仅在记住工具可用时发送，不能代替本人授权",
+        "_max_chars": 300
+      },
+      "prompt_update": {
+        "description": "修订工具",
+        "type": "text",
+        "default": "仅在对方明确要求把「旧内容」改成「新内容」时，先检索本人的旧记录，核对原文与本轮编号后按新内容原话修订。对象不清先询问，不改写自身回复、转述或共同对话",
+        "hint": "仅在修订工具可用时发送，不能修改其他人的记录",
+        "_max_chars": 300
       }
     }
   },
@@ -530,7 +681,7 @@
         "description": "每日额外模型调用上限",
         "type": "int",
         "default": 0,
-        "hint": "0 表示不限，包含后台向量建库和实验室真实调用。",
+        "hint": "0 表示不限，包含后台向量建库和实验室真实调用",
         "slider": {
           "min": 0,
           "max": 1000000,
@@ -541,7 +692,7 @@
         "description": "单次模型超时（秒）",
         "type": "int",
         "default": 60,
-        "hint": "每次向量、重排序、提取和深度校验各自的最长等待时间，30–300 秒。切换预设保留此值。上游服务可能提前断开。",
+        "hint": "单次向量、重排序、提取或深度校验上限为 30–300 秒。聊天召回、工具还有独立总预算。切换预设保留此值",
         "slider": {
           "min": 30,
           "max": 300,
@@ -557,13 +708,35 @@
           "max": 8,
           "step": 1
         },
-        "_advanced": true
+        "hint": "所有插件模型请求共享的总并发。大于 1 时给聊天召回预留一个名额"
+      },
+      "extract_concurrency": {
+        "description": "记忆提取并发上限",
+        "type": "int",
+        "default": 1,
+        "hint": "等待和处理中的提取工作数。不同来源可以并行，同一来源按顺序处理，实际并发还受模型总上限约束",
+        "slider": {
+          "min": 1,
+          "max": 8,
+          "step": 1
+        }
+      },
+      "extract_interval_ms": {
+        "description": "提取请求最小间隔（毫秒）",
+        "type": "int",
+        "default": 2000,
+        "hint": "窗口、即时、重试和重启后的积压任务共享。限制发起频率，不缩短模型响应时间",
+        "slider": {
+          "min": 100,
+          "max": 60000,
+          "step": 100
+        }
       },
       "storage_mb": {
         "description": "数据库容量上限（MiB）",
         "type": "int",
         "default": 2048,
-        "hint": "接近上限停止新采集，保留清理空间。",
+        "hint": "接近上限停止新采集，保留清理空间",
         "slider": {
           "min": 32,
           "max": 65536,
@@ -571,7 +744,7 @@
         }
       },
       "queue_limit": {
-        "description": "等待任务上限",
+        "description": "持久化队列上限（条）",
         "type": "int",
         "default": 1000,
         "slider": {
@@ -579,7 +752,7 @@
           "max": 10000,
           "step": 1
         },
-        "_advanced": true
+        "hint": "包括未满窗口、等待和在途的消息。队列满时保留已有内容并显示容量告警，终态失败另行限量保留"
       }
     }
   },
@@ -592,18 +765,30 @@
         "description": "原文保留天数",
         "type": "int",
         "default": 60,
-        "hint": "清除原文不影响长期事实。",
+        "hint": "清除原文不影响长期事实",
         "slider": {
           "min": 1,
           "max": 3650,
           "step": 1
         }
       },
+      "pending_days": {
+        "description": "待处理与失败原文保留天数",
+        "type": "int",
+        "default": 7,
+        "hint": "从消息发出时算起，同时受原文天数和条数限制。终态失败不占活跃队列，过期或超量后仅保留分类计数",
+        "slider": {
+          "min": 1,
+          "max": 30,
+          "step": 1
+        },
+        "_advanced": true
+      },
       "evidence_limit": {
         "description": "最多原文条数",
         "type": "int",
         "default": 50000,
-        "hint": "优先清理已处理的旧片段。",
+        "hint": "优先清理已处理的旧片段",
         "slider": {
           "min": 100,
           "max": 1000000,
@@ -614,7 +799,7 @@
         "description": "摘要保留天数",
         "type": "int",
         "default": 180,
-        "hint": "到期移除未固定的派生摘要。",
+        "hint": "到期移除未固定的派生摘要",
         "slider": {
           "min": 7,
           "max": 3650,
@@ -648,7 +833,7 @@
         "description": "自动备份间隔（小时）",
         "type": "int",
         "default": 24,
-        "hint": "0 关闭自动备份，备份可能含有旧内容。",
+        "hint": "0 关闭自动备份，备份可能含有旧内容",
         "slider": {
           "min": 0,
           "max": 720,
@@ -669,7 +854,7 @@
         "description": "备份总量（MiB）",
         "type": "int",
         "default": 2048,
-        "hint": "超限时先清理最旧备份。",
+        "hint": "超限时先清理最旧备份",
         "slider": {
           "min": 32,
           "max": 65536,

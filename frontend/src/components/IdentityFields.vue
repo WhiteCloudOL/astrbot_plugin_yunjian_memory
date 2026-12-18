@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { computed, ref, useId, watch } from 'vue'
+import Choice from '../components/Choice.vue'
+import { memoryOwner } from '../format'
+import { suggestions } from '../choices'
+import { computed, ref, watch } from 'vue'
 import { ContactRound } from '@lucide/vue'
 import { identityOf } from '../format'
 import { identityFields, type Identity } from '../types'
@@ -13,10 +16,8 @@ const picked = computed(() =>
     Object.keys(identityFields).every((k) => i[k as keyof Identity] === value.value[k as keyof Identity]),
   ),
 )
-const list = useId()
 const required = ['platform_id', 'adapter_id', 'bot_id', 'persona_id', 'user_id']
-function choose(event: Event) {
-  const index = Number((event.target as HTMLSelectElement).value)
+function choose(index: number) {
   if (index < 0) return
   value.value = identityOf(identities.value[index])
   privateChat.value = !props.requireGroup && !value.value.group_id
@@ -37,14 +38,26 @@ watch(
   <div class="stack">
     <label v-if="identities.length" class="field">
       <span class="row tight"><ContactRound />从近期会话选择</span>
-      <select :value="picked" @change="choose">
-        <option value="-1" disabled>手动填写身份</option>
-        <option v-for="(i, n) of identities" :value="n" :key="n">
-          {{ i.user_id }} · {{ i.persona_id }} · {{ i.group_id ? '群 ' + i.group_id : '私聊' }} ·
-          {{ i.platform_id }} / {{ i.adapter_id }} / {{ i.bot_id }} ·
-          {{ i.conversation_id || i.source_session_id }}
-        </option>
-      </select>
+      <Choice
+        :model-value="picked"
+        searchable
+        @change="choose"
+        placeholder="手动填写身份"
+        :options="
+          identities.map((i, n) => ({
+            value: n,
+            label: memoryOwner(i) + (i.group_id ? '' : ' · 私聊'),
+            hint: [
+              i.platform_id,
+              i.adapter_id,
+              i.bot_id,
+              i.user_id,
+              i.conversation_id || i.source_session_id,
+            ].join(' · '),
+            identity: i,
+          }))
+        "
+      />
     </label>
     <div class="row between">
       <span class="hint">使用平台提供的稳定 ID</span>
@@ -64,10 +77,16 @@ watch(
       <template v-for="(name, k) in identityFields" :key="k">
         <label v-if="k !== 'group_id' || !privateChat" class="field">
           {{ name }}{{ required.includes(k) || k === 'group_id' || props.requireSession ? '' : '（可选）' }}
+          <Choice
+            v-if="k === 'persona_id'"
+            free
+            v-model="value[k]"
+            :options="suggestions(overview?.personas, '选择或输入人格 ID')"
+          />
           <input
+            v-else
             v-model.trim="value[k]"
             :name="k"
-            :list="k === 'persona_id' ? list : undefined"
             type="text"
             maxlength="256"
             autocomplete="off"
@@ -75,7 +94,6 @@ watch(
           />
         </label>
       </template>
-      <datalist :id="list"><option v-for="p in overview?.personas" :key="p" :value="p" /></datalist>
     </div>
   </div>
 </template>

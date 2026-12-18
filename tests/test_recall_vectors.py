@@ -7,7 +7,7 @@ from dataclasses import replace
 import pytest
 
 from yun.access import Access, Identity
-from yun.config import DEFAULTS
+from yun.config import DEFAULTS, PRESETS
 from yun.db import Database
 from yun.recall import RecallEngine, check_indexes
 from yun.recall.cache import Cache
@@ -99,6 +99,26 @@ async def test_vectors_keep_batch_order_and_exclude_unauthorized_neighbors(db):
     assert not await engine.neighbors(other)
     assert (await engine.index_status())["indexed"] == 3
     assert not any((await check_indexes(db)).values())
+
+
+async def test_light_keeps_background_embeddings_and_upgraded_presets_reuse_them(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    for name in ("light", "balanced", "deep"):
+        config = {**DEFAULTS, **PRESETS[name], "embedding_provider": "test"}
+        engine = RecallEngine(db, model, config)
+        await db.write(lambda c, k=name: add(c, k, "青竹手作" + k))
+        assert (await engine.index_batch())["state"] == "ready"
+        # Each record is encoded once. Switching a preset must not rebuild it.
+        assert model.calls[-1] == (False, ("青竹手作" + name,), False)
+        before = len(model.calls)
+        result = await engine.search(Access(ME, config), "你还记得青竹手作吗")
+        assert result["selected"]
+        if name == "light":
+            assert len(model.calls) == before
+        elif name == "deep":
+            assert any(query for query, _, _ in model.calls[before:])
+    assert len([call for call in model.calls if not call[0]]) == 3
 
 
 async def test_same_dimension_switch_and_interrupted_rebuild_resume(db):
@@ -362,6 +382,18 @@ async def test_three_model_steps_can_each_exceed_the_local_sql_budget(db):
     assert phases == ["embedding", "rerank", "deep"]
     assert "青竹书房" in result["text"] and not result["degraded"]
 
+    # Interactive lookup shares one deadline across the same three stages.
+    phases.clear()
+    engine.clear()
+    began = time.perf_counter()
+    result = await engine.search(
+        OWN, "详细回忆青竹书房有哪些布置？", deadline=began + 0.25, retrieval_ms=250
+    )
+    assert time.perf_counter() - began < 0.25
+    assert phases == ["embedding"] and result["online_timeout"]
+    assert "青竹书房" in result["text"]
+    await engine.stop()
+
 
 async def test_damaged_shadow_postings_cannot_replace_a_compatible_active_index(db):
     pytest.importorskip("numpy")
@@ -388,3 +420,145 @@ async def test_damaged_shadow_postings_cannot_replace_a_compatible_active_index(
     await engine.index_batch()
     assert (await engine.index_batch())["state"] == "ready"
     assert not any((await check_indexes(db)).values())
+
+
+@pytest.mark.parametrize("case", ["empty", "all_filtered", "lagging"])
+async def test_dense_supplements_only_authorized_local_evidence_once(
+    db, monkeypatch, case
+):
+    pytest.importorskip("numpy")
+    from yun.recall import vectors
+
+    model = AxisModel()
+    engine = RecallEngine(db, model, DEFAULTS)
+    distractor = await db.write(lambda c: add(c, "a", "白沙餐厅在海边。"))
+    await db.write(
+        lambda c: add(c, "b", "青竹书房在别人的家里。", replace(ME, user_id="other"))
+    )
+    if case == "lagging":
+        await engine.index_batch()
+    target = await db.write(lambda c: add(c, "c", "青竹书房在山谷里。"))
+    if case != "lagging":
+        await engine.index_batch()
+        monkeypatch.setattr(
+            vectors,
+            "neighbors",
+            lambda *_: [] if case == "empty" else [(distractor, 1.0)],
+        )
+    result = await engine.search(OWN, "你还记得「青竹书房」在哪里吗？", mode="dense")
+    assert [r["id"] for r in result["selected"]] == [target]
+    assert "别人" not in repr(result)
+    assert result["paths"]["全文"] and result["degraded"]
+    assert sum(query for query, *_ in model.calls) == 1
+
+
+async def test_cancel_resistant_provider_cannot_delay_or_overwrite_chat(db):
+    pytest.importorskip("numpy")
+    cancelled = asyncio.Event()
+    release = asyncio.Event()
+
+    class Slow(AxisModel):
+        async def embed(self, texts, *, query, persona_id, lab=False):
+            if query:
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    await release.wait()
+            return await super().embed(
+                texts, query=query, persona_id=persona_id, lab=lab
+            )
+
+    model = Slow()
+    engine = RecallEngine(db, model, {**DEFAULTS, "embedding_provider": "test"})
+    await db.write(lambda c: add(c, "a", "青竹书房位于山谷。"))
+    await engine.index_batch()
+    try:
+        began = time.perf_counter()
+        result = await asyncio.wait_for(
+            engine.search(OWN, "青竹书房在哪里？", mode="dense", deadline=began + 0.25),
+            1,
+        )
+        assert time.perf_counter() - began < 0.25
+        assert "山谷" in result["text"] and result["online_timeout"]
+        before = repr(result)
+        await asyncio.wait_for(cancelled.wait(), 1)
+        release.set()
+        await asyncio.sleep(0.02)
+        assert repr(result) == before and "语义" not in result["paths"]
+        fresh = await engine.search(OWN, "青竹书房在哪里？", mode="dense")
+        assert not fresh["cache"]["查询向量"]
+    finally:
+        release.set()
+        await engine.stop()
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+async def test_chat_has_a_shared_deadline_and_priority_while_indexer_is_busy(
+    tmp_path, limit
+):
+    pytest.importorskip("numpy")
+    from types import SimpleNamespace
+
+    from yun.config import nested
+    from yun.service import Memory
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    class Encoder:
+        def meta(self):
+            return SimpleNamespace(id="test", model="slow")
+
+        async def get_embeddings(self, texts):
+            if texts == ["background"]:
+                calls.append("background")
+                started.set()
+                await release.wait()
+            return [[1.0, 0.0] for _ in texts]
+
+        async def get_embedding(self, text):
+            calls.append("query")
+            return [1.0, 0.0]
+
+    cfg = {
+        **DEFAULTS,
+        "embedding_provider": "test",
+        "mode": "dense",
+        "chat_recall_ms": 300,
+        "model_concurrency": limit,
+    }
+    encoder = Encoder()
+    mem = Memory(
+        SimpleNamespace(get_all_embedding_providers=lambda: [encoder]),
+        nested(cfg),
+        tmp_path,
+    )
+    await mem.open()
+    try:
+        await mem.scheduler.stop()
+        await mem.db.write(lambda c: add(c, "a", "青竹书房在山谷里。"))
+        await mem.engine.index_batch()
+        access = await mem.access(ME)
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(
+                mem.provider.embed(["background"], query=False, persona_id="persona")
+            )
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                began = time.perf_counter()
+                result = await mem.recall(access, "青竹书房在哪里？")
+                assert time.perf_counter() - began < 0.30
+                assert "山谷" in result["text"]
+                states = {r["state"] for r in mem.activity.recent}
+                if limit == 1:
+                    assert calls == ["background"]
+                    assert {"online_wait", "online_timeout", "local_fallback"} <= states
+                else:
+                    assert calls == ["background", "query"]
+                    assert not result["degraded"]
+            finally:
+                release.set()
+    finally:
+        await mem.close()

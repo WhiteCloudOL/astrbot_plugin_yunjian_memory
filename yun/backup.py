@@ -10,9 +10,10 @@ from contextlib import closing
 from pathlib import Path
 
 from .db import Database, connect, initialize
+from .ledger import revoke
 from .maintenance import prune_retained_data
 from .records import Config, erase_staged, stage_erasure
-from .schema import VERSION
+from .schema import VERSION, migrate
 
 _NAME = re.compile(r"yj-(\d{18,20})-([0-9a-f]{24})\.sqlite3")
 _MIB = 1024 * 1024
@@ -139,10 +140,16 @@ class Backups:
                 closing(connect(stored, readonly=True)) as old,
                 closing(connect(staging)) as out,
             ):
-                if old.execute("PRAGMA user_version").fetchone()[0] != VERSION:
-                    raise ValueError("仅允许恢复同一架构版本的备份")
+                previous = old.execute("PRAGMA user_version").fetchone()[0]
+                if previous not in (3, 4, 5, 6, VERSION):
+                    raise ValueError("备份架构版本不受支持")
                 _check(old)
                 old.backup(out)
+                if previous < VERSION:
+                    with out:
+                        out.execute("BEGIN IMMEDIATE")
+                        migrate(out, previous)
+                    _check(out)
             with closing(connect(path)) as live:
                 live.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 self._copy(live)
@@ -170,10 +177,24 @@ class Backups:
                 ]
                 # A raw tombstone may belong to a shared source. Replaying it
                 # must not erase surviving independent claims in the snapshot.
+                turn_keys = [
+                    row[0]
+                    for row in db.execute(
+                        "SELECT key FROM main.erasures WHERE kind='turn'"
+                    )
+                ]
+                if turn_keys:
+                    revoke(db, turn_keys)
                 stage_erasure(db, revoked, fragments, replay=True)
                 erase_staged(db)
                 # Security settings, accounting and current identity bindings never roll back.
-                for table in ("pauses", "profiles", "quotas", "activity_days"):
+                for table in (
+                    "pauses",
+                    "profiles",
+                    "quotas",
+                    "activity_days",
+                    "failure_counts",
+                ):
                     db.execute(f"DELETE FROM main.{table}")
                     db.execute(f"INSERT INTO main.{table} SELECT * FROM live.{table}")
                 db.execute("DELETE FROM main.decisions")

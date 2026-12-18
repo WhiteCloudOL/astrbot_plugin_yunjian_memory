@@ -4,7 +4,7 @@
 
 ## 宿主的边界
 
-最低适配版本取 [AstrBot v4.30.5](https://github.com/AstrBotDevs/AstrBot/releases/tag/v4.30.5)。在这一版本上同时验证了视图令牌、用户临时内容、动态 Provider、工具注册和热重载。版本范围是 `>=4.30.5,<5`，更早版本没有走过这套集成测试。CI 还会解析最新稳定版，可能与最低版本重合。
+最低适配版本为 [AstrBot v4.30.0](https://github.com/AstrBotDevs/AstrBot/releases/tag/v4.30.0)，声明范围 `>=4.30.0,<5`。在 4.30.0 和 4.30.5 隔离宿主中验证事件分发、会话标识、用户临时内容、工具注册、WebChat 撤销与热重载。4.30.0 的重排实例从宿主注册表读取。CI 另检查最新稳定版。
 
 | 依据 | 接入方式 |
 | --- | --- |
@@ -33,6 +33,6 @@
 
 ## 与 LivingMemory 的区别
 
-以 [LivingMemory 2.18.1 的源码快照](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/tree/886465581db26e709052b68d81b0e7eb0aa079b4) 为对照。它在回复后安排提取窗口，可并行检索文档、图谱和原子记录，再关联父记忆。原子层有独立到期与维护策略，每日任务能处理漏跑日期。云笺在请求阶段分离本人有效原话，按身份与会话入队。事实独立保留时间版本，多个原文可支持同一版本。淡化按时间直接求值，长期不提会归档，冲突更新另走有效区间。检索时先限制受众，按问题需要补查原文、关系或日期，再按渲染成本选择。
+[LivingMemory 2.18.1](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/tree/886465581db26e709052b68d81b0e7eb0aa079b4) 在回复后安排提取窗口，可并行检索文档、图谱和原子记录，再关联父记忆。云笺可以从未唤醒事件收集本人的原话，按身份与会话持久化分窗，由模型选证。事实独立保留时间版本，多个原文可支持同一版本。检索先限制受众，按问题补查原文、关系或日期，再按渲染成本选择
 
 这两种实现对一条“记忆”和可用候选的定义不同。尚未把两者的提取模型、原文保留、授权、候选与注入成本校准到相同条件，未给出速度或准确率排名。实际工程差异可结合 [写入依据](RESEARCH_WRITING.md)、[架构](ARCHITECTURE.md) 和 [检索](RETRIEVAL.md) 复核。

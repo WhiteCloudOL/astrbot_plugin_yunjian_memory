@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+
 import { computed, ref, watch } from 'vue'
 import {
   Archive,
@@ -60,7 +62,7 @@ watch(changed, () => void lifecycle.run(true))
     <header class="page-head">
       <div>
         <h1>遗忘与生命周期</h1>
-        <p>模拟自然衰减，检查哪些记忆即将归档。模拟不会更新实际数据。</p>
+        <p>模拟自然衰减，检查哪些记忆即将归档。模拟不会更新实际数据</p>
       </div>
       <button class="btn" type="button" @click="go('settings', { setting: 'half_' + kind })">
         <SlidersHorizontal />调整半衰期
@@ -77,11 +79,13 @@ watch(changed, () => void lifecycle.run(true))
         <section class="panel stack">
           <header class="panel-head">
             <h2><ChartSpline />活跃度模拟</h2>
-            <select v-model="kind" aria-label="模拟记忆类型">
-              <option v-for="c in lifecycle.value.curves" :key="c.kind" :value="c.kind">
-                {{ types[c.kind] || c.kind }}
-              </option>
-            </select>
+            <Choice
+              v-model="kind"
+              aria-label="模拟记忆类型"
+              :options="
+                lifecycle.value.curves.map((c) => ({ value: c.kind, label: types[c.kind] || c.kind }))
+              "
+            />
           </header>
           <div class="row between wrap">
             <div class="segment" role="group" aria-label="预测天数">
@@ -119,15 +123,15 @@ watch(changed, () => void lifecycle.run(true))
               <p>
                 {{ days }} 天后，基础活跃度
                 <strong class="accent">{{ percent(simulation.remaining) }}</strong>，模拟强化后
-                <strong class="success">{{ percent(simulation.reinforced) }}</strong>。
+                <strong class="success">{{ percent(simulation.reinforced) }}</strong>
               </p>
             </div>
           </template>
-          <p v-else class="notice">固定记忆不随时间自然淡化。</p>
+          <p v-else class="notice">固定记忆不随时间自然淡化</p>
         </section>
         <section class="panel stack forecast">
           <h2 class="row"><CalendarClock class="accent" />未来 {{ days }} 天</h2>
-          <p class="hint">根据当前数据与配置预测。滑块只改变左侧示例，不会影响全库预测。</p>
+          <p class="hint">根据当前数据与配置预测。滑块只改变左侧示例，不会影响全库预测</p>
           <dl class="counts" :aria-busy="lifecycle.busy">
             <div v-for="(n, state) of lifecycle.value.forecast" :key="state">
               <dt>
@@ -146,7 +150,7 @@ watch(changed, () => void lifecycle.run(true))
             <dt>从活跃到归档</dt>
             <dd>{{ dayText(curve.archive_days) }}</dd>
           </dl>
-          <p class="hint">从最近一次有效强化开始，假设没有新的互动。实际时间受每条记忆的稳定性影响。</p>
+          <p class="hint">从最近一次有效强化开始，假设没有新的互动。实际时间受每条记忆的稳定性影响</p>
         </section>
       </div>
       <div class="grid two">
@@ -164,7 +168,7 @@ watch(changed, () => void lifecycle.run(true))
             owner
             deadline
           />
-          <State v-else compact title="暂无即将归档的记忆" hint="归档后仍可在明确回忆过去时查找。" />
+          <State v-else compact title="暂无即将归档的记忆" hint="归档后仍可在明确回忆过去时查找" />
         </section>
         <section class="panel">
           <header class="panel-head">
@@ -174,7 +178,7 @@ watch(changed, () => void lifecycle.run(true))
             </button>
           </header>
           <MemoryLinks v-if="lifecycle.value.protected.length" :items="lifecycle.value.protected" owner />
-          <State v-else compact title="没有固定的记录" hint="可在记忆详情中固定需要长期保护的内容。" />
+          <State v-else compact title="没有固定的记录" hint="可在记忆详情中固定需要长期保护的内容" />
         </section>
       </div>
       <div class="grid two">
@@ -193,7 +197,7 @@ watch(changed, () => void lifecycle.run(true))
               <span>{{ types[c.kind] || c.kind }}</span><b>{{ dayText(c.half_life) }}</b>
             </button>
           </div>
-          <p class="hint"><Info /> 选择类型可在设置中修改。固定的核心记忆不使用此处的半衰期。</p>
+          <p class="hint"><Info /> 选择类型可在设置中修改。固定的核心记忆不使用此处的半衰期</p>
         </section>
         <section class="panel">
           <header class="panel-head">
@@ -212,7 +216,7 @@ watch(changed, () => void lifecycle.run(true))
 .top {
   grid-template-columns: minmax(0, 1.65fr) minmax(290px, 1fr);
 }
-.panel-head select {
+.panel-head .choice {
   width: auto;
   max-width: 150px;
 }

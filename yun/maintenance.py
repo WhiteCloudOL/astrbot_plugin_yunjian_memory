@@ -7,6 +7,7 @@ from datetime import date
 from typing import TYPE_CHECKING, Any
 
 from .db import Database
+from .queue import reap
 from .recall.schema import check_indexes, rebuild_text
 from .records import Config
 from .write import Draft, decide, lifecycle
@@ -49,6 +50,8 @@ def prune_retained_data(conn: sqlite3.Connection, now: float, config: Config) ->
     Returns:
         Whether the caller should process another page before finishing.
     """
+    if reap(conn, config, now):
+        return True
     cutoff = now - config["evidence_days"] * _DAY
     excess = conn.execute(
         "SELECT at,id FROM evidence ORDER BY at DESC,id DESC LIMIT 1 OFFSET ?",
@@ -63,6 +66,10 @@ def prune_retained_data(conn: sqlite3.Connection, now: float, config: Config) ->
     ).rowcount
     if removed == 256:
         return True
+    conn.execute(
+        "DELETE FROM turn_links WHERE NOT EXISTS(SELECT 1 FROM evidence e WHERE e.uid=turn_links.uid) "
+        "AND NOT EXISTS(SELECT 1 FROM memory_sources s WHERE s.uid=turn_links.uid)"
+    )
     stats_cutoff = now - config["usage_days"] * _DAY
     if (
         conn.execute(
@@ -139,6 +146,10 @@ def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) ->
             conn.execute(
                 "INSERT OR IGNORE INTO memory_evidence SELECT ?,evidence_id FROM memory_evidence "
                 "WHERE memory_id=?",
+                (second["id"], first["id"]),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO memory_sources SELECT ?,uid FROM memory_sources WHERE memory_id=?",
                 (second["id"], first["id"]),
             )
             conn.execute(

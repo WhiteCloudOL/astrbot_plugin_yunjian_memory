@@ -102,6 +102,9 @@ class Imported(Origin):
     event_at: Timestamp
     plan_status: Status = ""
     state: Short = "active"
+    subject: Literal[
+        "self", "context", "interaction", "image", "reported", "assistant", "dialogue"
+    ] = "self"
 
 
 class Import(Form):
@@ -118,6 +121,20 @@ class Batch(Form):
     scope: Scope | None = None
     importance: Ratio | None = None
     text: Content | None = None
+
+
+PurgeKey = Literal[
+    "platform_id", "adapter_id", "bot_id", "persona_id", "user_id", "source_session_id"
+]
+
+
+class PurgeOptions(Form):
+    """Page through the actual identifiers matching the other selected fields."""
+
+    field: PurgeKey
+    filters: dict[PurgeKey, Short] = Field(default_factory=dict)
+    q: Short = ""
+    after: Short = ""
 
 
 class Purge(Form):
@@ -146,6 +163,12 @@ class Window(Form):
         if self.start is not None and self.end is not None and self.end <= self.start:
             raise ValueError("无效的时间范围")
         return self
+
+
+class QQDisplay(Form):
+    """A single bounded batch of existing dashboard identities."""
+
+    targets: list[Origin] = Field(min_length=1, max_length=4)
 
 
 class People(Form):
@@ -217,15 +240,18 @@ class Lifecycle(Form):
 class Usage(Window):
     persona_id: Short = ""
     model: Short = ""
-    task: Literal[
-        "", "recall", "extract", "embedding", "rerank", "deep", "chat", "tool"
-    ] = ""
+    task: Literal["", "recall", "extract", "embedding", "rerank", "deep", "tool"] = ""
 
 
 class Configure(Form):
     values: dict[str, Any]
     version: Short
     confirm: bool
+
+
+class PromptPreview(Form):
+    field: Short
+    values: dict[str, Any]
 
 
 class Operation(Form):
@@ -251,9 +277,11 @@ FORMS: dict[str, type[Form]] = {
     "save": Save,
     "batch": Batch,
     "purge": Purge,
+    "purge_options": PurgeOptions,
     "export": Filters,
     "import": Import,
     "people": People,
+    "qq_display": QQDisplay,
     "person": Person,
     "profile": Profile,
     "graph": Graph,
@@ -261,6 +289,7 @@ FORMS: dict[str, type[Form]] = {
     "lifecycle": Lifecycle,
     "usage": Usage,
     "settings": Form,
+    "preview_prompt": PromptPreview,
     "configure": Configure,
     "maintenance": Operation,
     "diagnostics": Form,

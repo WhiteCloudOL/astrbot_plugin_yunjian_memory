@@ -57,6 +57,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            ref: v4.30.0
+            browser: false
+          - os: ubuntu-latest
             ref: v4.30.5
             browser: true
           - os: windows-latest

@@ -3,6 +3,8 @@
 import calendar
 import re
 from datetime import datetime, timedelta
+from functools import lru_cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _DIGITS = "零一二三四五六七八九"
 _NUMBER = r"[零〇一二两三四五六七八九十\d]{1,3}"
@@ -36,6 +38,11 @@ _DAY_OFFSETS = {
     "今日": 0,
     "今晚": 0,
     "明天": 1,
+    "明早": 1,
+    "昨早": -1,
+    "明晨": 1,
+    "今晨": 0,
+    "昨晨": -1,
     "明日": 1,
     "明晚": 1,
     "后天": 2,
@@ -49,9 +56,46 @@ _DAY = re.compile("|".join(_DAY_OFFSETS), re.I)
 _SHIFT = {"上上": -2, "上": -1, "这": 0, "本": 0, "下": 1, "下下": 2}
 _YEAR_SHIFT = {"前年": -2, "去年": -1, "今年": 0, "明年": 1, "后年": 2}
 _TIME = re.compile(
-    rf"(凌晨|早上|上午|中午|下午|傍晚|晚上|今晚|明晚|昨晚|昨夜)?\s{{0,5}}"
-    rf"({_NUMBER})(?:[点时](?:([0-5]?\d)分?|半)?|[:：]([0-5]\d))"
+    rf"(?P<part>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明晚|昨晚|昨夜|今早|明早|昨早)?\s{{0,5}}"
+    rf"(?<!\d)(?P<hour>{_NUMBER})\s{{0,3}}"
+    rf"(?:[点时](?:\s{{0,3}}(?:(?P<quarter>半|一刻|三刻)|(?P<minute>{_NUMBER})分?))?"
+    r"|[:：](?P<digital>[0-5]\d)(?!\d))"
 )
+
+
+_PERIOD = re.compile(
+    rf"(?:每(?:隔|个)?(?:周|天|月|年|晚|日|星期|礼拜)|{_NUMBER}(?:个)?(?:小时|分钟|个月|星期|天|周|年)(?:后|前|内)?)"
+    r"|前几天|这几天|过几天|上个月|下个月|去年底|明年初"
+    r"|凌晨|早上|早晨|上午|中午|下午|傍晚|(?<![今昨明])晚上|周末"
+)
+
+
+def time_phrases(text: str) -> tuple[str, ...]:
+    """Keep calendar terms verbatim, joining overlapping day, clock and recurrence spans."""
+    matches = sorted(
+        m.span()
+        for pattern in (
+            _DATE,
+            _WEEK,
+            _WEEKDAY,
+            _DAY,
+            _MONTH,
+            _YEAR_MONTH,
+            _YEAR,
+            _OFFSET,
+            _PERIOD,
+            _TIME,
+        )
+        for m in pattern.finditer(text)
+        if pattern != _TIME or m["part"] or m[0].strip() != "一点"
+    )
+    spans: list[tuple[int, int]] = []
+    for start, stop in matches:
+        if spans and start <= spans[-1][1]:
+            spans[-1] = (spans[-1][0], max(stop, spans[-1][1]))
+        else:
+            spans.append((start, stop))
+    return tuple(dict.fromkeys(text[a:b].strip() for a, b in spans))
 
 
 def _int(text: str) -> int:
@@ -61,11 +105,32 @@ def _int(text: str) -> int:
         return (_DIGITS.index(tens) if tens else 1) * 10 + (
             _DIGITS.index(units) if units else 0
         )
+    if text.startswith("零") and len(text) == 2:
+        return _DIGITS.index(text[1])
     if text.isdigit():
         return int(text)
     if len(text) == 1:
         return _DIGITS.index(text)
     raise ValueError("Unsupported calendar number")
+
+
+@lru_cache(maxsize=32)
+def calendar_zone(zone: str) -> ZoneInfo | None:
+    """Keep the host's IANA timezone, falling back to the machine's local calendar."""
+    if zone and len(zone) <= 80:
+        try:
+            return ZoneInfo(zone)
+        except (ValueError, ZoneInfoNotFoundError, UnicodeError, OSError):
+            pass
+    return None
+
+
+def local_time(at: float, zone: str = "") -> datetime:
+    """Render a Unix instant with an explicit UTC offset, including historical DST."""
+    tz = calendar_zone(zone)
+    if tz is not None:
+        return datetime.fromtimestamp(at, tz)
+    return datetime.fromtimestamp(at).astimezone()
 
 
 def canonical_date(text: str, event_at: float) -> str:
@@ -88,7 +153,7 @@ def canonical_date(text: str, event_at: float) -> str:
     return text[: match.start()] + instant.date().isoformat() + text[match.end() :]
 
 
-def event_time(text: str, at: float, future: bool = False) -> float:
+def event_time(text: str, at: float, future: bool = False, *, zone: str = "") -> float:
     """Resolve dated evidence in local time, keeping the source instant if unclear.
 
     Calendar periods without an exact date are indexed by a representative
@@ -98,13 +163,18 @@ def event_time(text: str, at: float, future: bool = False) -> float:
         text: A clause from the source message.
         at: The source timestamp, unaffected by indexing delays.
         future: Interpret an unqualified month and day as a coming plan.
+        zone: IANA zone captured with the source, or the local calendar.
 
     Returns:
         The local calendar reference as a Unix timestamp.
     """
     try:
-        origin = datetime.fromtimestamp(at)
+        origin = datetime.fromtimestamp(at, calendar_zone(zone))
         day = origin.replace(hour=0, minute=0, second=0, microsecond=0)
+        clock = next(
+            (t for t in _TIME.finditer(text) if t["part"] or t[0].strip() != "一点"),
+            None,
+        )
         if m := _DATE.search(text):
             year = int(m["year"] or day.year)
             month, date = _int(m["month"]), _int(m["day"])
@@ -162,22 +232,24 @@ def event_time(text: str, at: float, future: bool = False) -> float:
         elif m := _YEAR.search(text):
             year = int(m[1]) if m[1] else day.year + _YEAR_SHIFT[m[0]]
             day = day.replace(year=year, month=1, day=1)
-        else:
+        elif not clock:
             return at
-        if clock := _TIME.search(text):
-            hour = _int(clock[2])
+        if clock:
+            hour = _int(clock["hour"])
             if (
-                clock[1] in ("下午", "傍晚", "晚上", "今晚", "明晚", "昨晚", "昨夜")
+                clock["part"]
+                in ("下午", "傍晚", "晚上", "今晚", "明晚", "昨晚", "昨夜")
                 and hour < 12
             ):
                 hour += 12
-            elif clock[1] == "中午" and 1 <= hour <= 3:
+            elif clock["part"] == "中午" and 1 <= hour <= 3:
                 hour += 12
-            elif clock[1] == "凌晨" and hour == 12:
+            elif clock["part"] == "凌晨" and hour == 12:
                 hour = 0
-            minutes = int(
-                clock[3] or clock[4] or (30 if clock[0].endswith("半") else 0)
-            )
+            if clock["quarter"]:
+                minutes = {"半": 30, "一刻": 15, "三刻": 45}[clock["quarter"]]
+            else:
+                minutes = _int(clock["minute"] or clock["digital"] or "0")
             day = day.replace(hour=hour, minute=minutes)
         return day.timestamp()
     except (ValueError, OSError, OverflowError):

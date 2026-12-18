@@ -11,7 +11,9 @@ from . import PLUGIN, queue
 from .access import Access, Identity, digest
 from .admin import forms as f
 from .admin import library, people, stats
-from .config import BOUNDS, FIELDS, GROUPS, PRESETS, version
+from .config import BOUNDS, DEFAULTS, FIELDS, GROUPS, PRESETS, SCHEMA, validate, version
+from .prompts import context_header, extraction_prompt, guidance, verification_prompt
+from .recall.text import count_tokens, estimate_info
 from .records import Row, WriteCounts
 from .service import Memory
 
@@ -109,11 +111,14 @@ class Dashboard:
                         "memories",
                         "export",
                         "detail",
+                        "purge_options",
                         "people",
+                        "qq_display",
                         "person",
                         "graph",
                         "lab",
                         "settings",
+                        "preview_prompt",
                         "lifecycle",
                         "diagnostics",
                         "usage",
@@ -152,9 +157,35 @@ class Dashboard:
                 headers=_HEADERS,
             )
 
-    def _settings(self) -> Row:
+    async def _settings(self) -> Row:
         mem = self.memory
+        # Read addresses only. Aliases, senders, histories and conversation
+        # bodies are neither needed nor valid whitelist selectors.
+        sessions = []
+        try:
+            from astrbot.core.db.po import ConversationV3
+            from sqlalchemy import func, inspect, select
+
+            c = inspect(ConversationV3).local_table.c
+            query = (
+                select(c.umo)
+                .where(
+                    c.umo.contains(":GroupMessage:") | c.umo.contains(":FriendMessage:")
+                )
+                .group_by(c.umo)
+                .order_by(func.max(c.updated_at).desc(), c.umo)
+                .limit(500)
+            )
+            async with mem.context.conversation_manager.db.get_db() as store:
+                sessions = [
+                    row[0]
+                    for row in (await store.execute(query)).all()
+                    if len(row[0]) <= 256
+                ]
+        except Exception as exc:
+            mem.provider.warn("sessions", exc)
         return {
+            "sessions": sessions,
             "schema": FIELDS,
             "values": mem.config,
             "version": version(mem.config),
@@ -170,12 +201,93 @@ class Dashboard:
         mem = self.memory
         cfg, db = mem.config, mem.db
         if op == "settings":
-            return self._settings()
+            return await self._settings()
+        if isinstance(data, f.PurgeOptions):
+            return await db.read(lambda c: library.purge_options(c, access, data))
+        if isinstance(data, f.QQDisplay):
+            return {
+                "items": await mem.qq.display(
+                    db, access, [target.identity_value() for target in data.targets]
+                )
+            }
+        if isinstance(data, f.PromptPreview):
+            # Render only synthetic records with the supplied draft, never
+            # live messages, provider instances, tools or stored user prompts.
+            fields = SCHEMA["prompts"]["items"].keys()
+            allowed = fields | {
+                "auto_summary",
+                "capture_replies",
+                "extract_detail",
+                "extract_limit",
+                "model_min_confidence",
+            }
+            if data.field not in fields or set(data.values) - allowed:
+                raise ValueError("提示词或预览参数无效")
+            draft = validate({**DEFAULTS, **data.values})
+            if data.field in {"prompt_extract", "prompt_summary"}:
+                text = extraction_prompt(
+                    draft,
+                    [
+                        {
+                            "n": i,
+                            "role": "assistant" if i == 4 else "user",
+                            **({"reply_to": 2} if i == 4 else {}),
+                            "date": f"2026-05-18T10:0{i}:00+08:00",
+                            "weekday": "星期一",
+                            "text": s,
+                        }
+                        for i, s in enumerate(
+                            (
+                                "我昨天参加了陶艺课",
+                                "我做完了第一只茶杯",
+                                "小羽帮我把杯沿修圆了",
+                                *(
+                                    ["下次我陪你一起挑釉色"]
+                                    if draft["capture_replies"]
+                                    else ()
+                                ),
+                            ),
+                            1,
+                        )
+                    ],
+                )
+            elif data.field == "prompt_verify":
+                text = verification_prompt(
+                    draft,
+                    "我上次做了什么手工？",
+                    [
+                        {
+                            "i": 0,
+                            "claim": "我做完了第一只茶杯",
+                            "kind": "episode",
+                            "subject": "self",
+                            "source_role": "",
+                            "source": "",
+                            "state": "active",
+                            "event_at": "2026-05-17T00:00:00+08:00",
+                            "said_at": "2026-05-18T10:02:00+08:00",
+                            "polarity": 1,
+                            "plan_status": "",
+                        }
+                    ],
+                )
+            elif data.field == "prompt_inject":
+                text = (
+                    context_header(draft)
+                    + "- 【2026-05-17，对方说】我做完了第一只茶杯\n- 【2026-05-18，我当时的回复，仅证明说过】下次我陪你一起挑釉色\n</relevant_memory>"
+                )
+            else:
+                text = guidance(draft, data.field)
+            return {
+                "text": text,
+                "estimated_tokens": count_tokens(text),
+                "counter": estimate_info()["source"],
+            }
         if isinstance(data, f.Configure):
             if not data.confirm:
                 raise ValueError("保存设置需要确认")
             await mem.configure(data.values, data.version)
-            return self._settings()
+            return await self._settings()
         if isinstance(data, f.Operation):
             return await self._maintenance(data)
         if op in {"overview", "diagnostics"}:
@@ -192,8 +304,9 @@ class Dashboard:
                     )
                 }
             else:
-                result = await db.read(stats.diagnostics)
+                result = await db.read(lambda c: stats.diagnostics(c, cfg))
                 result["backups"] = await mem.backups.list()
+            result["activity"] = list(mem.activity.recent)
             result["index"] = await mem.engine.index_status()
             result["fts"] = db.fts
             if result["index"]["state"] == "failed":
@@ -301,11 +414,13 @@ class Dashboard:
         if data.action == "remove_backup":
             await mem.backups.remove(data.name)
             return {"message": "备份已删除。"}
+        if data.action == "summarize":
+            return {"message": await mem.summarize()}
         if data.action == "retry":
             mid = data.id
             if not mid:
                 raise ValueError("缺少任务编号")
-            await mem.db.write(lambda c: queue.retry(c, mid), changed=False)
+            await mem.db.write(lambda c: queue.retry(c, mid, mem.config), changed=False)
             mem.scheduler.notify()
             mem.scheduler.notify("maintenance")
         else:

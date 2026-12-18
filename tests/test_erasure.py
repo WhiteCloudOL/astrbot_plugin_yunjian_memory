@@ -1,16 +1,19 @@
 """Exercise destructive actions against the actual source graph and worker queue."""
 
+import sqlite3
 import time
-from dataclasses import replace
+from contextlib import closing
+from dataclasses import asdict, replace
 
 import pytest
 
 from yun import queue
 from yun.access import Access, Identity
 from yun.admin import forms, library, people
-from yun.backup import Backups
+from yun.backup import Backups, _hash
 from yun.config import DEFAULTS
 from yun.records import erase, remember, source
+from yun.schema import VERSION
 from yun.write import Draft, local_extract
 
 ME = Identity("qq", "instance", "bot", "rain", "1", "", "c1", "origin")
@@ -58,6 +61,50 @@ async def test_deleted_fact_cannot_remove_unrelated_sources_via_summary_or_resto
     assert await db.read(remaining) == (items[1:], refs[1:])
 
 
+@pytest.mark.parametrize("previous", [3, 4, 5, 6])
+async def test_restore_migrates_a_copy_without_reviving_erased_records(db, previous):
+    backups = Backups(db, DEFAULTS)
+    item = await db.write(lambda c: _fact(c, ME, "我喜欢喝咖啡"))
+    snapshot = backups.folder / await backups.create()
+    with closing(sqlite3.connect(snapshot)) as conn:
+        conn.execute("ALTER TABLE evidence DROP COLUMN capture_scope")
+        if previous < 6:
+            conn.executescript("""
+            ALTER TABLE evidence DROP COLUMN timezone;
+            ALTER TABLE job_reports DROP COLUMN limited;
+            ALTER TABLE job_reports DROP COLUMN first_at;
+            ALTER TABLE job_reports DROP COLUMN last_at;
+        """)
+        if previous < 5:
+            conn.executescript("""
+            DROP INDEX summary_pending;
+            ALTER TABLE evidence DROP COLUMN summary_id;
+            DROP TABLE job_reports;
+        """)
+        if previous == 3:
+            conn.executescript("""
+                DROP INDEX pending_order;
+                DROP INDEX job_thread_queue;
+                ALTER TABLE usage DROP COLUMN cache_write;
+            """)
+        conn.execute(f"PRAGMA user_version={previous}")
+    digest = _hash(snapshot)
+    old = snapshot.rename(
+        snapshot.with_name(snapshot.name.rsplit("-", 1)[0] + f"-{digest}.sqlite3")
+    )
+    assert await db.write(lambda c: erase(c, [item])) == 1
+    await backups.restore(old.name)
+    assert _hash(old) == digest
+
+    def check(c):
+        assert c.execute("PRAGMA user_version").fetchone()[0] == VERSION
+        assert not c.execute("SELECT 1 FROM memories").fetchone()
+        assert c.execute("SELECT sum(cache_write) FROM usage").fetchone()[0] is None
+        assert c.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+    await db.read(check)
+
+
 async def test_late_historic_versions_erased_as_one_family(db):
     def apply(c):
         current = _fact(c, ME, "我现在改喝咖啡", number=3)
@@ -79,12 +126,32 @@ async def test_partial_batch_cancellation_reschedules_the_unaffected_message(db)
             assert queue.capture(c, ME, str(i), text, NOW + i, config)
         old = queue.claim(c, extraction=True, now=NOW + 5)
         erase(c, [], [old["messages"][0].id])
-        assert queue.commit_batch(c, old, local_extract(old["messages"]), config) == 0
+        assert (
+            queue.commit_batch(
+                c,
+                old,
+                [
+                    replace(d, model_reviewed=True)
+                    for d in local_extract(old["messages"])
+                ],
+                config,
+            )
+            == 0
+        )
         queue.tick(c, config, time.time() + 90000)
         fresh = queue.claim(c, extraction=True, now=time.time() + 90001)
         assert fresh and [r.text for r in fresh["messages"]] == ["我喜欢吃苹果"]
         assert (
-            queue.commit_batch(c, fresh, local_extract(fresh["messages"]), config) == 1
+            queue.commit_batch(
+                c,
+                fresh,
+                [
+                    replace(d, model_reviewed=True)
+                    for d in local_extract(fresh["messages"])
+                ],
+                config,
+            )
+            == 1
         )
         assert c.execute("SELECT text FROM memories").fetchone()[0] == "我喜欢吃苹果"
 
@@ -104,6 +171,35 @@ async def test_new_isolation_does_not_merge_into_an_inaccessible_origin(db):
         )
 
     await db.write(write)
+
+
+async def test_dashboard_omitted_scope_follows_default_on_creation_but_never_on_edit(
+    db,
+):
+    admin = Access(ME, DEFAULTS, admin=True)
+
+    def exercise(c):
+        narrow = {**DEFAULTS, "default_scope": "session"}
+        broad = {**DEFAULTS, "default_scope": "user"}
+        note = forms.Save(identity=forms.Origin(**asdict(ME)), text="周末练书法")
+        original = library.save(c, admin, note, narrow)["memory"]
+        assert original["scope"] == "session"
+        edit = note.model_copy(
+            update={
+                "id": original["id"],
+                "revision": original["revision"],
+                "text": "周日练书法",
+            }
+        )
+        revised = library.save(c, admin, edit, broad)["memory"]
+        assert revised["scope"] == "session"
+        assert {row[0] for row in c.execute("SELECT scope FROM memories")} == {
+            "session"
+        }
+        with pytest.raises(ValueError, match="确认"):
+            library.save(c, admin, note, broad)
+
+    await db.write(exercise)
 
 
 async def test_pending_only_purge_revalidates_the_preview_and_rejects_identity_switch(

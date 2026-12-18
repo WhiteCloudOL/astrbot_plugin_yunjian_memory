@@ -15,6 +15,7 @@ import {
   Wrench,
 } from '@lucide/vue'
 import { post, useLoad } from '../api'
+import WindowList from './WindowList.vue'
 import { bytes, numberText, stamp } from '../format'
 import { changed, confirmAction, mutate, mutation, notify, overview } from '../workspace'
 import type { Maintenance } from '../types'
@@ -35,6 +36,30 @@ watch(
 const index = computed(() =>
   overview.value?.index.state === 'building' ? overview.value.index : data.value.index,
 )
+const statuses: Record<string, string> = {
+  collected: '已收集',
+  waiting: '窗口等待',
+  instant: '即时 LLM 落库',
+  automatic: '窗口 LLM 落库',
+  manual: '手动写入',
+  dashboard: '管理页写入',
+  filtered: '准入过滤',
+  provider_wait: '模型限流，等待重试',
+  unselected: '模型未选中',
+  unverified: '引用未通过核验',
+  low_score: '低于模型采信分',
+  revoked: '来源已撤销',
+  full: '队列或容量已满',
+  failed: '处理失败',
+  miss: '未召回',
+  recalled: '已召回',
+  online_wait: '在线阶段排队',
+  online_timeout: '在线阶段超时',
+  local_fallback: '本地降级',
+  chat_timeout: '首回复预算用尽',
+  tool_timeout: '工具预算用尽',
+  stats_full: '统计队列已满',
+}
 const actions = {
   backup: '立即备份',
   restore: '恢复备份',
@@ -47,11 +72,12 @@ const actions = {
 }
 async function run(action: Maintenance, name?: string, id?: number) {
   const notices: Partial<Record<Maintenance, string>> = {
-    restore: '将用「' + name + '」恢复数据。当前状态会先备份，并执行删除保护。请确认没有正在编辑的记录。',
-    remove_backup: '将彻底删除备份「' + name + '」。此文件无法恢复。',
-    reindex: '后台将分批重建检索索引。配置了向量模型时可能产生模型调用费用。',
-    summarize: '会处理等待整理的会话。启用提取模型时可能产生额外费用。',
-    retry: '重新执行失败的后台任务，可能再次调用已配置的模型。',
+    restore: '将用「' + name + '」恢复数据。当前状态会先备份，并执行删除保护。请确认没有正在编辑的记录',
+    remove_backup: '将彻底删除备份「' + name + '」。此文件无法恢复',
+    reindex: '后台将分批重建检索索引。配置了向量模型时可能产生模型调用费用',
+    summarize:
+      '将整理当前所有待处理消息，已排队的内容不会重复提交。按设置的并发和间隔调用提取模型，可能产生费用。实际新增、合并和筛选结果可在任务记录查看',
+    retry: '重新执行失败的后台任务，可能再次调用已配置的模型',
   }
   const text = notices[action]
   if (
@@ -108,10 +134,27 @@ async function run(action: Maintenance, name?: string, id?: number) {
           <dd>{{ data.integrity || '尚未执行' }}</dd>
           <dt>全文检索</dt>
           <dd>{{ data.fts ? 'FTS5 已启用' : '使用本地降级检索' }}</dd>
+          <dt>提取队列</dt>
+          <dd>
+            {{ numberText(data.window_counts.active) }} / {{ numberText(data.window_counts.limit) }} 条
+          </dd>
+          <dt>等待成批 · 排队 · 处理中</dt>
+          <dd>
+            {{ data.window_counts.open }} · {{ data.window_counts.pending }} ·
+            {{ data.window_counts.running }} 条
+          </dd>
+          <dt>失败原文（不占队列）</dt>
+          <dd>{{ numberText(data.window_counts.failed) }} 条</dd>
+          <dt>估算复用 · 本次运行</dt>
+          <dd>
+            {{ data.counter.source }} · {{ numberText(data.counter.hits) }} /
+            {{ numberText(data.counter.checks) }} 次
+          </dd>
           <dt>后台队列</dt>
           <dd>{{ numberText(data.queue) }} 项</dd>
         </dl>
-        <p class="hint">详细运行记录请在 AstrBot 日志中按插件名筛选。分享日志前请先检查隐私信息。</p>
+        <p v-if="data.window_counts.paused" class="hint">提取已暂停，检查自动采集与自动模型处理开关</p>
+        <p class="hint">详细运行记录请在 AstrBot 日志中按插件名筛选。分享日志前请先检查隐私信息</p>
         <div class="row wrap actions">
           <button type="button" class="btn" :disabled="mutation" @click="run('check')">
             <TextSearch />检查完整性
@@ -125,8 +168,10 @@ async function run(action: Maintenance, name?: string, id?: number) {
         <header class="panel-head">
           <h2><Boxes />索引与整理</h2>
         </header>
+        <h3>待整理窗口</h3>
+        <WindowList :counts="data.window_counts" />
         <IndexProgress :index="index" detail />
-        <p class="hint">更换向量模型或修订号后会在后台重建。重建期间可继续使用本地检索。</p>
+        <p class="hint">更换向量模型或修订号后会在后台重建。重建期间可继续使用本地检索</p>
         <div class="row wrap actions">
           <button
             type="button"
@@ -136,12 +181,51 @@ async function run(action: Maintenance, name?: string, id?: number) {
           >
             <RefreshCw />重建索引
           </button>
-          <button type="button" class="btn" :disabled="mutation" @click="run('summarize')">
+          <button
+            type="button"
+            class="btn"
+            :disabled="mutation || data.window_counts.paused || data.window_counts.quota_exhausted"
+            @click="run('summarize')"
+          >
             <FileClock />整理待处理会话
           </button>
         </div>
       </section>
     </div>
+    <section class="panel stack">
+      <header class="panel-head">
+        <h2><History />最近处理</h2>
+        <small class="muted">仅内存中最近 32 次 · 新记录在前</small>
+      </header>
+      <p class="hint">点击上方「刷新诊断」查看。只记录时间和结果，重载后清空</p>
+      <div v-if="data.activity.length" class="activity row wrap">
+        <span
+          v-for="(item, i) in data.activity"
+          :key="i"
+          class="badge"
+          :class="{
+            warning: ['failed', 'full', 'online_timeout', 'chat_timeout', 'stats_full'].includes(
+              item.state,
+            ),
+          }"
+        >
+          <time>{{ stamp(item.at, 'short') }}</time>{{ statuses[item.state] || item.state }}
+        </span>
+      </div>
+      <p v-else class="hint">还没有处理记录</p>
+      <div v-if="data.failure_counts.length">
+        <h3>历史失败与清理统计</h3>
+        <dl class="kv">
+          <template v-for="r in data.failure_counts" :key="r.category">
+            <dt>{{ r.category === 'PendingExpired' ? '超期或超量清理' : r.category }}</dt>
+            <dd>
+              {{ numberText(r.total) }}{{ r.category === 'PendingExpired' ? ' 条' : ' 次' }} ·
+              {{ stamp(r.last_at, 'short') }}
+            </dd>
+          </template>
+        </dl>
+      </div>
+    </section>
     <section class="panel">
       <header class="panel-head">
         <h2><DatabaseBackup />备份与恢复</h2>
@@ -149,7 +233,7 @@ async function run(action: Maintenance, name?: string, id?: number) {
           <DatabaseBackup />立即备份
         </button>
       </header>
-      <p class="hint">备份保留创建时的数据，可能包含随后删除的内容。请妥善保护本地备份目录并定期清理。</p>
+      <p class="hint">备份保留创建时的数据，可能包含随后删除的内容。请妥善保护本地备份目录并定期清理</p>
       <State v-if="!data.backups.length" compact title="暂时没有备份" />
       <div v-for="b in data.backups" :key="b.name" class="row wrap backup">
         <div class="grow">
@@ -186,6 +270,16 @@ async function run(action: Maintenance, name?: string, id?: number) {
   </div>
 </template>
 <style scoped>
+.activity {
+  gap: 8px;
+  max-height: 190px;
+  overflow: auto;
+}
+.activity time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-right: 6px;
+}
 .panel.stack {
   gap: 18px;
 }

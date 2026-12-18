@@ -1,4 +1,4 @@
-"""Conservative, extractive fallback for common first-person statements."""
+"""Structured hints for authorized manual notes and administrator edits."""
 
 import re
 from dataclasses import replace
@@ -10,7 +10,9 @@ from .quality import (
     conversation_detail,
     direct_statement,
     explicit_body,
+    personal_feeling,
     statement_text,
+    transient_step,
 )
 from .types import Draft, Message
 
@@ -35,7 +37,10 @@ _PROFILE = (
         r"(?:我(?:现在|目前|已经|最近|以前|曾经|过去|原来)?|现在)(?:住在|家在|搬到了?|搬去了|定居在|居住在|常住|现居)",
     ),
     ("birthday", r"我的?生日(?:是|在)"),
-    ("job", r"我(?:现在|目前)?(?:的职业是|是一名|的工作是)"),
+    (
+        "job",
+        r"我(?:现在|目前)?(?:的职业是|是一名|的工作是|是(?=[\w·]{0,12}(?:工程师|程序员|老师|教师|学生|医生|护士|设计师|经理|律师|会计|厨师|作家|记者|编辑|研究员)$))",
+    ),
 )
 _PROFILE_PATTERNS = [(key, re.compile(pattern, re.I)) for key, pattern in _PROFILE]
 _NOT_A_NAME = re.compile(
@@ -123,10 +128,8 @@ _TIME_WORD = re.compile(
 )
 _IMPACT = re.compile(
     r"生日|婚礼|结婚|离婚|毕业|录取|离职|辞职|入职|纪念日|出生|去世|失去|获奖|得奖|"
-    r"(?:获得|拿到|赢得|荣获|夺得).{0,18}(?:奖|冠军|奖章|名次)|第一次|终于通过|终于考上|重要的"
-)
-_EMOTION = re.compile(
-    r"(?:我|今天|最近).{0,12}(?:难过|伤心|开心|高兴|惊喜|激动|焦虑|压力|孤单|委屈|失落|幸福|生气|感动|害怕|紧张|想哭|烦恼|崩溃|失眠|沮丧)"
+    r"(?:获得|拿到|赢得|荣获|夺得).{0,18}(?:奖|冠军|奖章|名次)|第一次|终于通过|终于考上|重要的|"
+    r"(?:做完|做出|制成|完成|发表|画完|写完|拍完)了?(?:我的|人生中?的?)?第一(?:只|幅|件|个|本|张|枚|座|部|首|款|支|台|篇)"
 )
 _WORK = re.compile(
     r"(?:我|我们|最近|目前|现在).{0,12}(?:正在|在做|在写|在学|在看|在开发|在研究|在准备|在用|正做|忙着|还在|还没解决|卡在)"
@@ -361,7 +364,7 @@ def atom(source: Message, text: str) -> Draft | None:
     value = re.sub(
         r"^(?:\d{4}[-年/])?\d{1,2}[-月/]\d{1,2}[日号]?[：:\s]*(?=我)", "", value
     )
-    if not value or len(value) > 600:
+    if not value or len(value) > 600 or transient_step(value):
         return None
     tail = value.rsplit("，", 1)[-1]
     if change := re.search(
@@ -373,7 +376,7 @@ def atom(source: Message, text: str) -> Draft | None:
         text=text,
         kind="fact",
         evidence_ids=(source.id,),
-        event_at=event_time(text, source.at),
+        event_at=event_time(text, source.at, zone=source.zone),
         valid_from=source.at,
     )
     if detail := conversation_detail(value):
@@ -470,10 +473,10 @@ def atom(source: Message, text: str) -> Draft | None:
             value=target,
             plan_status=status,
             importance=0.74,
-            event_at=event_time(text, source.at, status == "pending"),
+            event_at=event_time(text, source.at, status == "pending", zone=source.zone),
             entities=tags or ((target, "event", "约定"),),
         )
-    if _EMOTION.search(value):
+    if personal_feeling(value):
         return replace(base, kind="emotion", importance=0.55, entities=tags)
     if _STATUS.search(value):
         return replace(base, kind="status", importance=0.3, entities=tags)
@@ -511,7 +514,7 @@ def manual(message: Message) -> Draft:
         text,
         "core",
         (message.id,),
-        event_at=event_time(text, message.at),
+        event_at=event_time(text, message.at, zone=message.zone),
         valid_from=message.at,
         entities=entities(text),
     )

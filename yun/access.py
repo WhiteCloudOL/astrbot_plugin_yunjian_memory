@@ -18,6 +18,41 @@ def digest(*parts: object) -> str:
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
 
 
+def admitted(
+    config: Mapping[str, Any],
+    user: str,
+    group: str,
+    *,
+    capture_session: str | None = None,
+) -> bool:
+    """Apply source restrictions before buffering and again on the verified principal.
+
+    Args:
+        config: Current plugin policy.
+        user: Platform sender ID.
+        group: Exact group ID or an empty string in private chat.
+        capture_session: UMO for automatic intake. Omit for the existing access policy.
+
+    Returns:
+        Whether the source passes the lists, independent of the persistent pause check.
+    """
+    if user in config["deny_users"] or (
+        config["allow_users"] and user not in config["allow_users"]
+    ):
+        return False
+    if group and (
+        group in config["deny_groups"]
+        or (config["allow_groups"] and group not in config["allow_groups"])
+    ):
+        return False
+    if capture_session is None:
+        return True
+    return config["auto_capture"] and (
+        not config["capture_whitelist_enabled"]
+        or capture_session in config["capture_sessions"]
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Identity:
     """A resolved host principal. Empty optional strings never act as wildcards."""
@@ -87,19 +122,12 @@ class Identity:
 
     def permitted(self, config: Mapping[str, Any]) -> bool:
         """Evaluate exact deny/allow lists, with explicit denials taking precedence."""
-        return (
-            self.user_id not in config["deny_users"]
-            and (not config["allow_users"] or self.user_id in config["allow_users"])
-            and (
-                not self.group_id
-                or (
-                    self.group_id not in config["deny_groups"]
-                    and (
-                        not config["allow_groups"]
-                        or self.group_id in config["allow_groups"]
-                    )
-                )
-            )
+        return admitted(config, self.user_id, self.group_id)
+
+    def can_capture(self, config: Mapping[str, Any]) -> bool:
+        """Intersect capture-only admission with the unchanged access policy."""
+        return admitted(
+            config, self.user_id, self.group_id, capture_session=self.source_session_id
         )
 
 
@@ -126,8 +154,10 @@ class Access:
         epoch: int = 0,
         current: Callable[[], int] | None = None,
         paused: bool = False,
+        zone: str = "",
     ) -> None:
         self.identity, self.admin = identity, admin
+        self.zone = zone
         self._epoch, self._current = epoch, current
         self._config = config
         self._enabled = not paused and (admin or identity.permitted(config))
@@ -146,6 +176,7 @@ class Access:
                 self._grants(identity, linked)
         self.key = digest(
             identity.thread,
+            zone,
             sorted(self._audiences),
             self._enabled,
             epoch,

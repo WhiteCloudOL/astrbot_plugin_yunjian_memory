@@ -1,4 +1,4 @@
-"""Local evidence admission, extraction, conflict handling and lifecycle policy."""
+"""Evidence admission, model extraction, conflict handling and lifecycle policy."""
 
 from .dates import event_time
 from .extract import extract

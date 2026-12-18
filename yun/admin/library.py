@@ -163,6 +163,7 @@ def save(
     config: Config,
     *,
     importing: bool = False,
+    imported_subject: str = "self",
     counts: WriteCounts | None = None,
 ) -> Row:
     """Create an authored note or a new version, preserving real source attribution."""
@@ -173,6 +174,17 @@ def save(
     old = checked(conn, access, item.id) if item.id else None
     if old and (old["revision"] != item.revision or Identity.from_row(old) != who):
         raise ValueError("来源身份或记录版本已变化，请刷新详情")
+    if "scope" not in item.model_fields_set:
+        scope = (
+            old["scope"]
+            if old
+            else (
+                "session"
+                if who.source_session_id in config["isolated_sessions"]
+                else config["default_scope"]
+            )
+        )
+        item = item.model_copy(update={"scope": scope})
     if (
         item.scope not in ("session", "persona_user")
         or (old and old["scope"] != item.scope)
@@ -200,6 +212,16 @@ def save(
         if len(known) == 1 and known[0].kind != "summary"
         else Draft(item.text, item.kind, (msg.id,))
     )
+    # Human edits and portable imports must retain the original attribution.
+    subject = old["subject"] if old else imported_subject if importing else base.subject
+    if subject in {"assistant", "reported", "dialogue"}:
+        if item.kind in {"profile", "preference", "relation", "plan"}:
+            raise ValueError(
+                "自身回复、他人转述和对话经过不能改为用户资料、偏好、关系或计划"
+            )
+        base = Draft(item.text, item.kind, (msg.id,), subject=subject)
+    elif subject != "self":
+        base = replace(base, subject=subject)
     tags = []
     for node in item.entities:
         if not clean(node.name) or (node.relation and not clean(node.relation)):
@@ -250,8 +272,17 @@ def load_items(
         payload = portable.model_dump()
         identity = f.Origin(**{k: payload.pop(k) for k in IDENTITY})
         payload.pop("state")
+        subject = payload.pop("subject")
         item = f.Save(identity=identity, confirm=True, **payload)
-        save(conn, access, item, config, importing=True, counts=counts)
+        save(
+            conn,
+            access,
+            item,
+            config,
+            importing=True,
+            imported_subject=subject,
+            counts=counts,
+        )
     return {"count": len(data.items)}
 
 
@@ -265,13 +296,14 @@ def _merge(
 ) -> None:
     first = rows[0]
     if len(rows) < 2 or any(
-        row["audience"] != first["audience"]
+        row["subject"] != first["subject"]
+        or row["audience"] != first["audience"]
         or row["owner_id"] != first["owner_id"]
         or Identity.from_row(row).principal != Identity.from_row(first).principal
         or row["state"] in ("expired", "superseded")
         for row in rows
     ):
-        raise ValueError("合并需要至少两条同身份、同范围的当前记录")
+        raise ValueError("合并需要至少两条同身份、同说话方和同范围的当前记录")
     item = f.Save(
         identity=f.Origin(**{key: first[key] for key in IDENTITY}),
         text=text,
@@ -291,6 +323,10 @@ def _merge(
         conn.execute(
             "INSERT OR IGNORE INTO memory_evidence SELECT ?,evidence_id FROM memory_evidence "
             "WHERE memory_id=?",
+            (new, record["id"]),
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_sources SELECT ?,uid FROM memory_sources WHERE memory_id=?",
             (new, record["id"]),
         )
         conn.execute(
@@ -359,6 +395,67 @@ def batch(
                 [*params, now, row["id"]],
             )
     return {"count": len(ids)}
+
+
+def purge_options(
+    conn: sqlite3.Connection, access: Access, data: f.PurgeOptions
+) -> Row:
+    """List exact selectable values without loading retained message bodies.
+
+    Args:
+        conn: Read-only dashboard connection.
+        access: Current administrator grant.
+        data: One allowlisted field, its peer constraints and a lexical cursor.
+
+    Returns:
+        Up to 60 distinct choices and an indication of further pages.
+    """
+    if not access.admin or not access.valid:
+        raise PermissionError
+    # Pydantic restricts both identifiers to the same closed set. Values,
+    # including search text, are always bound as literal SQLite parameters.
+    key = data.field
+    filters = {k: v for k, v in data.filters.items() if k != key and v}
+    clauses = [f"{key}>?", *(f"{k}=?" for k in filters)]
+    args = [data.after, *filters.values()]
+    if data.q:
+        clauses.append(f"instr(lower({key}),lower(?))>0")
+        args.append(data.q)
+    where = " AND ".join(clauses)
+    selects = []
+    parameters = []
+    for order, table in enumerate(("memories", "evidence", "profiles")):
+        if table == "profiles" and (
+            "source_session_id" in filters or key == "source_session_id"
+        ):
+            continue
+        fields = ",".join(
+            f"'' AS {k}"
+            if table == "profiles"
+            and k in {"conversation_id", "group_id", "source_session_id"}
+            else k
+            for k in IDENTITY
+        )
+        # Each table only needs its own first page for the merge.
+        selects.append(
+            f"SELECT * FROM (SELECT {fields},{order} AS priority FROM {table} WHERE {where} GROUP BY {key} ORDER BY {key} LIMIT 61)"
+        )
+        parameters.extend(args)
+    rows = conn.execute(
+        "WITH choices AS (" + " UNION ALL ".join(selects) + ") "
+        f"SELECT *,min(priority) FROM choices GROUP BY {key} ORDER BY {key} LIMIT 61",
+        parameters,
+    ).fetchall()
+    items = []
+    for row in rows[:60]:
+        item: Row = {"value": row[key]}
+        if (
+            key in {"user_id", "source_session_id"}
+            and row["platform_id"] == "aiocqhttp"
+        ):
+            item["identity"] = {k: row[k] for k in IDENTITY}
+        items.append(item)
+    return {"items": items, "more": len(rows) > 60}
 
 
 def purge(conn: sqlite3.Connection, access: Access, data: f.Purge) -> Row:

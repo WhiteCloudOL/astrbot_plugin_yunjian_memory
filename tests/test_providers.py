@@ -71,3 +71,92 @@ def test_unreported_provider_cache_is_not_counted_as_zero_cache_hits():
         "cache_read": 0,
         "cache_miss": 5,
     }
+
+
+async def test_cache_accounting_uses_reported_input_denominators_only(db):
+    from yun.admin.forms import Usage
+    from yun.admin.stats import usage
+
+    service = Providers(SimpleNamespace(), db, DEFAULTS)
+    for task, read, other in (("deep", 36000, 56000), ("extract", 2000, 6000)):
+        report = token_report(
+            SimpleNamespace(
+                usage=SimpleNamespace(input_other=other, input_cached=read, output=10)
+            )
+        )
+        await service.record(task, "a", **report)
+    await service.record("deep", "a", input=777, output=4)
+    await service.record("chat", "a", "rejected", input=999, output=3)
+    service.defer("chat", "a", "rejected", input=999, output=3)
+    assert service._counts.empty()
+    assert not await db.read(
+        lambda c: c.execute("SELECT 1 FROM usage WHERE task='chat'").fetchone()
+    )
+    await db.write(
+        lambda c: (
+            c.execute(
+                "INSERT INTO usage(at,persona_id,task,model,input,output,cache_read,cache_miss,calls) "
+                "VALUES (1,'a','chat','host-only',90000,300,90000,0,9)"
+            ).rowcount
+        )
+    )
+    await service.record("recall", "a", cache_hits=0, cache_checks=12)
+    info = await db.read(lambda c: usage(c, Usage()))
+    assert info["cache_rate"] == 0 and info["checks"] == 12
+    assert info["provider_cache_rate"] == pytest.approx(38000 / 100000)
+    assert [(r["task"], r["reported"], r["samples"]) for r in info["sources"]] == [
+        ("deep", 1, 2),
+        ("extract", 1, 1),
+    ]
+    assert (info["input"], info["output"], info["calls"]) == (100777, 24, 0)
+    assert "chat" not in info["tasks"] and "host-only" not in info["models"]
+    assert sum(row["input"] for row in info["trend"]) == 100777
+    legacy = await db.read(lambda c: usage(c, Usage(model="host-only")))
+    assert (
+        not legacy["input"]
+        and not legacy["trend"]
+        and legacy["provider_cache_rate"] is None
+    )
+    only = await db.read(lambda c: usage(c, Usage(task="extract")))
+    assert only["cache_rate"] is None and only["provider_cache_rate"] == pytest.approx(
+        2000 / 8000
+    )
+    none = await db.read(lambda c: usage(c, Usage(task="recall")))
+    assert none["provider_cache_rate"] is None and none["cache_read"] is None
+
+
+def test_native_usage_and_vendor_details_are_not_added_twice():
+    native = {"input_other": 40, "input_cached": 0, "output": 9}
+    assert token_report(
+        {"usage": native, "raw_completion": {"usage": {"prompt_cache_hit_tokens": 12}}}
+    ) == {"input": 40, "output": 9, "cache_read": 12, "cache_miss": 28}
+    native["input_cached"] = 12
+    vendor = {
+        "cache_creation_input_tokens": 8,
+        "cache_read_input_tokens": 12,
+        "input_tokens": 32,
+        "output_tokens": 9,
+    }
+    counts = {
+        "input": 52,
+        "output": 9,
+        "cache_read": 12,
+        "cache_miss": 40,
+        "cache_write": 8,
+    }
+    assert (
+        token_report({"usage": native, "raw_completion": {"usage": vendor}}) == counts
+    )
+    assert token_report({"raw_completion": {"usage": vendor}}) == counts
+    assert (
+        token_report({"usage": {"input_other": 0, "input_cached": 0, "output": 0}})
+        == {}
+    )
+    assert token_report(
+        {
+            "usage": {"input_other": 40, "input_cached": 0, "output": 7},
+            "raw_completion": {
+                "usage": {"prompt_tokens_details": {"cached_tokens": 71}}
+            },
+        }
+    ) == {"input": 40, "output": 7}

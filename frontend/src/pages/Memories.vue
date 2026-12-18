@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+import { choices, suggestions as optionsFrom } from '../choices'
+import { isQQ } from '../qq'
+import QQBadge from '../components/QQBadge.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
   ArrowDownWideNarrow,
@@ -34,6 +38,7 @@ import {
 import {
   scopes,
   states,
+  speakerLabels,
   types,
   visibilityLabels,
   type BatchAction,
@@ -104,11 +109,11 @@ function groupDate(i: number) {
 async function search() {
   try {
     if (filters.value.semantic) {
-      if (!filters.value.q?.trim()) return notify('请先输入语义查询内容。', true)
+      if (!filters.value.q?.trim()) return notify('请先输入语义查询内容', true)
       if (
         !(await confirmAction(
           '运行语义搜索？',
-          '搜索和翻页可能调用向量模型并产生费用。单次模型请求默认等待 60 秒，独立于本地检索的时间预算。',
+          '搜索和翻页可能调用向量模型并产生费用。单次模型请求默认等待 60 秒，独立于本地检索的时间预算',
           '继续搜索',
         ))
       )
@@ -144,7 +149,7 @@ async function loadPage(n: number) {
 function stopWaiting() {
   filters.value.semantic = false
   applied.value = { ...applied.value, semantic: false }
-  notify('已停止等待并切回本地搜索。已发送的模型请求仍可能计费。')
+  notify('已停止等待并切回本地搜索。已发送的模型请求仍可能计费')
   void loadPage(1)
 }
 function reset() {
@@ -170,7 +175,7 @@ watch(changed, () => {
   if (applied.value.semantic) {
     filters.value.semantic = false
     applied.value = { ...applied.value, semantic: false }
-    notify('记忆已更新，已切回本地搜索。')
+    notify('记忆已更新，已切回本地搜索')
   }
   void loadPage(page.value)
 })
@@ -229,60 +234,46 @@ watch(changed, () => {
         <div v-if="more" class="filters">
           <label class="field" v-for="(label, k) in filterIds" :key="k"
             >{{ label }}
-            <input
-              type="text"
-              v-model.trim="filters[k]"
-              maxlength="256"
-              :list="'f-' + k"
-              placeholder="全部"
-            />
-            <datalist :id="'f-' + k">
-              <option v-for="id of suggestions[k]" :key="id" :value="id" />
-            </datalist>
+            <Choice free v-model="filters[k]" :options="optionsFrom(suggestions[k])" />
           </label>
           <label class="field"
-            >类型<select v-model="filters.kind">
-              <option :value="undefined">全部类型</option>
-              <option v-for="(label, k) in types" :key="k" :value="k">{{ label }}</option>
-            </select></label
-          >
+            >类型<Choice v-model="filters.kind" :options="choices(types, '全部类型')"
+          /></label>
           <label class="field"
-            >状态<select v-model="filters.state">
-              <option :value="undefined">全部状态</option>
-              <option v-for="(label, k) in states" :key="k" :value="k">{{ label }}</option>
-            </select></label
-          >
+            >状态<Choice v-model="filters.state" :options="choices(states, '全部状态')"
+          /></label>
           <label class="field"
-            >记忆范围<select v-model="filters.scope">
-              <option :value="undefined">全部范围</option>
-              <option v-for="(label, k) in scopes" :key="k" :value="k">{{ label }}</option>
-            </select></label
-          >
+            >记忆范围<Choice v-model="filters.scope" :options="choices(scopes, '全部范围')"
+          /></label>
           <label class="field"
-            >可见性<select v-model="filters.visibility">
-              <option :value="undefined">全部</option>
-              <option v-for="(label, k) in visibilityLabels" :key="k" :value="k">{{ label }}</option>
-            </select></label
-          >
+            >可见性<Choice v-model="filters.visibility" :options="choices(visibilityLabels, '全部')"
+          /></label>
           <label class="field"
-            >最低重要性<select v-model="filters.min_importance">
-              <option :value="undefined">不限</option>
-              <option v-for="n in 10" :key="n" :value="n / 10">{{ n * 10 }}%</option>
-            </select></label
-          >
+            >最低重要性<Choice
+              v-model="filters.min_importance"
+              :options="[
+                { value: undefined, label: '不限' },
+                ...Array.from({ length: 10 }, (_, i) => ({
+                  value: (i + 1) / 10,
+                  label: (i + 1) * 10 + '%',
+                })),
+              ]"
+          /></label>
           <label class="field">起始日期<input type="date" v-model="dates.start" :max="dates.end" /></label>
           <label class="field">结束日期<input type="date" v-model="dates.end" :min="dates.start" /></label>
           <label class="field"
-            >固定状态<select v-model="filters.pinned">
-              <option :value="undefined">全部</option>
-              <option :value="true">已固定</option>
-              <option :value="false">未固定</option>
-            </select></label
-          >
+            >固定状态<Choice
+              v-model="filters.pinned"
+              :options="[
+                { value: undefined, label: '全部' },
+                { value: true, label: '已固定' },
+                { value: false, label: '未固定' },
+              ]"
+          /></label>
           <button type="submit" class="btn" :disabled="results.busy"><Check />应用筛选</button>
         </div>
         <p v-if="filters.semantic || applied.semantic" class="notice warning">
-          <Info />语义搜索和翻页可能产生向量调用费用。导出时请先勾选记录。
+          <Info />语义搜索和翻页可能产生向量调用费用。导出时请先勾选记录
         </p>
       </form>
       <div v-if="results.value?.degraded.length" class="notice warning">
@@ -317,12 +308,18 @@ watch(changed, () => {
         </div>
         <div class="row tight sorter">
           <span class="hint" v-if="applied.semantic">按相关性</span>
-          <select v-else-if="!timeline" v-model="sort" aria-label="排序依据" @change="loadPage(1)">
-            <option value="updated_at">更新时间</option>
-            <option value="created_at">创建时间</option>
-            <option value="event_at">事件时间</option>
-            <option value="importance">重要性</option>
-          </select>
+          <Choice
+            v-else-if="!timeline"
+            v-model="sort"
+            aria-label="排序依据"
+            @change="loadPage(1)"
+            :options="{
+              updated_at: '更新时间',
+              created_at: '创建时间',
+              event_at: '事件时间',
+              importance: '重要性',
+            }"
+          />
           <span v-else class="hint">按事件时间</span>
           <button
             v-if="!applied.semantic"
@@ -333,29 +330,34 @@ watch(changed, () => {
           >
             <ArrowDownWideNarrow v-if="order === 'desc'" /><ArrowUpNarrowWide v-else />
           </button>
-          <select
+          <Choice
             v-model="size"
             :disabled="applied.semantic && results.busy"
             aria-label="每页条数"
             @change="loadPage(1)"
-          >
-            <option v-for="n in [10, 20, 50, 100]" :key="n" :value="n">{{ n }} 条 / 页</option>
-          </select>
+            :options="[10, 20, 50, 100].map((n) => ({ value: n, label: n + ' 条 / 页' }))"
+          />
         </div>
       </div>
       <div class="batch row wrap" v-if="chosen.length">
         <strong>已选 {{ chosen.length }} 条</strong>
-        <select v-model="action" aria-label="批量操作">
-          <option value="" disabled>批量操作</option>
-          <option value="pin">固定</option>
-          <option value="unpin">解除固定</option>
-          <option value="archive">归档</option>
-          <option value="restore">恢复</option>
-          <option :disabled="chosen.length < 2" value="merge">合并</option>
-          <option value="scope">调整范围</option>
-          <option value="importance">调整重要性</option>
-          <option value="delete">彻底删除</option>
-        </select>
+        <Choice
+          v-model="action"
+          aria-label="批量操作"
+          placeholder="批量操作"
+          :options="
+            choices({
+              pin: '固定',
+              unpin: '解除固定',
+              archive: '归档',
+              restore: '恢复',
+              merge: '合并',
+              scope: '调整范围',
+              importance: '调整重要性',
+              delete: '彻底删除',
+            }).map((o) => ({ ...o, disabled: o.value === 'merge' && chosen.length < 2 }))
+          "
+        />
         <button
           class="btn primary"
           type="button"
@@ -376,7 +378,7 @@ watch(changed, () => {
       <State
         v-else-if="!items.length"
         title="没有匹配的记忆"
-        hint="尝试其他关键词、放宽筛选条件，或手动创建一条记忆。"
+        hint="尝试其他关键词、放宽筛选条件，或手动创建一条记忆"
       >
         <button type="button" class="link" @click="reset">清除筛选</button>
       </State>
@@ -397,13 +399,25 @@ watch(changed, () => {
                 <span class="stack grow">
                   <strong class="clamp">{{ m.text }}</strong>
                   <span class="meta row tight wrap">
+                    <span v-if="speakerLabels[m.subject]" class="accent">{{
+                      speakerLabels[m.subject]
+                    }}</span>
                     <span v-if="m.pinned" class="row tight accent"><Pin />固定</span>
                     <span class="row tight"><Tags />{{ types[m.kind] || m.kind }}</span>
                     <span class="row tight"><Shield />{{ scopes[m.scope] }}</span>
                   </span>
                 </span>
               </span>
-              <span class="owner stack"
+              <span v-if="isQQ(m)" class="stack tight qq-owner"
+                ><QQBadge :identity="m" /><QQBadge
+                  v-if="m.group_id"
+                  class="muted"
+                  :identity="m"
+                  group
+                  :size="16"
+                /><small class="muted ellipsis">{{ m.persona_id }} · QQ</small></span
+              >
+              <span v-else class="owner stack"
                 ><span class="ellipsis" :title="m.user_id">{{ m.user_id }}</span>
                 <small class="muted ellipsis" :title="m.persona_id + ' · ' + m.platform_id"
                   >{{ m.persona_id }} · {{ m.platform_id }}</small
@@ -476,7 +490,7 @@ watch(changed, () => {
 .list-controls .check {
   color: var(--muted);
 }
-.sorter select {
+.sorter .choice {
   width: auto;
   padding-block: 6px;
   min-height: 34px;
@@ -489,7 +503,7 @@ watch(changed, () => {
   margin-bottom: 12px;
   font-size: 13px;
 }
-.batch select {
+.batch .choice {
   width: auto;
   color: var(--text);
 }
@@ -541,6 +555,11 @@ watch(changed, () => {
 }
 .copy .stack {
   gap: 6px;
+}
+.qq-owner {
+  min-width: 0;
+  align-items: start;
+  font-size: 12px;
 }
 .owner {
   gap: 4px;
@@ -688,7 +707,7 @@ time {
   .meta {
     gap: 4px 7px;
   }
-  .sorter select {
+  .sorter .choice {
     flex: 1;
   }
   .sorter {

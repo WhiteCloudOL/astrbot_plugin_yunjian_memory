@@ -15,23 +15,23 @@ declare global {
 
 let session = 0
 export const locked = ref('')
-export const hostDark = ref(document.documentElement.dataset.theme === 'dark')
+export const hostDark = ref(globalThis.document?.documentElement.dataset.theme === 'dark')
 
 export function explain(err: unknown) {
   const message = err instanceof Error ? err.message : ''
   if (/network|failed to fetch|networkerror|502|503|无法连接|网络异常/i.test(message))
-    return '与 AstrBot 的连接中断，请检查网络和宿主运行状态。'
+    return '与 AstrBot 的连接中断，请检查网络和宿主运行状态'
   if (/importing a module|module script|chunkloaderror|_t\//i.test(message))
-    return '页面资源未能加载。请重新打开云笺记忆以更新访问凭证。'
+    return '页面资源未能加载。请重新打开云笺记忆以更新访问凭证'
   if (
     /401|403|forbidden|unauthori[sz]ed|permission denied|登录已失效|无权限|无权访问|权限不足|需要.*管理员|仅.*管理员/i.test(
       message,
     )
   )
-    return '需要 AstrBot 控制台管理员权限，请重新登录并检查授权。'
-  if (/timeout|超时/i.test(message)) return '请求超时。若正在修改数据，请先刷新查看结果，避免重复提交。'
+    return '需要 AstrBot 控制台管理员权限，请重新登录并检查授权'
+  if (/timeout|超时/i.test(message)) return '请求超时。若正在修改数据，请先刷新查看结果，避免重复提交'
   if (!message || /https?:|authorization|cookie|api[-_ ]?key|bearer /i.test(message))
-    return '请求未完成，请检查插件状态后重试。'
+    return '请求未完成，请检查插件状态后重试'
   return message.slice(0, 240)
 }
 
@@ -49,10 +49,10 @@ async function limited<T>(promise: Promise<T>, ms: number) {
 
 export async function connect() {
   const bridge = window.AstrBotPluginView
-  if (!bridge) throw new Error('请从 AstrBot 管理面板的扩展功能中打开云笺记忆。')
+  if (!bridge) throw new Error('请从 AstrBot 管理面板的扩展功能中打开云笺记忆')
   ++session
   const ctx = await limited(bridge.ready(), 12000)
-  if (ctx.target !== 'plugin_page') throw new Error('请在独立插件页面中打开云笺记忆。')
+  if (ctx.target !== 'plugin_page') throw new Error('请在独立插件页面中打开云笺记忆')
   hostDark.value = ctx.isDark
   return bridge.onContext((ctx) => {
     hostDark.value = ctx.isDark
@@ -65,7 +65,7 @@ export async function post<K extends keyof Routes>(
 ): Promise<Routes[K][1]> {
   const bridge = window.AstrBotPluginView
   const id = session
-  if (!bridge || locked.value) throw new Error(locked.value || '宿主未连接。')
+  if (!bridge || locked.value) throw new Error(locked.value || '宿主未连接')
   try {
     // postMessage cannot clone Vue reactive proxies. Keep requests JSON-only.
     const body = JSON.parse(JSON.stringify(payload)) as Record<string, unknown>
@@ -78,9 +78,9 @@ export async function post<K extends keyof Routes>(
     const response = usesModels
       ? await request
       : await limited(request, endpoint === 'maintenance' ? 120000 : 45000)
-    if (id !== session) throw new Error('当前请求已过期。')
+    if (id !== session) throw new Error('当前请求已过期')
     if (!response || typeof response !== 'object' || Array.isArray(response))
-      throw new Error('响应格式异常，请核对插件前后端版本。')
+      throw new Error('响应格式异常，请核对插件前后端版本')
     return response
   } catch (error) {
     const message = explain(error)
@@ -138,8 +138,8 @@ export function download(file: string, parts: BlobPart[], format = 'application/
 
 export async function readJsonFile(file: File, limit: number, lines = false): Promise<unknown> {
   if (!file.size || file.size > limit)
-    throw new Error('文件为空或超过 ' + Math.round(limit / 1024) + ' KB 的限制。')
-  if (!(lines ? /\.jsonl$/i : /\.json$/i).test(file.name)) throw new Error('请选择相应格式的 JSON 文件。')
+    throw new Error('文件为空或超过 ' + Math.round(limit / 1024) + ' KB 的限制')
+  if (!(lines ? /\.jsonl$/i : /\.json$/i).test(file.name)) throw new Error('请选择相应格式的 JSON 文件')
   try {
     const raw = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
     return lines
@@ -149,6 +149,6 @@ export async function readJsonFile(file: File, limit: number, lines = false): Pr
           .map((row) => JSON.parse(row))
       : JSON.parse(raw)
   } catch {
-    throw new Error('文件不是有效的 UTF-8 JSON，请核对文件内容。')
+    throw new Error('文件不是有效的 UTF-8 JSON，请核对文件内容')
   }
 }

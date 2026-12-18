@@ -53,7 +53,7 @@ uv run --no-sync python tests/integration/host_runner.py --browser
 
 ```sh
 uv run --no-sync python scripts/package.py --source
-uv run --no-sync python tests/integration/host_runner.py --browser --archive dist/astrbot_plugin_yunjian_memory-1.0.2.zip
+uv run --no-sync python tests/integration/host_runner.py --browser --archive dist/astrbot_plugin_yunjian_memory-1.3.0.zip
 ```
 
 默认 `dist` 中有运行 ZIP 和 `SHA256SUMS.txt`，传入 `--source` 另生成完整源码包。安装包只含单层插件目录、入口、元数据、配置、依赖、说明与许可、图标、运行模块及编译后的视图。压缩和展开体积各不得超过 16,000,000 字节。脚本拒绝越界路径、符号链接、可疑凭据、缺失资源和不匹配版本。人工复查仍然必要。
@@ -62,6 +62,6 @@ uv run --no-sync python tests/integration/host_runner.py --browser --archive dis
 
 ## 自动验证
 
-[GitHub Actions](../.github/workflows/ci.yml) 分开运行独立核心和宿主验收。核心矩阵包含 Windows、Linux 和 Linux ARM64，宿主基线固定 v4.30.5，另解析最新正式版。CI 不发布 Release、不调用付费服务、不提交插件市场。CI 计划覆盖的环境与实际通过的任务应分别核实，以对应提交的运行记录为准。
+[GitHub Actions](../.github/workflows/ci.yml) 分开运行独立核心和宿主验收。核心矩阵包含 Windows、Linux 和 Linux ARM64，宿主包含最低版本 v4.30.0 和 v4.30.5，另解析最新正式版。CI 不发布 Release、不调用付费服务、不提交插件市场。CI 计划覆盖的环境与实际通过的任务应分别核实，以对应提交的运行记录为准。
 
-在 Windows 执行 AstrBot 自身测试时，`test_disabled_version_and_escaping_resources_rejected` 创建符号链接可能触发 WinError 1314。开发环境中选取的 181 项上游相关测试，Windows 通过 180 项，另 1 项受此权限限制，Linux 容器通过 181 项。此处没有改动宿主测试或系统权限。
+在 Windows 执行 AstrBot 自身测试时，`test_disabled_version_and_escaping_resources_rejected` 创建符号链接可能触发 WinError 1314。开发环境中选取的 206 项上游相关测试，Windows 通过 205 项，另 1 项受此权限限制，Linux 容器通过 206 项。此处没有改动宿主测试或系统权限。

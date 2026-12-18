@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+import { suggestions } from '../choices'
+import { isQQ, qqName } from '../qq'
+import QQBadge from '../components/QQBadge.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
   ArrowRight,
@@ -31,7 +35,25 @@ const filters = ref(false)
 const map = ref<InstanceType<typeof NetworkMap>>()
 const params = shallowRef<Routes['graph'][0]>({ limit: limit.value })
 const graph = useLoad(() => post('graph', params.value))
-const byId = computed(() => new Map(graph.value?.nodes.map((n) => [n.id, n]) ?? []))
+const byId = computed(
+  () =>
+    new Map(
+      graph.value?.nodes.map((n) => [n.id, n.identity ? { ...n, label: qqName(n.identity) } : n]) ?? [],
+    ),
+)
+function locations(exclude: string, placeholder: string) {
+  return [
+    { value: '', label: placeholder },
+    ...nodes.value
+      .filter((n) => n.id !== exclude)
+      .map((n) => ({
+        value: n.id,
+        label: nodeKinds[n.kind] + ' · ' + compact(n.label, 25),
+        hint: n.identity?.user_id,
+        identity: n.identity,
+      })),
+  ]
+}
 const nodes = computed(() =>
   [...byId.value.values()].sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')),
 )
@@ -83,7 +105,7 @@ watch(changed, () => {
     <header class="page-head">
       <div>
         <h1>记忆图谱</h1>
-        <p>拖动节点或空白处，滚轮和双指可缩放。选择节点查看邻居和记忆来源。</p>
+        <p>拖动节点或空白处，滚轮和双指可缩放。选择节点查看邻居和记忆来源</p>
       </div>
       <button type="button" class="btn" :aria-expanded="filters" @click="filters = !filters">
         <Filter />范围与数量
@@ -106,38 +128,27 @@ watch(changed, () => {
           </button>
           <label class="locate">
             <LocateFixed />
-            <select
+            <Choice
               aria-label="定位节点"
-              :value="selected"
-              @change="choose(($event.target as HTMLSelectElement).value, true)"
-            >
-              <option value="">定位节点</option>
-              <option v-for="n in nodes" :key="n.id" :value="n.id">
-                {{ nodeKinds[n.kind] }} · {{ compact(n.label, 25) }}
-              </option>
-            </select>
+              :model-value="selected"
+              @change="choose($event, true)"
+              searchable
+              :options="locations('', '定位节点')"
+            />
           </label>
         </div>
         <div v-if="filters" class="input-line inset">
           <label class="field"
-            >人格 ID<input
-              type="text"
-              v-model.trim="persona"
-              list="graph-persona"
-              maxlength="256"
-              placeholder="全部人格"
+            >人格 ID<Choice v-model="persona" free :options="suggestions(overview?.personas, '全部人格')"
           /></label>
-          <datalist id="graph-persona">
-            <option v-for="p of overview?.personas" :key="p" :value="p" />
-          </datalist>
           <label class="field"
             >用户 ID<input type="text" v-model.trim="user" maxlength="256" placeholder="全部用户"
           /></label>
           <label class="field"
-            >最多显示节点<select v-model.number="limit">
-              <option v-for="n in [30, 50, 80, 120, 180, 250]" :key="n" :value="n">{{ n }} 个</option>
-            </select></label
-          >
+            >最多显示节点<Choice
+              v-model="limit"
+              :options="[30, 50, 80, 120, 180, 250].map((n) => ({ value: n, label: n + ' 个' }))"
+          /></label>
           <button class="btn" type="submit">应用</button>
         </div>
       </form>
@@ -161,7 +172,7 @@ watch(changed, () => {
       <State
         v-else-if="!nodes.length"
         title="没有匹配的节点"
-        hint="记忆关联到人物、项目或地点后，就能在图谱中查看它们的关系。"
+        hint="记忆关联到人物、项目或地点后，就能在图谱中查看它们的关系"
       >
         <template #icon><Network /></template>
         <button type="button" class="link" @click="reset">清除条件</button>
@@ -186,7 +197,10 @@ watch(changed, () => {
               <X />
             </button>
           </div>
-          <h2>{{ compact(selectedNode.label, 160) }}</h2>
+          <h2 v-if="selectedNode.identity && isQQ(selectedNode.identity)">
+            <QQBadge :identity="selectedNode.identity" :size="28" show-id />
+          </h2>
+          <h2 v-else>{{ compact(selectedNode.label, 160) }}</h2>
           <p class="muted pre" v-if="selectedNode.detail && selectedNode.detail !== selectedNode.label">
             {{ selectedNode.detail }}
           </p>
@@ -209,15 +223,15 @@ watch(changed, () => {
           <hr class="divider" />
           <label class="field"
             ><span class="row"><Route class="accent" />查看路径</span>
-            <select v-model="target" @change="map?.fit()">
-              <option value="">选择终点</option>
-              <option v-for="n in nodes.filter((n) => n.id !== selected)" :key="n.id" :value="n.id">
-                {{ nodeKinds[n.kind] }} · {{ compact(n.label, 25) }}
-              </option>
-            </select>
+            <Choice
+              v-model="target"
+              searchable
+              @change="map?.fit()"
+              :options="locations(selected, '选择终点')"
+            />
           </label>
           <div v-if="target" class="route" role="status">
-            <p v-if="!path.length" class="hint">当前显示的节点中没有连通路径。</p>
+            <p v-if="!path.length" class="hint">当前显示的节点中没有连通路径</p>
             <ol v-else>
               <li v-for="(id, i) in path" :key="id">
                 <small v-if="i">{{ neighbors.get(path[i - 1])?.get(id) || '关联' }} <ArrowRight /></small>
@@ -241,7 +255,7 @@ watch(changed, () => {
         </section>
         <section v-else class="inspector stack">
           <h2 class="row"><Network class="accent" />节点索引</h2>
-          <p class="hint">选择一个节点，查看关联记忆或查找两个节点之间的最短路径。</p>
+          <p class="hint">选择一个节点，查看关联记忆或查找两个节点之间的最短路径</p>
           <div class="links">
             <button type="button" v-for="n in nodes" :key="n.id" class="row" @click="choose(n.id, true)">
               <i class="dot" :style="{ background: nodeColor[n.kind] }" />
@@ -252,7 +266,7 @@ watch(changed, () => {
         </section>
       </div>
       <div class="row between wrap" v-if="params.focus">
-        <span class="hint">当前仅展示所选节点附近的关联。</span>
+        <span class="hint">当前仅展示所选节点附近的关联</span>
         <button class="link" type="button" @click="fetchGraph()">返回搜索结果</button>
       </div>
     </section>
@@ -272,7 +286,7 @@ watch(changed, () => {
   display: flex;
   align-items: center;
 }
-.locate select {
+.locate .choice {
   padding-left: 36px !important;
 }
 .locate .lucide {

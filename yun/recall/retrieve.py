@@ -88,7 +88,7 @@ def _text_path(
     label = "evidence" if evidence else "memory"
     table = f"recall_{label}_{'fts' if fts else 'terms'}"
     doc = "rowid" if fts else "doc"
-    if evidence:
+    if evidence and not query.summaries_only:
         join = (
             f"CROSS JOIN evidence e ON e.id={table}.{doc} "
             "CROSS JOIN memory_evidence me ON me.evidence_id=e.id "
@@ -240,7 +240,7 @@ def primary(
             rows = recent(
                 40,
                 kinds=(*kinds, "core", "fact") if kinds else (),
-                exclude_summary=True,
+                exclude_summary=False,
             )
             hits = {
                 doc: Hit(doc, 0.84 if kind in kinds else 0.62) for doc, kind, _ in rows
@@ -299,11 +299,16 @@ def secondary(
         )
     raw, raw_args = access.raw_sql("e")
     owner, owner_args = access.raw_sql("m")
+    roles = (
+        "e.role='assistant'"
+        if query.own_reply
+        else "e.role IN ('user','manual','image','assistant')"
+    )
     raw_where = (
-        f"{clause} AND {owner} AND {raw} AND e.role IN ('user','manual','image')",
+        f"{clause} AND {owner} AND {raw} AND {roles}",
         [*args, *owner_args, *raw_args],
     )
-    if raw != "(0)" and owner != "(0)":
+    if not query.summaries_only and raw != "(0)" and owner != "(0)":
         originals = _text_path(
             conn,
             raw_where,
@@ -416,13 +421,17 @@ def hydrate(
         rows = conn.execute(
             "SELECT e.*,me.memory_id FROM evidence e JOIN memory_evidence me "
             f"ON e.id=me.evidence_id WHERE e.id IN ({ids}) AND {raw} "
-            "AND e.role IN ('user','manual','image')",
-            (*eids, *raw_args),
+            "AND e.role IN ('user','manual','image','assistant') AND e.at>=?",
+            (*eids, *raw_args, now - config.get("evidence_days", 60) * 86400),
         )
         for row in rows:
             doc = row["memory_id"]
             if (row["id"], doc) not in evidence or not access.allows_raw(row):
                 continue
             if access.allows_raw(records[doc]) and (body := clean(row["text"])):
+                if query.own_reply and row["role"] != "assistant":
+                    continue
                 records[doc]["_evidence"] = body
+                records[doc]["_role"] = row["role"]
+                records[doc]["_said_at"] = row["at"]
     return records

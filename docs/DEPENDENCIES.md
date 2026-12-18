@@ -6,7 +6,7 @@
 
 | 项目 | 许可和版本依据 | 用途与分发方式 |
 | --- | --- | --- |
-| [AstrBot 4.30.5](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.5/pyproject.toml) | 宿主声明 AGPL-3.0-or-later | 事件、用户、配置、模型、视图和日志。由宿主提供，插件包不含宿主源码 |
+| [AstrBot 4.30.0 起的 4.x，开发基线 4.30.5](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.5/pyproject.toml) | 宿主声明 AGPL-3.0-or-later | 事件、用户、配置、模型、视图和日志。由宿主提供，插件包不含宿主源码 |
 | [Python](https://docs.python.org/3/license.html) 3.12+、[SQLite](https://sqlite.org/copyright.html) | PSF 许可及所附声明，SQLite 核心为公有领域 | 使用标准库 sqlite3，FTS5 可选。无独立数据库服务 |
 | [NumPy](https://github.com/numpy/numpy/blob/main/LICENSE.txt) ≥1.26 | BSD-3-Clause，具体轮子可能附带 BLAS 等其他许可 | 向量校验、归一化和分块相似度。通过宿主依赖管理安装 |
 | [Pydantic](https://github.com/pydantic/pydantic/blob/main/LICENSE) ≥2.12.5 | MIT | 表单和模型输出验证。沿用宿主 Python 环境 |

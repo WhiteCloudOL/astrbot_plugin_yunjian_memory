@@ -2,16 +2,17 @@
 
 import asyncio
 import re
-import uuid
+import time
+from copy import copy
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
 
 from astrbot.api.agents import TextPart
-from astrbot.api.message_components import Image, Plain, Reply
+from astrbot.api.message_components import At, Forward, Image, Node, Nodes, Plain, Reply
 
 from .access import Identity, digest
-from .providers import token_report
+from .intake import COMMANDS, Arrival
+from .prompts import TOOL_PROMPTS, guidance
 from .service import Memory
 from .write import clean, collectible
 from .write.quality import explicit_body
@@ -35,103 +36,23 @@ class Turn:
 
     thread: str
     key: str
-    persona: str
     provider: str
     epoch: int
+    reply_owner: Identity | None = None
+    reply_to: str = ""
+    delivery_candidate: int | None = None
     used: int = 0
     tool_tokens: int = 0
     calls: int = 0
-    accounted: bool = False
     remembered: bool = False
     queries: set[str] = field(default_factory=set)
-    exposed: set[int] = field(default_factory=set)
+    exposed: dict[int, int] = field(default_factory=dict)
+    seen: set[int] = field(default_factory=set)
+    elapsed: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
-async def resolve(context: Any, event: Any, req: Any = None) -> Identity:
-    """Resolve the effective persona and configuration profile with no name fallback.
-
-    Args:
-        context: AstrBot plugin context.
-        event: The actual incoming event; caller-supplied IDs are ignored.
-        req: Optional current LLM request with the authoritative conversation ID.
-
-    Raises:
-        ValueError: An identity is incomplete or the runtime persona disagrees.
-    """
-    if getattr(event, "event_kind", "") == "agent_wakeup":
-        raise ValueError("系统唤醒不参与记忆")
-    umo = str(event.unified_msg_origin)
-    platform = event.get_platform_name()
-    adapter = event.get_platform_id()
-    user = event.get_sender_id()
-    bot = str(event.get_self_id() or "")
-    group = str(event.get_group_id() or "")
-    if not (umo and bot and user and adapter and platform) or (
-        not event.is_private_chat() and not group
-    ):
-        raise ValueError("当前适配器未提供完整身份")
-    if user == bot and platform != "webchat":
-        raise ValueError("忽略机器人自身消息")
-    profile = context.astrbot_config_mgr.get_conf_info(umo)["id"]
-    if not profile:
-        raise ValueError("无法确认当前配置文件")
-    selected, persona, special = await context.persona_manager.resolve_selected_persona(
-        umo=umo, platform_name=platform
-    )
-    runtime = context.get_config(umo).get("agent", {})
-    config = runtime.get("config", {})
-    assigned = (
-        config.get("persona", {}) if runtime.get("runtime") == "astrbot" else config
-    ).get("persona_id", "default")
-    if special:
-        if (
-            platform != "webchat"
-            or selected != "_chatui_default_"
-            or assigned != "default"
-        ):
-            raise ValueError("人格回退，已隔离本轮记忆")
-    elif (
-        not persona
-        or not selected
-        or selected != assigned
-        or persona.get("name") != selected
-    ):
-        raise ValueError("无法确认当前人格")
-    trace = event.get_extra("_trace_persona_id")
-    if trace and trace != selected:
-        raise ValueError("运行时人格已变化")
-    conversation = getattr(req, "conversation", None)
-    cid = getattr(conversation, "cid", None)
-    if req is not None and (not cid or getattr(conversation, "user_id", None) != umo):
-        raise ValueError("请求与当前会话身份不匹配")
-    if not cid:
-        cid = await context.conversation_manager.get_curr_conversation_id(umo)
-    bot_key = quote(bot, safe="") + "@" + quote(str(profile), safe="")
-    return Identity(
-        platform, adapter, bot_key, selected, user, group, str(cid or ""), umo
-    )
-
-
-def own_text(event: Any) -> str:
-    """Read only top-level text and never flatten quotes, tool output or forwards."""
-    messages = event.get_messages()
-    text = "".join(c.text for c in messages if isinstance(c, Plain))
-    if not messages:
-        text = event.get_message_str()
-    return clean(text)
-
-
-def message_key(event: Any) -> str:
-    """Prefer the platform's message identifier, falling back to a per-event nonce."""
-    ident = str(getattr(event.message_obj, "message_id", "") or "")
-    if not ident:
-        ident = event.get_extra("yunjian.nonce") or uuid.uuid4().hex
-        event.set_extra("yunjian.nonce", ident)
-    return ident if len(ident) <= 256 and clean(ident) else digest(ident)
-
-
-async def request(memory: Memory, event: Any, req: Any) -> None:
+async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> None:
     """Attach only selected temporary parts to the current request, never its history."""
     if not memory.ready or isinstance(event.get_extra(TURN), Turn):
         memory.activity.debug(
@@ -143,7 +64,13 @@ async def request(memory: Memory, event: Any, req: Any) -> None:
         for name, option in TOOLS.items():
             if not config[option] or not config["max_tokens"]:
                 req.func_tool.remove_tool(name)
-    who = await resolve(memory.context, event, req)
+            elif registered := req.func_tool.get_tool(name):
+                # AstrBot reuses registered tool objects across users and requests.
+                local = copy(registered)
+                local.description = guidance(config, TOOL_PROMPTS[name])
+                req.func_tool.add_tool(local)
+    arrival = Arrival.read(memory.context, event)
+    who = await arrival.identify(memory.context, req)
     access = await memory.access(who)
     if not access.valid:
         memory.activity.debug("recall skipped reason=unavailable")
@@ -151,12 +78,12 @@ async def request(memory: Memory, event: Any, req: Any) -> None:
             for name in TOOLS:
                 req.func_tool.remove_tool(name)
         return
-    text = own_text(event)
-    if text.startswith(("/", "云笺 ", "yj ", "yunjian ")):
+    text = arrival.text
+    if text.startswith(COMMANDS):
         memory.activity.debug("chat skipped reason=command")
         return
-    key = message_key(event)
-    provider = event.get_extra("selected_provider")
+    key = arrival.source.key
+    provider = arrival.provider
     if not isinstance(provider, str) or not provider:
         try:
             provider = await memory.context.get_current_chat_provider_id(
@@ -164,18 +91,19 @@ async def request(memory: Memory, event: Any, req: Any) -> None:
             )
         except Exception:
             provider = ""
-    turn = Turn(
-        who.thread, digest(who.thread, key), who.persona_id, provider, memory.epoch
-    )
+    turn = Turn(who.thread, digest(who.thread, key), provider, memory.epoch)
     event.set_extra(TURN, turn)
     caption = ""
     parts = req.extra_user_content_parts
     messages = event.get_messages()
-    reply = next((str(c.id) for c in messages if isinstance(c, Reply)), "")
     if (
         config["image_captions"]
         and any(isinstance(c, Image) for c in messages)
-        and not reply
+        and not any(isinstance(c, (Forward, Node, Nodes, Reply)) for c in messages)
+        and (
+            not any(isinstance(c, Plain) and c.text.strip() for c in messages)
+            or collectible(text)
+        )
     ):
         for part in parts:
             body = (
@@ -192,16 +120,20 @@ async def request(memory: Memory, event: Any, req: Any) -> None:
                 break
     requested = explicit_body(text)
     try:
-        if config["auto_capture"] and requested is not None and collectible(text):
-            # This event has one source of truth even when a tool follows the
-            # explicit user request. A queued copy could outlive a deletion.
-            await memory.note(access, requested, key=key)
+        if await arrival.collect(memory, access, caption=caption, provider=provider):
             turn.remembered = True
             turn.epoch = memory.epoch
             return
-        await memory.capture(
-            access, key, text, caption=caption, reply_to=reply, provider=provider
-        )
+        if (
+            config["capture_replies"]
+            and who.can_capture(config)
+            and collectible(text)
+            and requested is None
+            and access.valid
+        ):
+            turn.reply_owner, turn.reply_to = who, key
+    except ValueError:
+        memory.activity.mark("filtered")
     except Exception as exc:
         memory.provider.warn("capture", exc)
     if not text or not access.valid:
@@ -212,36 +144,103 @@ async def request(memory: Memory, event: Any, req: Any) -> None:
     recent = memory.recent.get(who.thread, ())
     if len(text) <= 768 and (collectible(text) or len(text) >= 6):
         memory.recent.put(who.thread, (*recent[-2:], text[:240]))
-    if requested is not None or _CORRECTION.search(text) or not config["max_tokens"]:
+    verifying = re.search(
+        r"比较|对比|原文|核实|求证|对不对|是不是|以前.{0,8}现在|现在.{0,8}以前", text
+    )
+    if (
+        requested is not None
+        or (_CORRECTION.search(text) and not verifying)
+        or not config["max_tokens"]
+    ):
         memory.activity.debug(
             "recall skipped reason=%s",
             "write_only" if config["max_tokens"] else "disabled",
         )
         return
     result = await memory.recall(
-        access, text, recent=recent, provider=provider, turn=turn.key
+        access, text, recent=recent, provider=provider, turn=turn.key, deadline=deadline
     )
-    if not access.valid:
+    if not access.valid or time.perf_counter() >= deadline:
         memory.activity.debug("recall skipped reason=invalidated")
         return
     if result.get("text") and result["tokens"] <= config["max_tokens"]:
         parts.append(TextPart(text=result["text"]).mark_as_temp())
         turn.used = result["tokens"]
+        turn.seen.update(item["id"] for item in result["selected"])
     memory.activity.recall("chat", result, injected=turn.used)
 
 
-async def response(memory: Memory, event: Any, resp: Any) -> None:
-    """Account for host usage once without admitting assistant claims as evidence."""
+async def sent(memory: Memory, event: Any) -> None:
+    """Collect a delivered text answer bound to a previously admitted request.
+
+    The host's post-send hook acknowledges at least one segment. A partial
+    multi-segment delivery cannot certify the entire answer. Stream previews,
+    runner errors, tool messages and plugin commands have no such receipt.
+    """
+    sent_at = time.time()
     turn = event.get_extra(TURN)
+    result = event.get_result()
     if (
-        not isinstance(turn, Turn)
-        or turn.accounted
-        or not memory.ready
+        not memory.ready
+        or not isinstance(turn, Turn)
+        or not turn.reply_owner
         or turn.epoch != memory.epoch
-        or getattr(resp, "is_chunk", False)
+        or not memory.config["capture_replies"]
+        or not result
+        or not result.is_llm_result()
+        or getattr(result, "type", None)
+        in {"reasoning", "tool_call", "agent_stats", "break", "audio_chunk"}
     ):
         return
-    usage = token_report(resp)
-    if usage:
-        turn.accounted = True
-        await memory.provider.record("chat", turn.persona, turn.provider, **usage)
+    body = [part for part in result.chain if not isinstance(part, (At, Reply))]
+    if not body or not all(isinstance(part, Plain) for part in body):
+        return
+    cfg = memory.context.get_config(str(event.unified_msg_origin))
+    # Voice components are detached by the host and can succeed independently
+    # of a failed text send. Do not infer delivery from that aggregate receipt.
+    if cfg.get("provider_tts_settings", {}).get("enable") or (
+        len(body) > 1
+        and cfg.get("platform_settings", {}).get("segmented_reply", {}).get("enable")
+    ):
+        return
+    raw = "".join(part.text for part in body)
+    reasoning = event.get_extra("_llm_reasoning_content")
+    if isinstance(reasoning, str) and reasoning.strip() and reasoning in raw:
+        return
+    text = clean(raw)
+    if not collectible(text, "assistant"):
+        return
+    arrival = Arrival.read(memory.context, event, cfg)
+    if turn.remembered or turn.reply_to != arrival.source.key:
+        return
+    if arrival.platform == "webchat":
+        # WebChat's send can complete normally after a client disconnects.
+        # Require the request to still be routed to this exact view.
+        from astrbot.core.platform.sources.webchat.webchat_queue_mgr import (
+            webchat_queue_mgr,
+        )
+
+        view = event.get_extra("view_session_id")
+        if not view or str(event.message_obj.message_id) not in (
+            webchat_queue_mgr.list_back_request_ids(view)
+        ):
+            return
+    who = await arrival.identify(memory.context)
+    if not who.conversation_id or who != turn.reply_owner:
+        return
+    link = await arrival.web.bind(memory.context) if arrival.web else None
+    access = await memory.access(who)
+    if turn.epoch != memory.epoch or not access.valid:
+        return
+    # The adapter does not expose a universal outgoing message ID. Use the
+    # authenticated parent message plus role, never a digest of answer text.
+    await memory.capture(
+        access,
+        "reply:" + turn.key,
+        text,
+        provider=turn.provider,
+        reply_to=turn.reply_to,
+        link=link,
+        own_reply=True,
+        at=sent_at,
+    )

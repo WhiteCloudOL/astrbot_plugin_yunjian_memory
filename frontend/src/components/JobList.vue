@@ -6,6 +6,32 @@ import { mutation } from '../workspace'
 defineProps<{ items: Job[]; retryable?: boolean }>()
 defineEmits<{ retry: [id: number] }>()
 const status = { pending: '等待', running: '运行中', done: '完成', failed: '失败' }
+function outcome(job: Job) {
+  if (job.state !== 'done' || job.kind !== 'summarize' || job.total == null) return status[job.state]
+  if (job.remaining) return '整理中'
+  if (job.failed) return '有失败'
+  return job.processed === job.total ? '完成' : '已结束'
+}
+function report(job: Job) {
+  if (job.total == null) return ''
+  const details = [`已处理 ${job.processed}/${job.total} 条`]
+  if (job.remaining) details.push(`待处理 ${job.remaining}`)
+  if (job.failed) details.push(`失败 ${job.failed}`)
+  const removed = job.total - (job.processed || 0) - (job.remaining || 0) - (job.failed || 0)
+  if (removed > 0) details.push(`已移除 ${removed}`)
+  if (job.submitted) {
+    if (job.selected) details.push(`选中 ${job.selected} 条`)
+    else if (!job.filtered && !job.invalid) details.push('模型未选中')
+  }
+  if (job.limited) details.push(`超出每窗上限 ${job.limited} 项`)
+  if (job.filtered) details.push(`低于采信分 ${job.filtered} 项`)
+  if (job.invalid) details.push(`引用未通过核验 ${job.invalid} 条`)
+  if (job.added) details.push(`新增 ${job.added}`)
+  if (job.revised) details.push(`修订 ${job.revised}`)
+  if (job.merged) details.push(`合并 ${job.merged}`)
+  if (job.summaries) details.push(`其中摘要 ${job.summaries}`)
+  return details.join(' · ')
+}
 </script>
 <template>
   <div class="job-list">
@@ -13,7 +39,9 @@ const status = { pending: '等待', running: '运行中', done: '完成', failed
       <div class="row">
         <span class="grow">{{ taskLabels[j.kind] || j.kind }}</span>
         <time class="hint">{{ stamp(j.updated_at, 'short') }}</time>
-        <span class="badge" :class="j.state">{{ status[j.state] || j.state }}</span>
+        <span class="badge" :class="j.failed ? 'failed' : j.remaining ? 'running' : j.state">{{
+          outcome(j)
+        }}</span>
         <button
           type="button"
           v-if="j.state === 'failed' && retryable"
@@ -26,12 +54,30 @@ const status = { pending: '等待', running: '运行中', done: '完成', failed
           <RotateCcw />
         </button>
       </div>
-      <small v-if="j.error" class="warning">已尝试 {{ j.attempts }} 次 · {{ j.error }}</small>
+      <small v-if="j.first_at && j.last_at" class="hint">
+        {{ j.kind === 'summarize' ? '整理时段' : '消息时段' }} · {{ stamp(j.first_at, 'short')
+        }}<template
+          v-if="j.last_at > j.first_at && stamp(j.first_at, 'short') !== stamp(j.last_at, 'short')"
+        >
+          至 {{ stamp(j.last_at, 'short') }}</template
+        >
+      </small>
+      <small v-if="j.total != null" class="hint">{{ report(j) }}</small>
+      <small v-if="j.error" class="warning"
+        >已尝试 {{ j.attempts }} 次 ·
+        {{
+          j.error === 'ReviewUnavailable' ? '模型选证未完成，请检查提取模型、配额或返回格式' : j.error
+        }}</small
+      >
     </div>
     <p v-if="!items.length" class="hint">暂无任务记录</p>
   </div>
 </template>
 <style scoped>
+.job-list {
+  max-height: 32rem;
+  overflow-y: auto;
+}
 .job {
   padding: 10px 0;
   font-size: 13px;

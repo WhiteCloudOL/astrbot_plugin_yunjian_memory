@@ -1,4 +1,4 @@
-"""Three supervised workers, independent of the number of sessions and messages."""
+"""Supervised workers independent of the number of sessions and messages."""
 
 import asyncio
 import sqlite3
@@ -8,8 +8,9 @@ from typing import Any
 from . import queue
 from .backup import Backups
 from .db import Database
+from .ledger import Ledger
 from .maintenance import inspect_storage, maintain
-from .providers import Providers
+from .providers import ProviderBackoff, Providers
 from .recall.schema import rebuild_text
 from .records import Config, Row, WriteCounts
 from .write import ExtractionStats, extract
@@ -25,23 +26,43 @@ class Scheduler:
         engine: Any,
         backups: Backups,
         config: Config,
+        ledger: Ledger | None = None,
     ) -> None:
         self.db, self.provider, self.engine = db, provider, engine
         self.backups, self.config = backups, config
         self.activity = provider.activity
+        self.ledger = ledger
         self._tasks: list[asyncio.Task[None]] = []
         self._signals = {
             key: asyncio.Event() for key in ("extract", "maintenance", "vector")
         }
         self._lease: dict[str, Row] = {}
 
-    def start(self) -> None:
-        """Start one worker for each independent queue, once per generation."""
-        if not self._tasks:
-            self._tasks = [
-                asyncio.create_task(self._run(name), name=f"yun-{name}")
-                for name in self._signals
-            ]
+    async def start(self, *, provider_changed: bool = False) -> None:
+        """Rearm persistent windows, then start a bounded pool shared by both modes."""
+        if self._tasks:
+            return
+        await self.db.write(
+            lambda c: queue.prepare(
+                c, self.config, time.time(), provider_changed=provider_changed
+            ),
+            changed=False,
+        )
+        workers = min(
+            self.config["extract_concurrency"],
+            max(1, self.config["model_concurrency"] - 1),
+        )
+        for index in range(workers):
+            self._tasks.append(
+                asyncio.create_task(
+                    self._run("extract", index), name=f"yun-extract-{index}"
+                )
+            )
+        for name in ("maintenance", "vector"):
+            self._tasks.append(asyncio.create_task(self._run(name), name="yun-" + name))
+        self._tasks.append(
+            asyncio.create_task(self.provider.accounting(), name="yun-accounting")
+        )
 
     def notify(self, name: str = "extract") -> None:
         """Coalesce bursts of wakeups without creating tasks."""
@@ -55,18 +76,13 @@ class Scheduler:
             await asyncio.gather(*self._tasks, return_exceptions=True)
             self._tasks.clear()
             await self.db.write(
-                lambda c: (
-                    c.execute(
-                        "UPDATE jobs SET state='pending',ready_at=?,ticket='',attempts=max(attempts-1,0) "
-                        "WHERE state='running'",
-                        (time.time(),),
-                    ).rowcount
-                ),
+                lambda c: queue.recover(c, time.time()),
                 changed=False,
             )
         self._lease.clear()
 
-    async def _run(self, name: str) -> None:
+    async def _run(self, name: str, index: int = 0) -> None:
+        key = f"{name}-{index}"
         signal = self._signals[name]
         next_tick = 0.0
         while True:
@@ -91,26 +107,38 @@ class Scheduler:
                             changed=False,
                         )
                         self.notify()
-                    if not is_extract or self.config["auto_capture"]:
+                        if self.ledger:
+                            await self.ledger.verify()
+                    if (
+                        not is_extract
+                        or self.config["auto_capture"]
+                        and self.config["use_llm"]
+                    ):
                         job = await self.db.write(
                             lambda c, active=is_extract: queue.claim(
-                                c, extraction=active, now=time.time()
+                                c,
+                                extraction=active,
+                                now=time.time(),
+                                config=self.config,
                             ),
                             changed=False,
                         )
                         if job:
-                            self._lease[name] = job
+                            self._lease[key] = job
                             await self._perform(job)
-                            self._lease.pop(name, None)
+                            self._lease.pop(key, None)
                             delay = 0.01
             except Exception as exc:
                 self.provider.warn("worker-" + name, exc)
-                delay = 10
-                if leased := self._lease.pop(name, None):
+                self.activity.mark("failed")
+                delay = 1 if name == "extract" else 10
+                if leased := self._lease.pop(key, None):
                     try:
                         category = type(exc).__name__
                         await self.db.write(
-                            lambda c, j=leased, e=category: queue.finish(c, j, e),
+                            lambda c, j=leased, e=category: queue.finish(
+                                c, j, e, config=self.config
+                            ),
                             changed=False,
                         )
                     except Exception as problem:
@@ -123,7 +151,7 @@ class Scheduler:
 
     async def _perform(self, job: Row) -> None:
         kind = job["kind"]
-        if kind == "extract":
+        if kind in ("extract", "instant"):
             who = job["identity"]
             started = time.perf_counter()
             stats = ExtractionStats()
@@ -133,38 +161,93 @@ class Scheduler:
                 job["attempts"],
             )
 
-            async def generate(prompt: str) -> str:
-                return await self.provider.complete(
-                    prompt, persona_id=who.persona_id, provider=job["provider"]
+            async def authorized() -> bool:
+                if (
+                    job["linked"]
+                    and self.ledger
+                    and not await self.ledger.verify(job_id=job["id"])
+                ):
+                    return False
+                return await self.db.read(
+                    lambda c: queue.dispatchable(c, job, self.config)
                 )
 
-            if not who.permitted(self.config):
-                proposals = []
-            else:
-                async with asyncio.timeout(2 * self.config["model_timeout"] + 5):
-                    proposals = await extract(
-                        job["messages"],
-                        self.config,
-                        generate if self.config["use_llm"] else None,
-                        stats=stats,
+            async def generate(prompt: str) -> str:
+                return await self.provider.complete(
+                    prompt,
+                    persona_id=who.persona_id,
+                    provider=job["provider"],
+                    authorized=authorized,
+                )
+
+            if (
+                job["linked"]
+                and self.ledger
+                and not await self.ledger.verify(job_id=job["id"])
+            ):
+                self.activity.mark("revoked")
+                return
+            try:
+                proposals = await extract(
+                    job["messages"], self.config, generate, stats=stats
+                )
+            except Exception as exc:
+                if isinstance(exc.__cause__, ProviderBackoff):
+                    self.activity.mark("provider_wait")
+                    await self.db.write(
+                        lambda c, wait=exc.__cause__.delay: queue.defer_unsent(
+                            c, job, wait
+                        ),
+                        changed=False,
                     )
+                    return
+                self.activity.debug(
+                    "extract failed fragments=%d attempt=%d model_status=%s",
+                    len(job["messages"]),
+                    job["attempts"],
+                    stats.model_status,
+                )
+                raise
+            if (
+                job["linked"]
+                and self.ledger
+                and not await self.ledger.verify(job_id=job["id"])
+            ):
+                self.activity.mark("revoked")
+                return
             counts = WriteCounts()
             applied = await self.db.write(
                 lambda c: queue.commit_batch(
-                    c, job, proposals, self.config, counts=counts
-                )
+                    c, job, proposals, self.config, counts=counts, stats=stats
+                ),
+                changed=bool(proposals),
             )
-            self.notify("vector")
-            self.activity.write("automatic", counts)
+            if stats.invalid_sources or stats.summary_rejected:
+                self.activity.mark("unverified")
+            if stats.model_filtered:
+                self.activity.mark("low_score")
+            if applied:
+                self.notify("vector")
+                self.activity.write(
+                    "instant" if kind == "instant" else "automatic", counts
+                )
+            elif not (stats.model_filtered or stats.invalid_sources):
+                self.activity.mark(
+                    "unselected"
+                    if stats.model_status == "ok" and not stats.model_facts
+                    else "filtered"
+                )
             self.activity.debug(
-                "extract finished fragments=%d local=%d model_attempts=%d model_status=%s "
-                "model_facts=%d model_filtered=%d proposed=%d applied=%d elapsed_ms=%.1f",
+                "extract finished fragments=%d model_attempts=%d model_status=%s "
+                "model_facts=%d model_filtered=%d invalid_sources=%d summary_rejected=%s limited=%d proposed=%d applied=%d elapsed_ms=%.1f",
                 len(job["messages"]),
-                stats.local,
                 stats.attempts,
                 stats.model_status,
                 stats.model_facts,
                 stats.model_filtered,
+                stats.invalid_sources,
+                stats.summary_rejected,
+                stats.limited,
                 len(proposals),
                 applied,
                 (time.perf_counter() - started) * 1000,
@@ -182,22 +265,35 @@ class Scheduler:
             await self.engine.rebuild()
             self.notify("vector")
         elif kind == "summarize":
-            if not self.config["auto_capture"]:
-                raise ValueError("Automatic capture disabled")
 
-            def seal(conn: sqlite3.Connection) -> int:
-                now = time.time()
+            def seal(conn: sqlite3.Connection) -> bool:
+                if not conn.execute(
+                    "SELECT 1 FROM jobs WHERE id=? AND ticket=? AND state='running'",
+                    (job["id"], job["ticket"]),
+                ).fetchone():
+                    return False
+                if not conn.execute(
+                    "SELECT 1 FROM job_reports WHERE job_id=?", (job["id"],)
+                ).fetchone():
+                    # A pending maintenance job from a pre-report database.
+                    queue.attach_summary(conn, job["id"])
                 threads = conn.execute(
-                    "SELECT thread FROM buffers ORDER BY ready_at LIMIT 32"
+                    "SELECT DISTINCT thread FROM evidence WHERE summary_id=? AND job_id IS NULL AND processed=0 LIMIT 32",
+                    (job["id"],),
                 ).fetchall()
-                return sum(
+                if not threads:
+                    queue.finish(conn, job)
+                    return False
+                now = time.time()
+                for row in threads:
                     queue.schedule(conn, row[0], now, self.config, force=True)
-                    for row in threads
-                )
+                return True
 
             while await self.db.write(seal, changed=False):
                 self.notify()
                 await asyncio.sleep(0)
+            self.notify()
+            return
         else:
             raise ValueError("Invalid maintenance task")
         await self.db.write(lambda c: queue.finish(c, job), changed=False)

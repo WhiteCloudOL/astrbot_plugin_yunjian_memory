@@ -15,14 +15,17 @@ from .access import Access, Identity, digest
 from .backup import Backups
 from .config import nested, validate, version
 from .db import Database
-from .providers import Providers, active_model
+from .ledger import Ledger
+from .origin import HostTurn
+from .providers import Providers, active_model, foreground
+from .qq import QQDirectory
 from .recall import RecallEngine
 from .recall.cache import Cache
 from .records import (
     Row,
     WriteCounts,
     checked,
-    erase,
+    discard_fragments,
     remember,
     require_room,
     source,
@@ -40,22 +43,28 @@ class Memory:
         self.native = native
         self.config = validate(native, native=True)
         self.db = Database(directory)
+        self.qq = QQDirectory(context)
         self.epoch = 0
+        self.intake_epoch = 0
         self.ready = False
         self._lock = asyncio.Lock()
+        self.ledger = Ledger(
+            context, self.db, lambda: self.invalidate(cancel_intake=False)
+        )
         self._generation()
 
     def _generation(self) -> None:
         self.provider = Providers(self.context, self.db, self.config)
         self.activity = self.provider.activity
         self.backups = Backups(self.db, self.config)
-        self.engine = RecallEngine(self.db, self.provider, self.config)
+        self.engine = RecallEngine(self.db, self.provider, self.config, self.ledger)
         self.scheduler = Scheduler(
             self.db,
             self.provider,
             self.engine,
             self.backups,
             self.config,
+            self.ledger,
         )
         self.profiles = Cache(
             min(64, self.config["cache_size"]), self.config["cache_ttl"]
@@ -72,11 +81,12 @@ class Memory:
                 return
             try:
                 await self.db.open()
+                await self.ledger.load()
             except BaseException:
                 await self.db.close()
                 raise
             self.ready = True
-            self.scheduler.start()
+            await self.scheduler.start()
             logger.info("YunJian storage ready (FTS5=%s)", self.db.fts)
             self.activity.debug(
                 "activity ready auto_capture=%s batch_messages=%d batch_chars=%d idle_s=%d model_timeout_s=%d",
@@ -87,11 +97,16 @@ class Memory:
                 self.config["model_timeout"],
             )
 
-    def invalidate(self) -> None:
+    def invalidate(self, *, cancel_intake: bool = True) -> None:
         """Revoke in-flight grants and purge all transient views on destructive changes."""
         self.epoch += 1
+        # WebChat revocation targets one authenticated source. An edit
+        # waiting for fresh authorization must survive withdrawal of its parent.
+        if cancel_intake:
+            self.intake_epoch += 1
         self.engine.clear()
         self.profiles.clear()
+        self.qq.clear()
         self.graph.clear()
         self.recent.clear()
 
@@ -100,6 +115,7 @@ class Memory:
         self.invalidate()
         self.provider.closed = True
         await self.scheduler.stop()
+        await self.engine.stop()
 
     async def close(self) -> None:
         """Stop background operations before closing the writer and readers."""
@@ -120,14 +136,20 @@ class Memory:
             ):
                 raise ValueError("配置已变化，请刷新后重试")
             old = self.config
-            # Logging-only saves must not cancel a running model request or reset caches.
-            logging_only = {**old, "activity_log": updated["activity_log"]} == updated
-            if not logging_only:
+            # Private defaults apply at admission only. A save affecting no
+            # read grants must not cancel an already authorized provider call.
+            in_place = {
+                **old,
+                "activity_log": updated["activity_log"],
+                "default_scope": updated["default_scope"],
+            } == updated
+            if not in_place:
                 await self._stop()
             try:
                 if not await self.native.save_config_async(nested(updated)):
                     raise ValueError("配置已被其他操作更新，请刷新")
-                if logging_only:
+                if in_place:
+                    old["default_scope"] = updated["default_scope"]
                     old["activity_log"] = updated["activity_log"]
                     self.activity.level = updated["activity_log"]
                 else:
@@ -136,10 +158,13 @@ class Memory:
                 self.native.update(nested(old))
                 raise
             finally:
-                if not logging_only:
+                if not in_place:
                     self._generation()
                     self.ready = True
-                    self.scheduler.start()
+                    await self.scheduler.start(
+                        provider_changed=old["extract_provider"]
+                        != self.config["extract_provider"]
+                    )
             if old["embedding_provider"] != updated["embedding_provider"]:
                 logger.info("YunJian embedding provider changed")
             else:
@@ -153,10 +178,11 @@ class Memory:
             await self._stop()
             try:
                 await self.backups.restore(name)
+                await self.ledger.load()
             finally:
                 self._generation()
                 self.ready = True
-                self.scheduler.start()
+                await self.scheduler.start()
 
     async def access(self, who: Identity) -> Access:
         """Build a revocable grant from the live pause list and administrator bindings."""
@@ -189,10 +215,18 @@ class Memory:
             return False, linked
 
         paused, linked = await self.db.read(grants)
+        get_config = getattr(self.context, "get_config", None)
+        settings = (
+            get_config(who.source_session_id)
+            if get_config and who.source_session_id
+            else {}
+        )
+        zone = settings.get("timezone", "") if settings else ""
         return Access(
             who,
             config,
             linked=linked,
+            zone=zone if isinstance(zone, str) and len(zone) <= 80 else "",
             paused=paused,
             epoch=epoch,
             current=lambda: self.epoch if self.ready else -1,
@@ -215,7 +249,7 @@ class Memory:
                     )
                 ]
                 if refs:
-                    erase(conn, [], refs)
+                    discard_fragments(conn, refs)
             else:
                 conn.execute("DELETE FROM pauses WHERE owner_id=?", (who.owner,))
 
@@ -229,21 +263,34 @@ class Memory:
         text: str,
         *,
         caption: str = "",
+        own_reply: bool = False,
         reply_to: str = "",
         provider: str = "",
+        at: float | None = None,
+        link: HostTurn | None = None,
     ) -> bool:
         """Queue the current sender's statements and optional preexisting caption."""
-        if not access.valid or not self.config["auto_capture"]:
+        if not access.valid or not access.identity.can_capture(self.config):
+            self.activity.mark("filtered")
             self.activity.debug("capture skipped reason=disabled")
             return False
-        pieces = [(text, "user")]
-        if self.config["image_captions"] and caption:
+        # Freeze admission before asynchronous ledger and SQLite waits.
+        # A caption and the body of a single event must share one default.
+        policy = self.config.copy()
+        pieces = [(text, "assistant" if own_reply else "user")]
+        if not own_reply and policy["image_captions"] and caption:
             pieces.append((caption, "image"))
         pieces = [(v, role) for v, role in pieces if collectible(v, role)]
         if not pieces:
+            self.activity.mark("filtered")
             self.activity.debug("capture skipped reason=filtered")
             return False
-        now = time.time()
+        now = time.time() if at is None else at
+        if now < queue.cutoff(
+            self.config, time.time()
+        ) or not await self.ledger.current(link):
+            self.activity.mark("filtered")
+            return False
         progress = queue.CaptureProgress()
 
         def stage(conn: sqlite3.Connection) -> bool:
@@ -257,16 +304,27 @@ class Memory:
                     key,
                     body,
                     now,
-                    self.config,
+                    policy,
                     provider=provider,
                     role=role,
                     reply_to=reply_to,
                     progress=progress,
+                    zone=access.zone,
+                    link=link,
                 )
             return accepted
 
-        result = await self.db.write(stage, changed=False)
+        try:
+            result = await self.db.write(stage, changed=False)
+        except ValueError:
+            self.activity.mark("full")
+            raise
+        if progress.full:
+            self.activity.mark("full")
         if result:
+            self.activity.mark("collected")
+            if progress.pending:
+                self.activity.mark("waiting")
             self.scheduler.notify()
             self.activity.debug(
                 "capture queued=%d pending=%d/%d next_check_s=%d",
@@ -286,14 +344,19 @@ class Memory:
         *,
         key: str = "",
         previous_id: int | None = None,
+        previous_revision: int | None = None,
+        at: float | None = None,
+        link: HostTurn | None = None,
     ) -> int:
         """Save an explicit statement or a confirmed edit of a personally owned note."""
         text = clean(text)
         if not access.valid or not text or len(text) > 2000:
             raise ValueError("内容为空、过长、包含敏感信息或已暂停记忆")
         who = access.identity
-        now = time.time()
-
+        scope = self.config["default_scope"]
+        now = time.time() if at is None else at
+        if not await self.ledger.current(link):
+            raise ValueError("来源轮次已撤销")
         counts = WriteCounts()
 
         def add(conn: sqlite3.Connection) -> int:
@@ -305,11 +368,28 @@ class Memory:
                 ).fetchone()
             ):
                 raise ValueError("已暂停")
+            if key:
+                existing = conn.execute(
+                    "SELECT m.id FROM evidence e JOIN memory_evidence l ON e.id=l.evidence_id "
+                    "JOIN memories m ON m.id=l.memory_id WHERE e.uid=? AND e.role='manual' "
+                    "AND e.text=? AND m.pinned=1 AND m.state NOT IN ('superseded','expired','archived') "
+                    "AND m.text=? LIMIT 1",
+                    (digest(who.thread, link.key if link else key, "user"), text, text),
+                ).fetchone()
+                if existing:
+                    checked(conn, access, existing[0])
+                    return existing[0]
             prior = checked(conn, access, previous_id) if previous_id else None
             if prior:
+                if (
+                    previous_revision is not None
+                    and previous_revision != prior["revision"]
+                ):
+                    raise ValueError("记忆版本已变化")
                 origin = Identity.from_row(prior)
                 if (
-                    origin.principal != who.principal
+                    prior["subject"] in {"assistant", "dialogue", "reported"}
+                    or origin.principal != who.principal
                     or prior["scope"] not in ("persona_user", "session")
                     or who.group_id
                     or prior["state"] in ("superseded", "expired")
@@ -322,7 +402,9 @@ class Memory:
                 text,
                 now,
                 role="manual",
+                zone=access.zone,
                 processed=True,
+                link=link,
             )
             if message is None:
                 raise ValueError("该消息已处理或不能保存")
@@ -336,7 +418,7 @@ class Memory:
                 draft,
                 self.config,
                 source_kind="manual",
-                scope=prior["scope"] if prior else None,
+                scope=prior["scope"] if prior else scope,
                 turn=digest(who.thread, message.id),
                 previous=prior,
                 now=now,
@@ -344,7 +426,10 @@ class Memory:
             )
 
         result = await self.db.write(add)
-        self.invalidate()
+        if not (counts.added or counts.revised or counts.merged):
+            return result
+        # A note changes the database version, not the access policy. Revoking
+        # all grants here would discard unrelated arrivals queued behind it.
         self.scheduler.notify("vector")
         self.activity.write("manual", counts)
         return result
@@ -361,11 +446,20 @@ class Memory:
         budget: int | None = None,
         turn: str = "",
         tool: bool = False,
+        deadline: float | None = None,
+        speaker: bool = False,
+        other_sessions: bool = False,
+        start: float | None = None,
+        end: float | None = None,
+        excluded: tuple[int, ...] = (),
     ) -> Row:
         """Search once and record only confirmed active recall as reinforcement."""
         if not access.valid:
             return {}
+        if deadline is None and not active_recall:
+            deadline = time.perf_counter() + self.config["chat_recall_ms"] / 1000
         key = active_model.set(provider)
+        lane = foreground.set(deadline is not None)
         try:
             result = await self.engine.search(
                 access,
@@ -373,17 +467,26 @@ class Memory:
                 recent=recent,
                 explicit=explicit,
                 budget=budget,
+                deadline=deadline,
+                speaker=speaker,
+                other_sessions=other_sessions,
+                excluded=excluded,
+                start=start,
+                end=end,
+                summaries_only=tool,
+                omit_echo=not tool and not active_recall,
             )
         finally:
             active_model.reset(key)
-        if not access.valid:
-            return {}
-        if (
-            not tool
-            and not active_recall
-            and any(r["text"] in text for r in result["selected"])
+            foreground.reset(lane)
+        if not access.valid or (
+            deadline is not None and time.perf_counter() >= deadline
         ):
-            result.update(text="", selected=[], tokens=0)
+            return {}
+        if result.get("online_timeout"):
+            self.activity.mark("online_timeout")
+        if result["degraded"]:
+            self.activity.mark("local_fallback" if result["selected"] else "miss")
         selected = result["selected"]
         found_version = self.db.version
         now = time.time()
@@ -401,13 +504,18 @@ class Memory:
                 )
             return True
 
-        if selected and not await self.db.write(update, changed=active_recall):
+        if selected and active_recall and not await self.db.write(update):
             return {}
         cache = result["cache"]
-        await self.provider.record(
+        self.provider.defer(
             "recall",
             access.identity.persona_id,
-            provider,
+            recalled=[]
+            if active_recall
+            else [
+                ("、".join(item["paths"])[:200], now, item["id"], item["revision"])
+                for item in selected
+            ],
             injected=0 if tool or active_recall else result["tokens"],
             elapsed_ms=result["elapsed_ms"],
             hits=int(bool(selected)),
@@ -422,6 +530,19 @@ class Memory:
         if tool or active_recall:
             self.activity.recall("tool" if tool else "command", result)
         return result
+
+    async def summarize(self, *, start: bool = True) -> str:
+        """Seal the present backlog or report its progress without blocking on inference."""
+        if not start:
+            return await self.db.read(
+                lambda c: queue.summary_status(c, self.config, start=False)
+            )
+        status = await self.db.write(
+            lambda c: queue.summary_status(c, self.config, start=True), changed=False
+        )
+        self.scheduler.notify("maintenance")
+        self.scheduler.notify()
+        return status
 
     async def enqueue(self, kind: str) -> int:
         """Request a deduplicated administrative task and wake its worker."""

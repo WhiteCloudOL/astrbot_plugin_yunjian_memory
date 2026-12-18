@@ -50,7 +50,7 @@
 .switch-theme {
   position: relative;
 }
-.switch-theme select {
+.switch-theme .choice {
   position: absolute;
   inset: 0;
   width: 100%;

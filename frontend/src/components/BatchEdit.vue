@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+
 import { computed, ref } from 'vue'
 import { CircleAlert } from '@lucide/vue'
 import { post } from '../api'
 import { compact, memoryOwner, percent } from '../format'
-import { scopes, type BatchAction, type Memory } from '../types'
+import { speakerLabels, scopes, type BatchAction, type Memory } from '../types'
 import { confirmAction, mutate, mutation, notify } from '../workspace'
 import DialogFrame from './DialogFrame.vue'
 
@@ -25,11 +27,12 @@ const scope = ref(props.items[0].scope)
 const issue = computed(() => {
   if (props.action === 'delete') return ''
   if (props.items.some((m) => m.state === 'superseded' || m.state === 'expired'))
-    return '历史版本不能修改，请取消勾选已替代或失效的记忆。'
+    return '历史版本不能修改，请取消勾选已替代或失效的记忆'
   if (props.action === 'restore' && props.items.some((m) => m.state !== 'archived'))
-    return '只能恢复已归档的记忆，请检查所选状态。'
+    return '只能恢复已归档的记忆，请检查所选状态'
   if (props.action !== 'merge') return ''
   const first = props.items[0]
+  if (props.items.some((m) => m.subject !== first.subject)) return '所选记录的说话方不同，请分开整理'
   const keys: (keyof Memory)[] = [
     'platform_id',
     'adapter_id',
@@ -41,7 +44,7 @@ const issue = computed(() => {
   ]
   if (first.scope === 'session') keys.push('conversation_id', 'source_session_id')
   return props.items.some((m) => keys.some((k) => m[k] !== first[k]))
-    ? '所选记录的身份或范围不同，请重新选择。'
+    ? '所选记录的身份或范围不同，请重新选择'
     : ''
 })
 async function save() {
@@ -54,10 +57,10 @@ async function save() {
     !(await confirmAction(
       '确认' + names[action] + '？',
       action === 'scope'
-        ? '将 ' + count + ' 条记忆设为「' + scopes[scope.value] + '」。请确认新的可见范围。'
+        ? '将 ' + count + ' 条记忆设为「' + scopes[scope.value] + '」。请确认新的可见范围'
         : action === 'delete'
-          ? '将清理选中的 ' + count + ' 条记忆，包含所选记录的全部历史版本、关联原文和派生摘要，无法撤销。'
-          : '合并后首条记录作为目标，其余记录将不再单独生效。',
+          ? '将清理选中的 ' + count + ' 条记忆，包含所选记录的全部历史版本、关联原文和派生摘要，无法撤销'
+          : '合并后首条记录作为目标，其余记录将不再单独生效',
       names[action],
       action !== 'scope',
       action === 'delete' && count >= 10 ? '删除' : '',
@@ -73,7 +76,7 @@ async function save() {
       ...(action === 'importance' ? { importance: importance.value } : {}),
       ...(action === 'scope' ? { scope: scope.value } : {}),
     })
-    notify('已处理 ' + result.count + ' 条记忆。')
+    notify('已处理 ' + result.count + ' 条记忆')
     emit('close')
   })
 }
@@ -87,7 +90,7 @@ async function save() {
     <form id="batch-form" class="stack" @submit.prevent="save">
       <template v-if="action === 'merge'">
         <p class="hint">
-          首条记录为合并目标。仅支持合并平台、机器人、人格、用户、群聊和权限范围一致的记忆，请检查时间和否定关系。
+          首条记录为合并目标。仅支持合并平台、机器人、人格、用户、群聊和权限范围一致的记忆，请检查时间和否定关系
         </p>
         <label class="field"
           >合并后的正文<textarea rows="5" v-model="text" maxlength="2000" required /><small
@@ -96,12 +99,8 @@ async function save() {
         >
       </template>
       <template v-else-if="action === 'scope'">
-        <p class="notice warning"><CircleAlert />调整范围可能使其他用户、人格或群成员读取这些记忆。</p>
-        <label class="field"
-          >新范围<select v-model="scope">
-            <option v-for="(label, k) of scopes" :key="k" :value="k">{{ label }}</option>
-          </select></label
-        >
+        <p class="notice warning"><CircleAlert />调整范围可能使其他用户、人格或群成员读取这些记忆</p>
+        <label class="field">新范围<Choice v-model="scope" :options="scopes" /></label>
       </template>
       <label v-else-if="action === 'importance'" class="row"
         >重要性<input type="range" v-model.number="importance" min="0" max="1" step=".01" /><strong>{{
@@ -112,7 +111,10 @@ async function save() {
       <div class="stack tight">
         <article class="inset" v-for="m in items" :key="m.id">
           <small class="muted">{{ memoryOwner(m) }} · {{ scopes[m.scope] }}</small>
-          <p>{{ compact(m.text, 80) }}</p>
+          <p>
+            <span v-if="speakerLabels[m.subject]" class="badge">{{ speakerLabels[m.subject] }}</span>
+            {{ compact(m.text, 80) }}
+          </p>
         </article>
       </div>
     </form>

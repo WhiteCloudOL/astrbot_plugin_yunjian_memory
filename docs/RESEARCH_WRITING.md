@@ -9,12 +9,13 @@
 - [MemoryReflection](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/event_handler_modules/memory_reflection.py#L198-L241) 在回复后规划提取窗口，结合轮次、空闲、日期边界、游标及并发控制。[检索层](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/managers/memory_engine_recall.py#L201-L264) 可与文档和图谱并行查找原子记录，再关联父记忆。[作用域](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/memory_scope.py#L243-L314) 将事件人格和用于过滤的人格分开。
 - [AtomStore](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/storage/atom_store.py#L511-L617) 根据类型、重要性、强化等计算过期时间。[原子维护](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/managers/atom_lifecycle_manager.py#L65-L82) 分步处理超期、遗忘与清理。[每日衰减](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/schedulers/decay_scheduler.py#L140-L244) 另外处理漏跑日期和备份。这里讨论的是原子记录，不应将该清理策略推论到所有父记忆。
 - 云笺将原子事实作为独立版本，带回指原片段的证据列表。日历时间直接参与活跃度计算，停机后无需逐天回放。事实失效和自然淡化分开处理，长时间未提及只会导致归档。自动提取以真实发言者分批，不能将同群其他人的偏好写到当前用户名下。
+- 2026-12-18 复核 [窗口推进与空闲处理](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/event_handler_modules/memory_reflection.py#L397-L529)。云笺采用按来源分窗的思路，在被动和模型两个入口共用 SQLite 队列。模型每窗一次选择来源并归纳简述，旧任务通过票据校验。即时 LLM 也使用同一队列，避免另开无界请求
 
 ### 我会牢牢记住你 2.6.16 · `dd2e075d` · [MIT](https://github.com/menglimi/astrbot_plugin_memory_companion/blob/dd2e075de9fd8283215c6da80981c92ec80120b8/LICENSE)
 
 [人物卡片](https://github.com/menglimi/astrbot_plugin_memory_companion/blob/dd2e075de9fd8283215c6da80981c92ec80120b8/core/person_card.py#L174-L282) 汇总档案与重点记忆。[人物权重](https://github.com/menglimi/astrbot_plugin_memory_companion/blob/dd2e075de9fd8283215c6da80981c92ec80120b8/core/person_weight.py#L137-L223) 综合跨日互动、重要经历、关系证据及人工修正并设上限。[写入判定](https://github.com/menglimi/astrbot_plugin_memory_companion/blob/dd2e075de9fd8283215c6da80981c92ec80120b8/core/write_gates.py#L815-L929) 可委托决策模型评估长期价值。[衰减候选](https://github.com/menglimi/astrbot_plugin_memory_companion/blob/dd2e075de9fd8283215c6da80981c92ec80120b8/core/service.py#L20892-L20971) 分开记录主动访问和被动注入，保护明确要求记住的内容。
 
-云笺采用有上限的强化，人物关系必须有可追溯的原句。单次检索命中、模型自行生成的好感度和管理页浏览都不能成为关系变化的依据。低信息、假设、转述和可识别的敏感凭据在本地拦截，节省模型调用。
+云笺采用有上限的强化，人物关系必须有可追溯的原句。单次检索命中、模型自行生成的好感度和管理页浏览都不能成为关系变化的依据。本地拦截拒存、可识别的敏感凭据及无效载荷。模型负责判断是否值得记住，转述与个人事实分开标注
 
 ### Mem0 OSS · `01e71093` · [Apache-2.0](https://github.com/mem0ai/mem0/blob/01e71093f862b7a76d83384433f7be3a955da06e/LICENSE)
 

@@ -2,7 +2,7 @@ import { expect, test as base, type Frame, type Locator } from '@playwright/test
 import { readFileSync } from 'node:fs'
 import { identityOf } from '../src/format'
 import { sample } from './examples'
-import { Sandbox, navigate } from './host'
+import { Sandbox, navigate, pick } from './host'
 
 const test = base.extend<{ host: Sandbox }>({
   host: async ({ page }, use) => {
@@ -19,12 +19,75 @@ function upload(content: string, name = 'demo.json') {
   return { name, mimeType: 'application/json', buffer: Buffer.from(content, 'utf8') }
 }
 
+test('QQ presentation is lazy and cached, scoped cleanup always previews raw IDs', async ({
+  host,
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  host.mockQQ = true
+  host.rows = Array.from({ length: 18 }, (_, n) => ({
+    ...sample(n),
+    platform_id: 'aiocqhttp',
+    adapter_id: 'one',
+    bot_id: '76543210@main',
+    persona_id: '云朵',
+    user_id: n % 2 ? '22334455' : '11223344',
+    group_id: '44556677',
+    source_session_id: 'one:GroupMessage:44556677',
+  }))
+  const f = await host.open()
+  await expect(f.locator('select,datalist')).toHaveCount(0)
+  await f.locator('.qq-badge').nth(3).scrollIntoViewIfNeeded()
+  await expect(f.getByText('云朵同学', { exact: true }).first()).toBeVisible()
+  await expect(f.getByText('群 摄影小组', { exact: true }).first()).toBeVisible()
+  await expect.poll(() => host.photos.length).toBe(3)
+  await expect(f.locator('.qq-badge canvas:visible').first()).toBeVisible()
+  await navigate(f, '记忆管理', '.entries')
+  await expect(f.locator('.qq-owner').first()).toContainText('摄影小组')
+  await expect(f.locator('.qq-badge[title*="22334455"] svg').first()).toBeVisible()
+  expect(host.photoPeak).toBeLessThanOrEqual(2)
+  expect(host.requests('qq_display').flatMap((r) => r.targets)).toHaveLength(2)
+  await navigate(f, '设置', '.config')
+  await button(f, '维护与备份').click()
+  await f.getByText('按用户、人格或会话清理', { exact: true }).click()
+  const form = f.locator('details.panel form')
+  const choose = (name: string) => form.getByRole('combobox', { name, exact: true })
+  await expect(form.getByRole('combobox')).toHaveCount(6)
+  await choose('平台').click()
+  await expect(f.getByRole('option').filter({ hasText: 'aiocqhttp' })).toBeVisible()
+  await expect(f.getByRole('searchbox', { name: '搜索选项' })).toHaveCount(0)
+  await f.getByRole('option').filter({ hasText: 'aiocqhttp' }).click()
+  await expect(button(form, '预览清理范围')).toBeDisabled()
+  await choose('用户 ID').click()
+  const search = f.getByRole('searchbox', { name: '搜索选项' })
+  await expect(search).toBeFocused()
+  await expect(f.getByRole('option').filter({ hasText: '云朵同学' })).toHaveCount(2)
+  await search.fill('22334455')
+  await expect(f.getByRole('option').filter({ hasText: '11223344' })).toHaveCount(0)
+  await expect(f.getByRole('listbox')).toHaveAttribute('aria-busy', 'false')
+  await search.press('Enter')
+  await expect(choose('用户 ID')).toHaveAttribute('data-value', '22334455')
+  await expect(choose('用户 ID')).toBeFocused()
+  await choose('来源会话').click()
+  await expect(f.getByRole('option').filter({ hasText: '摄影小组' })).toBeVisible()
+  await search.press('Escape')
+  await expect(choose('来源会话')).toBeFocused()
+  expect(host.requests('purge_options').at(-1)?.filters).toEqual({
+    platform_id: 'aiocqhttp',
+    user_id: '22334455',
+  })
+  await button(form, '预览清理范围').click()
+  await expect(f.locator('dialog')).toContainText('22334455')
+  expect(host.requests('purge')).toEqual([{ platform_id: 'aiocqhttp', user_id: '22334455' }])
+  expect(host.photos).toHaveLength(3)
+})
+
 test('empty workspace, host theme sync, provider fallback and building index', async ({ page, host }) => {
   host.rows = []
   host.providers = []
   const f = await host.open()
   await expect(f.getByText('从第一条记忆开始')).toBeVisible()
-  await expect(f.getByText('本地模式')).toBeVisible()
+  await expect(f.getByText('未配置模型')).toBeVisible()
   const theme = f.getByLabel('显示主题')
   const html = f.locator('html')
   const setTheme = (value: boolean) =>
@@ -34,11 +97,11 @@ test('empty workspace, host theme sync, provider fallback and building index', a
     )
   await setTheme(true)
   await expect(html).toHaveAttribute('data-mode', 'dark')
-  await theme.selectOption('light')
+  await pick(theme, 'light')
   await setTheme(false)
   await setTheme(true)
   await expect(html).toHaveAttribute('data-mode', 'light')
-  await theme.selectOption('auto')
+  await pick(theme, 'auto')
   await expect(html).toHaveAttribute('data-mode', 'dark')
   await navigate(f, '记忆管理', '.empty strong')
   await expect(f.getByText('没有匹配的记忆')).toBeVisible()
@@ -133,8 +196,8 @@ test('manual write, escaped text, immutable identity, revision check and delete 
   await button(f, '新建记忆').click()
   const payload = '<img src="/demo" onerror="window.bad=1"> 只按文字显示'
   await f.getByLabel('记忆正文').fill(payload)
-  await f.getByLabel('从近期会话选择').selectOption('0')
-  await f.getByLabel('记忆范围').selectOption('persona')
+  await pick(f.getByLabel('从近期会话选择'), '0')
+  await pick(f.getByLabel('记忆范围'), 'persona')
   await button(f, '保存记忆').click()
   await expect(f.getByText('确认记忆范围')).toBeVisible()
   expect(host.requests('save')).toHaveLength(0)
@@ -181,7 +244,7 @@ test('batch operations reject different owners, use selected IDs and require exp
   const select = f.getByLabel('批量操作')
   await first.check()
   await f.getByLabel('选择记忆 2', { exact: true }).check()
-  await select.selectOption('merge')
+  await pick(select, 'merge')
   await button(f, '执行').click()
   await expect(f.getByText(/所选记录的身份或范围不同/)).toBeVisible()
   await expect(button(f, '合并记忆')).toBeDisabled()
@@ -200,9 +263,9 @@ test('batch operations reject different owners, use selected IDs and require exp
     confirm: true,
   })
   await first.check()
-  await select.selectOption('scope')
+  await pick(select, 'scope')
   await button(f, '执行').click()
-  await f.getByLabel('新范围').selectOption('bot')
+  await pick(f.getByLabel('新范围'), 'bot')
   await button(f, '调整范围').click()
   await expect(f.getByText(/将 1 条记忆设为/)).toBeVisible()
   expect(host.requests('batch')).toHaveLength(1)
@@ -210,7 +273,7 @@ test('batch operations reject different owners, use selected IDs and require exp
   await expect(f.locator('dialog')).toHaveCount(0)
   expect(host.requests('batch').at(-1)).toEqual({ ids: [1], action: 'scope', scope: 'bot', confirm: true })
   await f.getByLabel('选择当前页').check()
-  await select.selectOption('delete')
+  await pick(select, 'delete')
   await button(f, '执行').click()
   await button(f, '彻底删除').click()
   const confirm = button(f.getByRole('dialog', { name: '确认彻底删除？' }), '彻底删除')
@@ -338,10 +401,10 @@ test('graph highlights real paths, follows links and bounds a large neighborhood
   await button(f, '放大').click()
   await expect(zoom).not.toHaveText(original)
   await button(f, '适合视口').click()
-  await f.getByLabel('定位节点').selectOption('m:memory:1')
+  await pick(f.getByLabel('定位节点'), 'm:memory:1')
   await expect(first).toHaveAttribute('aria-pressed', 'true')
   await expect(f.locator('.edges line.on')).toHaveCount(2)
-  await f.getByLabel('查看路径').selectOption('p:2:澄月')
+  await pick(f.getByLabel('查看路径'), 'p:2:澄月')
   await expect(f.locator('.route li')).toHaveCount(4)
   await expect(f.locator('.edges line.on')).toHaveCount(3)
   await button(f, '查看记忆').click()
@@ -352,7 +415,7 @@ test('graph highlights real paths, follows links and bounds a large neighborhood
   await expect.poll(() => host.requests('graph').at(-1)).toMatchObject({ focus: 'm:memory:1', limit: 80 })
   host.large = true
   await button(f, '范围与数量').click()
-  await f.getByLabel('最多显示节点').selectOption('250')
+  await pick(f.getByLabel('最多显示节点'), '250')
   await f.getByLabel('用户 ID').fill('mori')
   await button(f, '应用').click()
   await expect(f.locator('.node')).toHaveCount(250)
@@ -379,7 +442,7 @@ test('local lab stays offline, comparing model strategies needs approval, and a 
     identity: identityOf(sample(0)),
   })
   await f.getByLabel('对比策略').check()
-  await f.getByLabel('对照策略').selectOption('hybrid')
+  await pick(f.getByLabel('对照策略'), 'hybrid')
   await f.getByLabel('启用重排序').check()
   await f.getByText('时间范围与近期对话').click()
   await f.getByLabel('起始日期').fill('2026-11-10')
@@ -415,7 +478,7 @@ test('local lab stays offline, comparing model strategies needs approval, and a 
   await button(f, '群聊').click()
   await f.getByLabel('群聊 ID').fill('other-room')
   await button(f, '运行实验').click()
-  await expect(f.getByText('本次没有注入任何记忆。')).toBeVisible()
+  await expect(f.getByText('本次没有注入任何记忆')).toBeVisible()
   expect(host.requests('lab').at(-1)?.identity).toMatchObject({
     group_id: 'other-room',
     conversation_id: '',
@@ -440,6 +503,7 @@ test('leaving a slow comparison stops the pending second paid call', async ({ ho
 })
 
 test('lifecycle simulation is read-only, usage separates estimates and sends local date boundaries', async ({
+  page,
   host,
 }) => {
   const f = await host.open()
@@ -455,11 +519,19 @@ test('lifecycle simulation is read-only, usage separates estimates and sends loc
   await button(f, '调整半衰期').click()
   await expect(f.locator('[data-setting=half_episode] input')).toBeFocused()
   await navigate(f, '用量', '.model-panel')
+  await expect(f.locator('.provider-cache .cache')).toHaveText('38%')
+  await expect(f.locator('.provider-cache .source')).toHaveCount(2)
+  await expect(f.locator('.provider-cache')).toContainText('记忆提取')
+  await expect(f.locator('.provider-cache')).not.toContainText('宿主聊天')
+  await f.getByLabel('任务类型').click()
+  await expect(f.getByRole('option', { name: '对话', exact: true })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(f.locator('.lower .cache')).toHaveText('72.4%')
   await f.getByLabel('从', { exact: true }).fill('2026-12-01')
   await f.getByLabel('至', { exact: true }).fill('2026-12-18')
-  await f.getByLabel('人格', { exact: true }).fill('云朵')
-  await f.getByLabel('模型', { exact: true }).fill('bge-text')
-  await f.getByLabel('任务类型').selectOption('embedding')
+  await pick(f.getByLabel('人格', { exact: true }), '云朵')
+  await pick(f.getByLabel('模型', { exact: true }), 'bge-text')
+  await pick(f.getByLabel('任务类型'), 'embedding')
   await button(f, '筛选').click()
   await button(f, '估算').click()
   await expect(f.getByText('估算输入')).toBeVisible()
@@ -479,6 +551,8 @@ test('strategy presets only edit the draft and retain provider, access and tool 
 }) => {
   host.settings.values.model_timeout = 132
   host.settings.values.activity_log = '关闭'
+  host.settings.values.capture_sessions = ['qq:GroupMessage:1000']
+  host.settings.values.evidence_days = 12
   const f = await host.open()
   const original = structuredClone(host.settings.values)
   await navigate(f, '设置', '.config')
@@ -490,17 +564,21 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   await expect(choose('轻量')).toHaveAttribute('aria-pressed', 'true')
   await review.click()
   await expect(f.locator('dialog')).toContainText('480')
+  await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多消息数' })).toContainText('50')
+  await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多写入记忆数' })).toContainText('6')
   await button(f, '返回编辑').click()
   await choose('均衡').click()
   await expect(review).toBeDisabled()
-  await choose('深度').click()
-  await expect(choose('深度')).toHaveAttribute('aria-pressed', 'true')
+  await choose('增强').click()
+  await expect(choose('增强')).toHaveAttribute('aria-pressed', 'true')
   await button(f, '概览').click()
   await expect(f.getByText('放弃未保存的设置？')).toBeVisible()
   await button(f, '取消').click()
   await review.click()
   await expect(f.locator('dialog')).toContainText('可能增加模型调用费用')
   await expect(f.locator('dialog')).toContainText('2000')
+  await expect(f.locator('dialog .diff').filter({ hasText: '即时 LLM' })).toHaveCount(0)
+  await expect(f.locator('dialog')).toContainText('候选文本去向')
   expect(host.requests('configure')).toHaveLength(0)
   expect(host.settings.values).toEqual(original)
   await button(f, '确认保存').click()
@@ -513,6 +591,12 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   })
   expect(host.settings.values).toMatchObject({
     embedding_provider: 'bge-text',
+    batch_messages: 10,
+    extract_limit: 10,
+    idle_seconds: 1800,
+    capture_sessions: ['qq:GroupMessage:1000'],
+    evidence_days: 12,
+    instant_llm: false,
     activity_log: '关闭',
     deny_users: ['private-demo'],
     tool_evidence: true,
@@ -520,13 +604,156 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   await expect(review).toBeDisabled()
 })
 
+test('window processing, prompt preview, per-field reset and undo stay in the draft', async ({
+  host,
+  page,
+}) => {
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  const setting = (name: string) => f.locator('[data-setting=' + name + ']')
+  const save = async () => {
+    await button(f, '检查并保存').click()
+    await button(f, '确认保存').click()
+    await expect(f.locator('dialog')).toHaveCount(0)
+  }
+  const previous = structuredClone(host.settings.values)
+  const model = setting('embedding_provider')
+  const reset = (name: string) => setting(name).getByRole('button', { name: /重置为默认值/ })
+  await reset('embedding_provider').click()
+  await expect(reset('embedding_provider')).toHaveCount(0)
+  await expect(model.getByRole('combobox')).toHaveAttribute('data-value', '')
+  await model.getByRole('button', { name: /撤销/ }).click()
+  await expect(model.getByRole('combobox')).toHaveAttribute('data-value', 'bge-text')
+  await button(f, '记忆采集').click()
+  const policy = setting('use_llm').getByRole('switch')
+  const instant = setting('instant_llm').getByRole('switch')
+  await expect(policy).toBeChecked()
+  await expect(instant).not.toBeChecked()
+  await expect(f.locator('.policy')).toContainText('窗口 LLM')
+  await policy.uncheck()
+  await expect(f.locator('.policy')).not.toContainText('窗口 LLM')
+  await expect(f.locator('.config')).toContainText('自动模型处理已暂停')
+  await reset('use_llm').click()
+  await instant.check()
+  await button(f, '检查并保存').click()
+  const diff = f.locator('dialog .diff')
+  await expect(diff).toHaveCount(1)
+  await expect(diff).toContainText('即时 LLM')
+  await expect(diff).toContainText('关闭')
+  await expect(diff).toContainText('开启')
+  await button(f, '返回编辑').click()
+  await expect(f.locator('.config')).toContainText('即时 LLM 会逐条排队')
+  await button(f, '记忆提示词').click()
+  const input = setting('prompt_extract').locator('textarea')
+  const custom = '优先保留我的阅读经历\n不要记录临时调试动作 {keep} <script>不会执行</script>'
+  await input.fill(custom)
+  await button(f, '预览批量提取提示词').click()
+  await expect(f.locator('dialog pre')).toHaveText(custom + '\n示例材料')
+  await expect(f.locator('dialog script')).toHaveCount(0)
+  await button(f, '返回编辑').click()
+  expect(host.requests('configure')).toHaveLength(0)
+  expect(host.settings.values).toEqual(previous)
+  await save()
+  expect(host.settings.values).toMatchObject({
+    prompt_extract: custom,
+    use_llm: true,
+    instant_llm: true,
+  })
+  await button(f, '记忆采集').click()
+  await expect(instant).toBeChecked()
+  await reset('instant_llm').click()
+  await expect(instant).not.toBeChecked()
+  await button(f, '记忆提示词').click()
+  await reset('prompt_extract').click()
+  await expect(input).toHaveValue(String(previous.prompt_extract))
+  await button(f, '撤销批量提取的修改').click()
+  await expect(input).toHaveValue(custom)
+  await input.fill('字'.repeat(2401))
+  await expect(input).toHaveAttribute('aria-invalid', 'true')
+  await expect(button(f, '预览批量提取提示词')).toBeDisabled()
+  await reset('prompt_extract').click()
+  await save()
+  expect(host.settings.values).toEqual(previous)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(input).toBeVisible()
+  expect(await f.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBeTruthy()
+})
+
+test('capture scope and instant writes can be tuned independently with exact session targets', async ({
+  host,
+}) => {
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  await button(f, '记忆采集').click()
+  const setting = (name: string) => f.locator('[data-setting=' + name + ']')
+  const whitelist = setting('capture_sessions')
+  const save = button(f, '检查并保存')
+  await expect(f.getByText(/全量记忆开启时，未唤醒的群消息/)).toBeVisible()
+  await expect(f.locator('.policy')).toContainText('bge-text')
+  await expect(f.locator('.policy')).toContainText('demo-chat')
+  await setting('capture_whitelist_enabled').getByRole('switch').check()
+  await expect(f.getByText(/采集白名单已开启且为空/)).toBeVisible()
+  await whitelist.locator('textarea').fill('小森')
+  await save.click()
+  await expect(whitelist.locator('textarea')).toHaveAttribute('aria-invalid', 'true')
+  await whitelist.locator('textarea').clear()
+  for (const session of ['qq:GroupMessage:1000', 'qq:FriendMessage:2000', 'qq:GroupMessage:1000']) {
+    await pick(whitelist.getByRole('combobox'), session)
+    await whitelist.getByRole('button', { name: '加入' }).click()
+  }
+  await expect(f.getByText(/采集白名单已开启且为空/)).toHaveCount(0)
+  await setting('full_capture').getByRole('switch').uncheck()
+  await setting('instant_llm').getByRole('switch').check()
+  await save.click()
+  await expect(f.locator('dialog')).toContainText('qq:FriendMessage:2000')
+  await button(f, '确认保存').click()
+  await expect(f.locator('dialog')).toHaveCount(0)
+  await expect(save).toBeDisabled()
+  expect(host.settings.values).toMatchObject({
+    auto_capture: true,
+    full_capture: false,
+    instant_llm: true,
+    capture_whitelist_enabled: true,
+    capture_sessions: ['qq:GroupMessage:1000', 'qq:FriendMessage:2000'],
+    deny_users: ['private-demo'],
+  })
+})
+
+test('private scope preview distinguishes new admissions from existing permissions', async ({ host }) => {
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  await f.getByLabel('查找设置').fill('默认私人范围')
+  const field = f.locator('[data-setting=default_scope] .choice')
+  await expect(field).toContainText('同人格跨会话')
+  await pick(field, 'session')
+  await expect(field).toContainText('会话')
+  await pick(field, 'user')
+  await button(f, '检查并保存').click()
+  const dialog = f.locator('dialog')
+  await expect(dialog).toContainText('已有记忆和排队消息的范围不会改变')
+  await expect(dialog).not.toContainText('访问范围或工具权限将变化')
+  await expect(dialog.locator('.diff small')).toHaveText('同人格跨会话')
+  await expect(dialog.locator('.diff span')).toHaveText('用户')
+  await button(f, '确认保存').click()
+  await expect(dialog).toHaveCount(0)
+  expect(host.settings.values.default_scope).toBe('user')
+  await navigate(f, '概览', '.trends')
+  await button(f, '新建记忆').click()
+  await expect(f.getByLabel('记忆范围')).toHaveAttribute('data-value', 'user')
+  await button(f, '关闭').click()
+  await navigate(f, '记忆管理', '.entries')
+  await f.locator('button.columns').first().click()
+  await button(f, '编辑').click()
+  await expect(f.getByLabel('记忆范围')).toHaveAttribute('data-value', 'persona_user')
+})
+
 test('activity logging can be changed without a model or access warning', async ({ host }) => {
   const f = await host.open()
   await navigate(f, '设置', '.config')
   await f.getByLabel('查找设置').fill('记忆日志')
-  const level = f.locator('[data-setting=activity_log] select')
-  await expect(level).toHaveValue('标准')
-  await level.selectOption('详细')
+  const level = f.locator('[data-setting=activity_log] .choice')
+  await expect(level).toHaveAttribute('data-value', '标准')
+  await pick(level, '详细')
   await button(f, '检查并保存').click()
   await expect(f.locator('dialog')).toContainText('记忆日志详细程度')
   await expect(f.locator('dialog')).not.toContainText('模型调用费用')
@@ -560,8 +787,14 @@ test('configuration validation, file preview and replacing the draft with defaul
   await expect(f.getByRole('alert')).toContainText('未知字段')
   const oldValues = { ...raw, deny_users: ['other-demo'] }
   delete oldValues.activity_log
+  delete oldValues.instant_llm
+  delete oldValues.extract_concurrency
+  delete oldValues.extract_interval_ms
+  oldValues.instant_capture = true
+  oldValues.require_model_review = false
   await input.setInputFiles(upload(JSON.stringify(oldValues)))
   await expect(f.locator('dialog')).toContainText('other-demo')
+  await expect(f.locator('dialog .diff')).toHaveCount(1)
   await expect(f.locator('dialog')).toContainText('访问范围或工具权限')
   await button(f, '返回编辑').click()
   await button(f, '恢复默认').click()
@@ -575,11 +808,98 @@ test('configuration validation, file preview and replacing the draft with defaul
   )
 })
 
+test('only one settings navigator is reachable across the responsive breakpoint', async ({
+  host,
+  page,
+}) => {
+  await page.setViewportSize({ width: 1366, height: 850 })
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  const groups = f.locator('.settings .groups')
+  const selector = f.locator('[aria-label="设置分组"]')
+  const input = f.getByLabel('查找设置')
+  await expect(groups).toBeVisible()
+  await expect(selector).toBeHidden({ timeout: 1000 })
+  await groups.getByRole('button', { name: '记忆采集' }).click()
+  await page.setViewportSize({ width: 780, height: 844 })
+  await expect(groups).toBeHidden()
+  await expect(selector).toBeVisible()
+  await expect(selector).toContainText('记忆采集')
+  await pick(selector, 'privacy')
+  await expect(f.locator('.config h2').first()).toContainText('记忆范围与隐私')
+  await input.fill('max_tokens')
+  await expect(f.locator('[data-setting=max_tokens]')).toBeVisible()
+  await expect(selector).toContainText('搜索结果')
+  await selector.click()
+  await expect(f.locator('.choice-menu')).toBeVisible()
+  await page.setViewportSize({ width: 781, height: 844 })
+  await expect(f.locator('.choice-menu')).toHaveCount(0)
+  await expect(selector).toBeHidden()
+  await expect(groups).toBeVisible()
+  await expect(input).toHaveValue('max_tokens')
+  await input.clear()
+  await expect(groups.getByRole('button', { name: '记忆范围与隐私' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
+})
+
+test('delivered replies stay separate from personal facts and organizing shows actual writes', async ({
+  host,
+}) => {
+  const own = {
+    ...sample(0),
+    subject: 'assistant',
+    source: 'assistant',
+    kind: 'episode' as const,
+    text: '明天我陪你练最后十六小节',
+  }
+  host.rows = [own, { ...sample(0), id: 2, text: '我昨天调好了琴弦' }]
+  const f = await host.open()
+  await f.locator('summary').filter({ hasText: '待整理窗口' }).click()
+  await expect(f.locator('.pending-window')).toContainText('1 / 25 条')
+  await expect(f.locator('.pending-window')).toContainText('预计整理')
+  await expect(f.locator('.pending-windows')).toContainText('每窗最多写入 8 条记忆')
+  await navigate(f, '记忆管理', '.entries')
+  await expect(f.locator('article.entry').first()).toContainText('自身回复')
+  await f.locator('article.entry').first().getByRole('button').first().click()
+  await expect(f.locator('dialog .evidence')).toContainText('自身回复')
+  await expect(f.locator('dialog .evidence')).toContainText('回复消息 source-1')
+  await f.page().keyboard.press('Escape')
+  await f.getByLabel('选择记忆 1', { exact: true }).check()
+  await f.getByLabel('选择记忆 2', { exact: true }).check()
+  await pick(f.getByLabel('批量操作'), 'merge')
+  await button(f, '执行').click()
+  await expect(button(f, '合并记忆')).toBeDisabled()
+  await button(f, '取消').click()
+  await navigate(f, '设置', '.config')
+  await button(f, '维护与备份').click()
+  const run = f.locator('.job').filter({ hasText: '会话总结' }).first()
+  await expect(f.locator('.pending-window')).toContainText('1 / 25 条')
+  await expect(run).toContainText('整理中')
+  await expect(run).toContainText('超出每窗上限 1 项')
+  await expect(run).toContainText('整理时段')
+  await expect(run).toContainText('已处理 5/7 条')
+  await expect(run).toContainText('引用未通过核验 1 条')
+  await expect(run).toContainText('新增 1 · 合并 1 · 其中摘要 1')
+  await expect(f.locator('.job-list').first()).toContainText('模型未选中')
+  await button(f, '整理待处理会话').click()
+  expect(host.requests('maintenance')).toHaveLength(0)
+  await button(f.getByRole('dialog'), '整理待处理会话').click()
+  await expect
+    .poll(() => host.requests('maintenance').at(-1))
+    .toMatchObject({ action: 'summarize', confirm: true })
+})
+
 test('restore and index rebuild are gated, backup selection is server-provided', async ({ host, page }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   const f = await host.open()
   await navigate(f, '设置', '.config')
   await button(f, '维护与备份').click()
+  await expect(f.getByText('最近处理')).toBeVisible()
+  await expect(f.locator('.activity')).toContainText('即时 LLM 落库')
+  await expect(f.getByText('2 / 1,000 条')).toBeVisible()
+  await expect(f.getByText(/TimeoutError/).first()).toBeVisible()
   await button(f, '立即备份').click()
   await expect.poll(() => host.requests('maintenance').at(-1)?.action).toBe('backup')
   await button(f, '恢复').click()
@@ -612,9 +932,9 @@ test('model lab waits beyond three provider budgets and can discard an outstandi
   const f = await host.open()
   await navigate(f, '召回实验室', '.controls')
   await f.getByLabel('模拟消息').fill('演示深度检索')
-  await f.getByLabel('检索策略').selectOption('deep')
+  await pick(f.getByLabel('检索策略'), 'deep')
   await f.getByLabel('对比策略').check()
-  await f.getByLabel('对照策略').selectOption('hybrid')
+  await pick(f.getByLabel('对照策略'), 'hybrid')
   const resume = host.pauseResponses()
   await button(f, '运行对比').click()
   await button(f, '允许运行').click()
@@ -626,7 +946,7 @@ test('model lab waits beyond three provider budgets and can discard an outstandi
   await expect(f.getByLabel('检索策略')).toBeEnabled()
   resume()
   await f.getByLabel('对比策略').uncheck()
-  await f.getByLabel('检索策略').selectOption('keyword')
+  await pick(f.getByLabel('检索策略'), 'keyword')
   await f.getByLabel('模拟消息').fill('本地新实验')
   await button(f, '运行实验').click()
   await expect(f.locator('.summary')).toContainText('本地新实验')

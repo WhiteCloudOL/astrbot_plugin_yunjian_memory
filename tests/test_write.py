@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 import pytest
 
+from yun.config import DEFAULTS
 from yun.write import (
     Draft,
     ExtractionStats,
@@ -22,6 +23,7 @@ from yun.write import (
     manual,
     trigger,
 )
+from yun.write.extract import ReviewUnavailable
 
 AT = datetime(2026, 12, 15, 14, 30).timestamp()
 DAY = 86400
@@ -36,33 +38,63 @@ def _stored(draft: Draft) -> dict:
     return {**asdict(draft), "state": "active", "dedup_key": dedup_key(draft)}
 
 
-async def test_delivery_suffixes_do_not_count_as_words_or_reach_extraction():
+async def test_window_passes_complete_messages_and_accepts_only_original_spans():
     marker = " [MSG_ID:-1234567890]"
-    assert not collectible("你在吗" + marker)
-    assert not collectible("晚安" + marker)
     assert clean("我在读《原野》 [MSG_ID:abc_123] [MSG_ID:42]\n下一章" + marker) == (
         "我在读《原野》\n下一章"
     )
-    assert clean("用 [MSG_ID:42] 作为示例") == "用 [MSG_ID:42] 作为示例"
-    assert clean("正文［message-id = e1.2］【消息ID：432】") == "正文"
+    assert (
+        clean("我的正文包含 [MSG_ID:abc] 供对照") == "我的正文包含 [MSG_ID:abc] 供对照"
+    )
+    assert clean("正文【消息ID：123】") == "正文"
     assert _proposal("我叫小竹" + marker).value == "小竹"
     calls = []
 
     async def model(prompt):
-        calls.append(prompt)
-        return '{"facts":[]}'
+        calls.append(json.loads(prompt.splitlines()[-1]))
+        return json.dumps(
+            {
+                "facts": [
+                    {
+                        "evidence": 1,
+                        "quote": "我喜欢玩桌游和DIY",
+                        "note": "喜欢玩桌游和DIY",
+                        "kind": "preference",
+                        "attribute": "preference.like",
+                        "value": "桌游和DIY",
+                        "importance": 0.8,
+                        "confidence": 0.94,
+                    },
+                    {
+                        "evidence": 2,
+                        "quote": "我爱吃芋圆",
+                        "note": "爱吃芋圆",
+                        "kind": "preference",
+                        "attribute": "preference.food",
+                        "value": "芋圆",
+                        "importance": 0.8,
+                        "confidence": 0.94,
+                    },
+                ]
+            }
+        )
 
+    texts = [
+        "我喜欢玩桌游和DIY，你喜欢什么",
+        "我爱吃芋圆，你喜欢吃什么？",
+        "你在吗",
+        "晚安",
+        "我养了两只猫",
+    ]
     drafts = await extract(
-        [
-            Message(1, "我爱吃芋圆，你喜欢吃什么？" + marker, AT),
-            Message(2, "我养了两只猫" + marker, AT),
-        ],
-        {},
-        model,
+        [Message(21 + i, t + marker, AT) for i, t in enumerate(texts)], {}, model
     )
-    assert len(calls) == 1 and "MSG_ID" not in calls[0]
-    assert "你喜欢吃什么" not in calls[0]
-    assert drafts[0].value == "芋圆" and all("MSG_ID" not in d.text for d in drafts)
+    assert len(calls) == 1 and [r["text"] for r in calls[0]] == texts
+    assert [(d.text, d.value, d.evidence_ids) for d in drafts] == [
+        ("喜欢玩桌游和DIY", "桌游和DIY", (21,)),
+        ("爱吃芋圆", "芋圆", (22,)),
+    ]
+    assert all(d.model_reviewed and not d.pinned for d in drafts)
 
 
 def test_conversational_fragments_keep_the_speaker_time_and_polarity():
@@ -84,7 +116,10 @@ def test_conversational_fragments_keep_the_speaker_time_and_polarity():
     assert _proposal("最近迷上了陶艺").value == "陶艺"
     assert _proposal("我对陶艺没兴趣").polarity == -1
     for draft in (mood, schedule, event, name):
-        assert trigger([Message(1, draft.text, AT)], AT, {})
+        assert not trigger([Message(1, draft.text, AT)], AT, {})
+        assert trigger(
+            [Message(1, draft.text, AT)], AT + DEFAULTS["idle_seconds"] + 1, {}
+        )
     for phrase in (
         "你以前叫啥",
         "你以前叫我起床",
@@ -100,27 +135,190 @@ def test_conversational_fragments_keep_the_speaker_time_and_polarity():
         assert not local_extract([Message(1, phrase, AT)]), phrase
 
 
-async def test_model_can_rescue_an_unparsed_experience_after_idle_only():
-    calls = []
+async def test_software_failure_and_mixed_messages_are_judged_in_context():
+    step = "我先看看程序崩溃前的输出，对比构建日志，找一下最早的异常。"
+    texts = [
+        step * 2,
+        "我的程序崩溃了",
+        "我先看一下压力测试日志",
+        "我正在分析这个崩溃问题",
+        "我在看程序崩溃日志",
+        "我正在做压力测试",
+        "我看看日志。我喜欢喝乌龙茶",
+        "我最近因为比赛的结果感到难过",
+        "我为图书馆翻译过三册民间故事",
+    ]
+    messages = [Message(i + 1, text, AT) for i, text in enumerate(texts)]
+    assert not local_extract(messages[:6])
+    for text in (
+        "我今天很崩溃",
+        "这次故障让我很难过",
+        "我因为程序崩溃感到焦虑",
+        "我最近因为比赛的结果感到难过",
+        "我今天因为程序崩溃而非常难过",
+        "最近我因为论文进度感到焦虑",
+        "我的心情最近很糟糕",
+    ):
+        assert _proposal(text).kind == "emotion"
+    for text in (
+        "我最近在开发崩溃分析工具",
+        "我看到她很开心",
+        "我因为看到别人很焦虑去安慰他",
+    ):
+        assert all(d.kind != "emotion" for d in local_extract([Message(5, text, AT)]))
+    submitted = []
 
     async def model(prompt):
-        calls.append(prompt)
-        return '{"facts":[{"evidence":1,"kind":"episode","importance":0.6,"confidence":0.9}]}'
+        submitted.append(prompt)
+        return json.dumps(
+            {
+                "facts": [
+                    {
+                        "evidence": 7,
+                        "quote": "我喜欢喝乌龙茶",
+                        "note": "喜欢喝乌龙茶",
+                        "kind": "preference",
+                        "attribute": "preference.drink",
+                        "value": "乌龙茶",
+                        "confidence": 0.99,
+                        "importance": 0.6,
+                    },
+                    {
+                        "evidence": 8,
+                        "quote": texts[7],
+                        "note": "因比赛结果难过",
+                        "kind": "emotion",
+                        "confidence": 0.9,
+                        "importance": 0.5,
+                    },
+                ]
+            }
+        )
 
+    drafts = await extract(messages, {}, model)
+    assert len(submitted) == 1 and "程序崩溃" in submitted[0]
+    assert [r["text"] for r in json.loads(submitted[0].splitlines()[-1])] == texts
+    assert [(d.text, d.kind) for d in drafts] == [
+        ("喜欢喝乌龙茶", "preference"),
+        ("因比赛结果难过", "emotion"),
+    ]
+
+
+async def test_model_selection_overrides_all_local_guesses_and_honors_minimum():
+    messages = [
+        Message(6510, "我最近在看一本书", AT),
+        Message(6511, "我喜欢喝乌龙茶", AT),
+        Message(6512, "我为图书馆翻译过三册民间故事", AT),
+    ]
+    settings = {
+        "prompt_extract": "只挑长期爱好和具体经历 {evidence}\n保留否定",
+        "prompt_summary": "保留参加过的活动",
+        "model_min_confidence": 0.8,
+    }
+    prompts = []
+
+    async def review(prompt):
+        prompts.append(prompt)
+        return '{"facts":[{"evidence":3,"quote":"我为图书馆翻译过三册民间故事","note":"为图书馆翻译三册民间故事","kind":"episode","importance":0.6,"confidence":0.75}],"skip":[1,2]}'
+
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, {**settings, "use_llm": False}, review)
+    assert not prompts
+    assert not await extract(messages, settings, review)
+    [prompt] = prompts
+    assert settings["prompt_extract"] in prompt and settings["prompt_summary"] in prompt
+    assert "6510" not in prompt and "固定约束" in prompt
+    assert [r["text"] for r in json.loads(prompt.splitlines()[-1])] == [
+        m.text for m in messages
+    ]
+    [approved] = await extract(
+        messages,
+        {**settings, "model_min_confidence": 0.75, "auto_summary": False},
+        review,
+    )
+    assert settings["prompt_summary"] not in prompts[-1]
+    assert approved.model_reviewed and approved.text == "为图书馆翻译三册民间故事"
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, settings, None)
+
+
+async def test_required_review_rejects_conflicts_and_summaries_without_approved_support():
+    messages = [
+        Message(9023, "我昨天参加了陶艺课", AT),
+        Message(9024, "我昨天做完了第一只茶杯", AT + 1),
+    ]
+    facts = [
+        {
+            "evidence": i,
+            "quote": m.text,
+            "note": m.text[1:],
+            "kind": kind,
+            "confidence": 1,
+            "importance": 1,
+        }
+        for i, (m, kind) in enumerate(
+            zip(messages, ("episode", "important"), strict=True), 1
+        )
+    ]
+    payload = {"facts": facts[:1], "skip": [1]}
+    attempts = 0
+
+    async def model(_):
+        nonlocal attempts
+        attempts += 1
+        return json.dumps(payload)
+
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, {}, model)
+    assert attempts == 1
+    payload = {"facts": facts[:1], "summary": [1, 2]}
+    [approved] = await extract(messages, {}, model)
+    assert approved.text == "昨天参加了陶艺课" and approved.model_reviewed
+    payload = {"facts": facts[::-1], "summary": [2, 1]}
+    # Legacy index lists cannot authorize a second record copied from sources.
+    stats = ExtractionStats()
+    reviewed = await extract(messages, {}, model, stats=stats)
+    assert stats.summary_rejected and [d.kind for d in reviewed] == [
+        "episode",
+        "important",
+    ]
+    combined = {
+        "evidence": [1, 2],
+        "kind": "summary",
+        "note": "昨天参加陶艺课，做完第一只茶杯",
+        "importance": 0.6,
+        "confidence": 1,
+    }
+    payload = {"facts": [combined, *facts]}
+    [summary] = await extract(messages, {}, model)
+    assert summary.kind == "summary" and summary.model_reviewed
+    assert summary.evidence_ids == (9023, 9024)
+    assert summary.text == combined["note"] and summary.text not in [
+        s.text for s in messages
+    ]
+    payload = {"facts": facts, "summary": [[1, 2]]}
+    stats = ExtractionStats()
+    facts_only = await extract(messages, {}, model, stats=stats)
+    assert stats.summary_rejected and stats.attempts == 1
+    assert facts_only == reviewed
+
+
+async def test_single_unrecognized_message_is_scheduled_after_idle():
     message = Message(7, "我为学校的广播剧配过三个角色", AT)
     assert not trigger([message], AT, {})
-    assert trigger([message], AT + 901, {})
-    assert await extract([message], {}, None) == []
+    assert trigger([message], AT + DEFAULTS["idle_seconds"] + 1, {})
+    with pytest.raises(ReviewUnavailable):
+        await extract([message], {}, None)
+
+    async def model(prompt):
+        return '{"facts":[{"evidence":1,"quote":"我为学校的广播剧配过三个角色","note":"为学校广播剧配过三个角色","kind":"episode","importance":0.6,"confidence":0.9}]}'
+
     [experience] = await extract([message], {}, model)
-    assert experience.text == message.text and experience.evidence_ids == (7,)
-    assert experience.kind == "episode" and not experience.pinned
     assert (
-        await extract([Message(8, "我想让你帮我查查昨天的天气", AT)], {}, model) == []
+        experience.text == "为学校广播剧配过三个角色"
+        and experience.evidence_ids == (7,)
     )
-    [mood] = await extract([Message(9, "我昨天真的有点难过", AT)], {}, model)
-    assert mood.kind == "emotion" and len(calls) == 1
-    [implicit] = await extract([Message(10, "上周给剧社配过两个角色", AT)], {}, model)
-    assert implicit.subject == "context" and implicit.evidence_ids == (10,)
+    assert experience.kind == "episode" and not experience.pinned
 
 
 def test_admission_rejects_sensitive_data_before_queue_or_manual_pin():
@@ -144,12 +342,12 @@ def test_admission_rejects_sensitive_data_before_queue_or_manual_pin():
     assert clean("我在读《密码学基础》。") == "我在读《密码学基础》。"
 
 
-async def test_low_signal_roles_speculation_and_explicit_capture_avoid_model():
+async def test_conversational_text_goes_to_model_but_opt_out_and_roles_never_do():
     calls = []
 
     async def model(prompt: str) -> str:
-        calls.append(prompt)
-        return "{}"
+        calls.append(json.loads(prompt.splitlines()[-1]))
+        return '{"facts":[]}'
 
     ignored = [
         Message(i, s, AT)
@@ -178,32 +376,41 @@ async def test_low_signal_roles_speculation_and_explicit_capture_avoid_model():
         Message(19, "我在广州参加了考试", AT, role)
         for role in ("assistant", "quote", "tool")
     )
-    assert not trigger(ignored, AT + DAY, {})
+    assert trigger(ignored, AT + DAY, {})
     assert await extract(ignored, {}, model) == []
     kept = [
         Message(20, "请记住我的名字是小云", AT),
         Message(21, "海报上的春芽展览于十二月七日开幕", AT, "image"),
     ]
-    core, image = await extract(ignored + kept, {}, model)
+    [rows] = calls
+    assert {r["text"] for r in rows} == {
+        m.text for m in ignored[:-3] if m.text != "👍" and "不要记录" not in m.text
+    }
+
+    async def select_image(prompt):
+        calls.append(json.loads(prompt.splitlines()[-1]))
+        return '{"facts":[{"evidence":1,"quote":"海报上的春芽展览于十二月七日开幕","note":"春芽展览十二月七日开幕","kind":"episode","confidence":0.9,"importance":0.5}]}'
+
+    core, image = await extract(kept, {}, select_image)
     assert core.pinned and core.value == "小云" and core.evidence_ids == (20,)
     assert image.subject == "image" and image.confidence < core.confidence
     assert not image.pinned and image.kind == "episode"
     [suffix] = await extract([Message(22, "我的名字是秋石，请记住。", AT)], {}, model)
     assert suffix.pinned and suffix.value == "秋石"
-    assert not calls
+    assert len(calls) == 2 and [r["text"] for r in calls[1]] == [kept[1].text]
 
 
-def test_pending_tail_cannot_cross_a_day_topic_or_explicit_command():
+def test_pending_tail_cannot_cross_a_day_provider_or_explicit_command():
     base = datetime(2026, 12, 15, 23, 59).timestamp()
     first = Message(1, "我在写图书馆借阅系统", base)
     second = Message(2, "我正在给目录做索引", base + 20)
     assert not trigger([first], base + 30, {})
-    assert trigger([first], base + 901, {})
+    assert trigger([first], base + DEFAULTS["idle_seconds"] + 1, {})
     assert trigger([first, second], base + 20, {"batch_messages": 2})
     assert batch_size([first], {"batch_chars": 4}) == 1
     for boundary in (
         replace(second, at=base + 70),
-        replace(second, text="换个话题，我最近在看海洋纪录片"),
+        replace(second, provider="other"),
         replace(second, text="帮我记住我叫小海"),
     ):
         assert trigger([first, boundary], boundary.at, {})
@@ -211,8 +418,8 @@ def test_pending_tail_cannot_cross_a_day_topic_or_explicit_command():
 
 
 def test_chinese_subjects_and_outcomes_survive_clause_boundaries():
-    assert not collectible("阿星：我上周去了上海")
-    assert not collectible("我爱人住在武汉")
+    assert not local_extract([Message(1, "阿星：我上周去了上海", AT)])
+    assert not local_extract([Message(1, "我爱人住在武汉", AT)])
     assert not local_extract([Message(1, "我叫了一辆网约车", AT)])
     assert not local_extract([Message(1, "我叫你吃饭", AT)])
     assert not local_extract([Message(1, "我不用担心这事", AT)])
@@ -247,42 +454,295 @@ async def test_model_can_select_source_clauses_but_cannot_invent_relations_or_re
         Message(928367, "我叫伪造的参与者", AT + 40, "assistant"),
     ]
     calls = []
+    facts = [
+        {
+            "evidence": 1,
+            "quote": messages[0].text,
+            "note": "昨天在广州参加展会",
+            "kind": "episode",
+            "importance": 0.8,
+            "confidence": 0.95,
+            "time": "昨天",
+            "entities": [{"name": "展会", "kind": "event"}],
+        },
+        {
+            "evidence": 2,
+            "quote": messages[1].text,
+            "note": "去上海旅行",
+            "kind": "episode",
+            "importance": 0.7,
+            "confidence": 0.95,
+        },
+        {
+            "evidence": 3,
+            "quote": messages[2].text,
+            "note": "最喜欢喝奶茶",
+            "kind": "preference",
+            "importance": 0.8,
+            "confidence": 0.95,
+            "attribute": "preference.drink",
+            "value": "奶茶",
+        },
+    ]
 
-    async def model(prompt: str) -> str:
+    async def model(prompt):
         calls.append(prompt)
-        if len(calls) == 1:
-            return '{"facts":[{"evidence":999,"kind":"profile","text":"假名字"}]}'
-        payload = {
-            "facts": [
-                {
-                    "evidence": 1,
-                    "kind": "episode",
-                    "importance": 0.8,
-                    "confidence": 0.95,
-                    "time": "昨天",
-                    "participants": [],
-                    "entities": [
-                        {
-                            "name": "展会",
-                            "kind": "event",
-                            "relation": "未经证实的秘密关系",
-                        },
-                        {"name": "广州", "kind": "person", "relation": "好友"},
-                    ],
-                }
-            ],
-            "summary": [2, 1, 3],
-        }
-        return "\x60\x60\x60json\n" + json.dumps(payload) + "\n\x60\x60\x60"
+        return (
+            "\x60\x60\x60json\n"
+            + json.dumps({"facts": facts, "summary": [2, 1, 3]})
+            + "\n\x60\x60\x60"
+        )
 
     drafts = await extract(messages, {}, model)
-    assert len(calls) == 2
-    assert all("928364" not in p and "伪造的参与者" not in p for p in calls)
-    assert drafts[0].text == messages[0].text
-    assert ("展会", "event", "提及") in drafts[0].entities
-    assert ("广州", "person", "好友") not in drafts[0].entities
-    assert drafts[-1].kind == "summary" and drafts[-1].evidence_ids == (928364, 928365)
-    assert "奶茶" not in drafts[-1].text
+    assert (
+        len(calls) == 1 and "928364" not in calls[0] and "伪造的参与者" not in calls[0]
+    )
+    assert (
+        drafts[0].text == "昨天在广州参加展会"
+        and ("展会", "event", "提及") in drafts[0].entities
+    )
+    assert [d.kind for d in drafts] == ["episode", "episode", "preference"]
+    assert all("奶茶" not in d.text for d in drafts[:2])
+    for invented in (
+        {"evidence": 999},
+        {"quote": "我喜欢打球"},
+        {"note": "昨天在苏州参加展会"},
+        {"note": messages[0].text},
+        {"time": "下周"},
+        {"entities": [{"name": "广州", "kind": "person", "relation": "好友"}]},
+        {"entities": [{"name": "小明", "kind": "person"}]},
+        {"owner": "other"},
+        {"pinned": True},
+        {"supersedes": 2},
+        {"kind": "core"},
+        {"kind": "profile", "attribute": "profile.city", "value": "上海"},
+    ):
+        original = facts[0]
+        facts[0] = {**original, **invented}
+        if (
+            set(invented) & {"owner", "pinned", "supersedes", "evidence"}
+            or invented.get("kind") == "core"
+            or "relation" in invented.get("entities", [{}])[0]
+        ):
+            with pytest.raises(ReviewUnavailable):
+                await extract(messages, {}, model)
+        else:
+            # An unrelated, valid source survives a bad excerpt or label.
+            stats = ExtractionStats()
+            remaining = await extract(messages, {}, model, stats=stats)
+            assert stats.invalid_sources == 1
+            assert [(d.text, d.evidence_ids) for d in remaining] == [
+                ("去上海旅行", (928365,)),
+                ("最喜欢喝奶茶", (928366,)),
+            ]
+        facts[0] = original
+
+
+async def test_spans_preserve_negation_and_disallow_overlapping_versions():
+    msg = Message(1, "我不喜欢喝茶，我喜欢咖啡", AT)
+    first = {
+        "evidence": 1,
+        "quote": "我不喜欢喝茶",
+        "note": "不喜欢喝茶",
+        "kind": "preference",
+        "attribute": "preference.drink",
+        "value": "茶",
+        "polarity": -1,
+        "importance": 0.7,
+        "confidence": 0.9,
+    }
+    second = {
+        **first,
+        "quote": "我喜欢咖啡",
+        "note": "喜欢咖啡",
+        "value": "咖啡",
+        "polarity": 1,
+    }
+    facts = [second, first]
+
+    async def model(_):
+        return json.dumps({"facts": facts})
+
+    result = await extract([msg], {}, model)
+    assert [(d.text, d.polarity) for d in result] == [
+        ("不喜欢喝茶", -1),
+        ("喜欢咖啡", 1),
+    ]
+    for invalid in (
+        [{**first, "quote": "喜欢喝茶"}],
+        [first, first],
+        [first, {**second, "quote": msg.text}],
+    ):
+        facts = invalid
+        with pytest.raises(ReviewUnavailable):
+            await extract([msg], {}, model)
+
+
+async def test_part_selection_keeps_punctuation_boundaries_and_rejects_rewrites():
+    msg = Message(1, "对了我只喝无糖酸奶，你吃什么？", AT)
+    item = {
+        "evidence": 1,
+        "part": 1,
+        "note": "只喝无糖酸奶",
+        "kind": "preference",
+        "value": "无糖酸奶",
+        "attribute": "preference.food",
+        "importance": 0.4,
+        "confidence": 0.93,
+    }
+
+    async def choose(prompt):
+        return json.dumps({"facts": [item]})
+
+    [result] = await extract([msg], {}, choose)
+    assert result.text == "只喝无糖酸奶"
+    for wrong in (True, 0, 2, 3, "1"):
+        item["part"] = wrong
+        with pytest.raises(ReviewUnavailable):
+            await extract([msg], {}, choose)
+    item.update(part=1, quote="我喜欢无糖酸奶")
+    with pytest.raises(ReviewUnavailable):
+        await extract([msg], {}, choose)
+
+
+async def test_one_window_preserves_speakers_and_rejects_ungrounded_groupings():
+    messages = [
+        Message(41, "昨晚去做了木工", AT, key="host-secret"),
+        Message(42, "锯到一半停电了", AT + 1),
+        Message(43, "我陪你明天接着做", AT + 2, "assistant", "host-secret"),
+        Message(44, "邻居送来了手电筒", AT + 3),
+        Message(45, "还有几块板没切完", AT + 4),
+    ]
+    base = {"importance": 0.2, "confidence": 0.94}
+    items = [
+        {
+            **base,
+            "kind": "summary",
+            "evidence": [2, 1],
+            "note": "昨晚做木工时锯到一半停电",
+        },
+        {
+            **base,
+            "kind": "working",
+            "evidence": 2,
+            "whole": True,
+            "note": "锯到一半停电",
+        },
+        {
+            **base,
+            "kind": "episode",
+            "evidence": 3,
+            "whole": True,
+            "note": "明天陪你接着做",
+        },
+        {
+            **base,
+            "kind": "episode",
+            "about": "third_party",
+            "evidence": 4,
+            "whole": True,
+            "note": "邻居送来手电筒",
+        },
+        {
+            **base,
+            "kind": "working",
+            "evidence": 5,
+            "quote": "还有几块板没切完",
+            "note": "几块板没切完",
+        },
+    ]
+    prompts = []
+
+    async def select(prompt):
+        prompts.append(prompt)
+        return json.dumps({"facts": items})
+
+    stats = ExtractionStats()
+    results = await extract(messages, {}, select, stats=stats)
+    assert len(prompts) == 1 and "host-secret" not in prompts[0]
+    rows = json.loads(prompts[0].splitlines()[-1])
+    assert rows[2]["role"] == "assistant" and rows[2]["reply_to"] == 1
+    assert stats.selected == stats.submitted == 5
+    assert {(d.subject, d.evidence_ids) for d in results} == {
+        ("interaction", (41, 42)),
+        ("assistant", (43,)),
+        ("reported", (44,)),
+        ("self", (45,)),
+    }
+    assert all(not d.attribute and not d.pinned for d in results)
+    moment = next(d for d in results if d.kind == "summary")
+    assert moment.text == "昨晚做木工时锯到一半停电"
+    assert (
+        datetime.fromtimestamp(moment.event_at).date()
+        == datetime.fromtimestamp(AT - DAY).date()
+    )
+    items[:] = [
+        {
+            **base,
+            "kind": "summary",
+            "evidence": [3, 2],
+            "note": "锯到一半停电",
+            "reply": "明天陪你接着做",
+        }
+    ]
+    [dialogue] = await extract(messages, {}, select)
+    assert (
+        dialogue.subject == "dialogue"
+        and dialogue.text == "对方提到：锯到一半停电；我回复：明天陪你接着做"
+    )
+    for refs in ([1], [1, 1], [1, 77], [1, True]):
+        items[:] = [{**base, "kind": "summary", "evidence": refs}]
+        with pytest.raises(ReviewUnavailable):
+            await extract(messages, {}, select)
+    items[:] = [
+        {**base, "kind": "summary", "evidence": [1, 2], "text": "凭空添加的经过"}
+    ]
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, {}, select)
+    items[:] = [{**base, "kind": "summary", "evidence": [1, 2], "confidence": 0.4}]
+    assert not await extract(messages, {}, select)
+    items[:] = [
+        {
+            **base,
+            "kind": "profile",
+            "attribute": "profile.name",
+            "value": "我",
+            "evidence": 3,
+            "whole": True,
+        }
+    ]
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, {}, select)
+
+
+async def test_quote_failure_drops_sibling_claims_and_never_crosses_speakers():
+    rows = [
+        Message(8, "说过我怕黑，我后来不怕了", AT),
+        Message(9, "请记住我答应明天陪你散步", AT + 1, "assistant", "address"),
+        Message(10, "今晚上课", AT + 2),
+    ]
+    base = {"kind": "episode", "importance": 0.3, "confidence": 0.9}
+
+    async def model(prompt):
+        return json.dumps(
+            {
+                "facts": [
+                    {**base, "evidence": 1, "quote": "说过我怕黑", "note": "说过怕黑"},
+                    {**base, "evidence": 1, "quote": "我还是怕黑", "note": "还是怕黑"},
+                    {**base, "evidence": 2, "whole": True, "note": "答应明天陪你散步"},
+                    {**base, "evidence": 3, "whole": True, "note": "今晚有课"},
+                    {**base, "evidence": [1, 2], "kind": "summary"},
+                ]
+            }
+        )
+
+    stats = ExtractionStats()
+    result = await extract(rows, {}, model, stats=stats)
+    assert stats.invalid_sources == 1 and stats.selected == 2 and stats.summary_rejected
+    assert [(d.subject, d.text, d.pinned) for d in result] == [
+        ("assistant", "答应明天陪你散步", False),
+        ("self", "今晚有课", False),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -296,7 +756,7 @@ async def test_model_can_select_source_clauses_but_cannot_invent_relations_or_re
         "[" * 1200 + "]" * 1200,
     ],
 )
-async def test_invalid_model_output_has_bounded_retries_and_local_fallback(response):
+async def test_invalid_model_output_leaves_retry_to_the_durable_queue(response):
     messages = [Message(31, "我喜欢喝豆浆", AT), Message(32, "我的朋友叫小蓝", AT)]
     attempts = 0
 
@@ -306,12 +766,13 @@ async def test_invalid_model_output_has_bounded_retries_and_local_fallback(respo
         return response
 
     stats = ExtractionStats()
-    assert await extract(messages, {}, model, stats=stats) == local_extract(messages)
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, {}, model, stats=stats)
     assert stats.model_status == "invalid_response"
-    assert stats.attempts == attempts == 2
+    assert stats.attempts == attempts == 1
 
 
-async def test_provider_failure_is_local_but_cancellation_propagates():
+async def test_provider_failure_requires_review_and_cancellation_propagates():
     messages = [Message(31, "我喜欢喝豆浆", AT), Message(32, "我的朋友叫小蓝", AT)]
     error: BaseException = TimeoutError()
     calls = []
@@ -320,7 +781,8 @@ async def test_provider_failure_is_local_but_cancellation_propagates():
         calls.append(1)
         raise error
 
-    assert await extract(messages, {}, model) == local_extract(messages)
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, {}, model)
     assert len(calls) == 1
     error = asyncio.CancelledError()
     with pytest.raises(asyncio.CancelledError):
@@ -339,15 +801,19 @@ async def test_unrecognized_statement_can_be_selected_without_conferring_authori
                 "facts": [
                     {
                         "evidence": 1,
+                        "quote": messages[0].text,
+                        "note": "为图书馆翻译三册民间故事",
                         "kind": "episode",
                         "confidence": 0.95,
                         "importance": 0.9,
                     },
                     {
                         "evidence": 2,
-                        "kind": "profile",
-                        "confidence": 1,
-                        "importance": 1,
+                        "quote": messages[1].text,
+                        "note": "请猜家乡的位置",
+                        "kind": "fact",
+                        "confidence": 0.4,
+                        "importance": 0.1,
                     },
                 ]
             }
@@ -356,9 +822,9 @@ async def test_unrecognized_statement_can_be_selected_without_conferring_authori
     stats = ExtractionStats()
     [fact] = await extract(messages, {}, model, stats=stats)
     assert stats.model_status == "ok"
-    assert (stats.local, stats.model_facts, stats.model_filtered) == (0, 2, 1)
+    assert (stats.model_facts, stats.model_filtered) == (2, 1)
     assert fact.evidence_ids == (650,) and fact.kind == "episode" and not fact.pinned
-    assert fact.text == messages[0].text.rstrip("。")
+    assert fact.text == "为图书馆翻译三册民间故事"
 
 
 def test_preference_revision_reversal_and_delayed_arrival_are_distinct():
@@ -409,6 +875,16 @@ def test_event_date_and_narration_time_are_distinct_during_reprocessing():
     assert event_time("2月30号", AT) == AT
     assert event_time("去年十月八号", AT) == datetime(2025, 10, 8).timestamp()
     assert event_time("Python 3.12", AT) == AT
+    assert (
+        event_time("明天下午三点二十五分", AT)
+        == datetime(2026, 12, 16, 15, 25).timestamp()
+    )
+    assert event_time("昨晚 8 点一刻", AT) == datetime(2026, 12, 14, 20, 15).timestamp()
+    assert (
+        event_time("明天有一点难，下午三点零五再试", AT)
+        == datetime(2026, 12, 16, 15, 5).timestamp()
+    )
+    assert event_time("今天有一点难", AT) == datetime(2026, 12, 15).timestamp()
     assert dedup_key(_proposal("我在12月8日参加了周会")) == dedup_key(
         _proposal("我在十二月八号参加了周会", 1)
     )
@@ -430,8 +906,8 @@ def test_event_date_and_narration_time_are_distinct_during_reprocessing():
 
 
 def test_plans_keep_their_outcome_and_only_close_a_matching_commitment():
-    assert not collectible("我没打算下周去武汉")
-    assert not collectible("我没有计划去杭州")
+    assert not local_extract([Message(1, "我没打算下周去武汉", AT)])
+    assert not local_extract([Message(2, "我没有计划去杭州", AT)])
     pending = _proposal("我计划明天完成课程表")
     completed = _proposal("我已经完成了课程表", 2)
     unconfirmed = _proposal("我还没完成课程表", 1)
@@ -444,3 +920,137 @@ def test_plans_keep_their_outcome_and_only_close_a_matching_commitment():
     assert decide(pending, _stored(completed)) == "historic"
     assert decide(cancelled, _stored(pending)) == "related"
     assert decide(cancelled, _stored(_proposal("我打算去南京"))) == "supersede"
+
+
+async def test_preserve_message_clocks_and_compress_only_supported_role_text():
+    before = datetime.fromisoformat("2026-12-18T23:59:59+08:00").timestamp()
+    after = before + 3
+    zone = "Asia/Shanghai"
+    messages = [
+        Message(71, "明天下午三点半，我去拿上次的报告", before, key="ref", zone=zone),
+        Message(
+            72,
+            "好的，今天下午两点我会提醒你去拿报告",
+            after,
+            "assistant",
+            "ref",
+            zone=zone,
+        ),
+    ]
+    base = {"confidence": 0.95, "importance": 0.5}
+    item = {
+        **base,
+        "kind": "plan",
+        "part": 2,
+        "evidence": [1],
+        "note": "去拿上次报告",
+        "plan_status": "pending",
+    }
+    response = [item]
+    prompts = []
+
+    async def model(prompt):
+        prompts.append(prompt)
+        return json.dumps({"facts": response})
+
+    [single] = await extract(messages, {}, model)
+    assert single.text == "明天下午三点半，去拿上次报告"
+    assert (
+        single.event_at
+        == datetime.fromisoformat("2026-12-19T15:30:00+08:00").timestamp()
+    )
+    assert single.valid_from == before
+    [row1, row2] = json.loads(prompts[0].splitlines()[-1])
+    assert (row1["weekday"], row1["date"]) == ("星期五", "2026-12-18T23:59:59+08:00")
+    assert (row2["weekday"], row2["date"], row2["reply_to"]) == (
+        "星期六",
+        "2026-12-19T00:00:02+08:00",
+        1,
+    )
+    response[:] = [
+        {
+            **base,
+            "kind": "summary",
+            "evidence": [1, 2],
+            "note": "明天下午三点半去拿报告",
+            "reply": "今天下午两点会提醒你拿报告",
+        }
+    ]
+    [dialogue] = await extract(messages, {}, model)
+    assert dialogue.subject == "dialogue" and dialogue.evidence_ids == (71, 72)
+    assert dialogue.event_at == single.event_at
+    assert dialogue.valid_from == after
+    assert all(m.text not in dialogue.text for m in messages)
+    response[0]["note"] = "今天下午两点会提醒你拿报告"
+    stats = ExtractionStats()
+    [mine] = await extract(messages, {}, model, stats=stats)
+    assert stats.summary_rejected and stats.selected == 1
+    assert mine.subject == "assistant" and mine.evidence_ids == (72,)
+    assert (
+        mine.event_at == datetime.fromisoformat("2026-12-19T14:00:00+08:00").timestamp()
+    )
+    # Both halves now borrow the other speaker's statement.
+    response[0]["reply"] = "明天下午三点半去拿报告"
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, {}, model)
+    assert len(prompts) == 4 and len({p.rsplit("\n", 1)[0] for p in prompts}) == 1
+
+
+async def test_grouped_reply_needs_a_unique_authenticated_link_and_its_own_words():
+    """An omitted reply ID cannot erase a valid user summary or attach an unrelated answer."""
+    source = [
+        Message(21, "我做的书封面有点翘", AT, key="book"),
+        Message(22, "换了白胶重新贴好了", AT + 2, key="glue"),
+        Message(23, "最好明天等白胶干透再拿起来", AT + 4, "assistant", "glue"),
+        Message(24, "我先去整理相机", AT + 6, "assistant", "camera"),
+    ]
+    entry = {
+        "kind": "summary",
+        "evidence": [1, 2],
+        "note": "书封面翘，换白胶重贴",
+        "reply": "明天等白胶干透再拿",
+        "importance": 0.5,
+        "confidence": 0.92,
+    }
+
+    async def model(_):
+        return json.dumps({"facts": [entry]})
+
+    [both] = await extract(source, {}, model)
+    assert both.evidence_ids == (21, 22, 23) and both.subject == "dialogue"
+    for tail in (
+        source[3:],
+        [*source[2:], Message(25, "我下午要去散步了", AT + 7, "assistant", "book")],
+    ):
+        [just_user] = await extract(source[:2] + tail, {}, model)
+        assert just_user.evidence_ids == (21, 22) and just_user.text == entry["note"]
+    entry["reply"] = "我去整理相机"
+    [unrelated] = await extract(source, {}, model)
+    assert unrelated.evidence_ids == (21, 22) and unrelated.text == entry["note"]
+
+
+async def test_invalid_or_copied_notes_never_fall_back_to_a_transcript():
+    one = Message(11, "昨天并没有去苏州出差", AT)
+    two = Message(12, "我改在家里开会了", AT + 1)
+    base = {"kind": "episode", "evidence": 1, "importance": 0.5, "confidence": 0.95}
+
+    async def decide_note(_):
+        return json.dumps({"facts": [_item]})
+
+    for _item in (
+        base,
+        dict(base, note=one.text + "。"),
+        dict(base, note="昨天去苏州出差"),
+        dict(base, note="昨天并没有去南京出差"),
+        dict(base, note="昨天并没有去苏州出差18次"),
+        dict(base, note="并没有去苏州出差", time="后天"),
+        dict(base, kind="summary", evidence=[1, 2], note=one.text + "；" + two.text),
+    ):
+        with pytest.raises(ReviewUnavailable):
+            await extract([one, two], {}, decide_note)
+    _item = dict(
+        base, kind="summary", evidence=[1, 2], note="昨天并没有去苏州，改在家开会"
+    )
+    [draft] = await extract([one, two], {}, decide_note)
+    assert draft.text == _item["note"] and draft.evidence_ids == (11, 12)
+    assert draft.event_at == event_time("昨天", AT)

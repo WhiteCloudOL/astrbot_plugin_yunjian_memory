@@ -4,21 +4,34 @@ import math
 import sqlite3
 import time
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from ..access import IDENTITY, Access
 from ..providers import TASKS
+from ..recall.text import estimate_info
 from ..records import Config, Row, present
 from ..write import KINDS
 from . import forms as f
 
 
-def jobs(conn: sqlite3.Connection) -> list[Row]:
+def jobs(conn: sqlite3.Connection, *, include_failures: bool = False) -> list[Row]:
     """Read a bounded task history with safe failure categories."""
     return [
         dict(r)
         for r in conn.execute(
-            "SELECT id,kind,state,created_at,updated_at,error,attempts FROM jobs ORDER BY id DESC LIMIT 24"
+            "SELECT id,kind,state,created_at,updated_at,error,attempts,"
+            "r.total,r.processed,r.submitted,r.selected,r.filtered,r.invalid,r.added,r.revised,r.merged,r.summaries,"
+            "r.limited,r.first_at,r.last_at,"
+            "CASE WHEN jobs.kind='summarize' THEN (SELECT count(*) FROM evidence e LEFT JOIN jobs w "
+            "ON e.job_id=w.id WHERE e.summary_id=jobs.id AND (w.state IS NULL OR w.state!='failed')) END AS remaining,"
+            "CASE WHEN jobs.kind='summarize' THEN (SELECT count(*) FROM evidence e JOIN jobs w "
+            "ON e.job_id=w.id WHERE e.summary_id=jobs.id AND w.state='failed') END AS failed "
+            "FROM jobs LEFT JOIN job_reports r ON jobs.id=r.job_id "
+            "WHERE id IN (SELECT id FROM jobs ORDER BY id DESC LIMIT 24) "
+            "OR id=(SELECT max(id) FROM jobs WHERE kind='summarize') "
+            "OR id IN (SELECT id FROM jobs WHERE state='failed' ORDER BY updated_at DESC,id DESC LIMIT ?) "
+            "ORDER BY state='failed' DESC, id DESC",
+            (128 if include_failures else 0,),
         )
     ]
 
@@ -35,7 +48,7 @@ def storage(conn: sqlite3.Connection) -> Row:
     return {"db_bytes": size, "queue": waiting}
 
 
-def diagnostics(conn: sqlite3.Connection) -> Row:
+def diagnostics(conn: sqlite3.Connection, config: Config) -> Row:
     """Expose the latest integrity result without running a scan on every visit."""
     check = conn.execute(
         "SELECT value FROM maintenance WHERE key='integrity'"
@@ -45,13 +58,57 @@ def diagnostics(conn: sqlite3.Connection) -> Row:
         "SELECT count(*) FROM jobs WHERE state='failed'"
     ).fetchone()[0]
     warnings = (
-        [f"有 {failures} 个失败任务，检查模型和磁盘空间后可重试。"] if failures else []
+        [f"有 {failures} 个失败任务，检查模型和磁盘空间后可重试"] if failures else []
     )
     if check and info != "ok":
         warnings.append(info)
+    counts = dict(
+        conn.execute(
+            "SELECT coalesce(j.state,'open'),count(*) FROM evidence e LEFT JOIN jobs j "
+            "ON j.id=e.job_id WHERE e.processed=0 GROUP BY coalesce(j.state,'open')"
+        )
+    )
+    active = sum(counts.get(k, 0) for k in ("open", "pending", "running"))
+    if active >= config["queue_limit"]:
+        warnings.append("提取队列已满，新消息暂时无法采集")
+    quota = conn.execute(
+        "SELECT calls FROM quotas WHERE day=?", (date.today().isoformat(),)
+    ).fetchone()
+    exhausted = bool(
+        config["daily_calls"] and quota and quota[0] >= config["daily_calls"]
+    )
+    if exhausted:
+        warnings.append("今日模型请求配额已用完，待处理窗口将在配额恢复后继续")
     return {
         **storage(conn),
-        "jobs": jobs(conn),
+        "jobs": jobs(conn, include_failures=True),
+        "counter": estimate_info(),
+        "failure_counts": [
+            dict(row)
+            for row in conn.execute(
+                "SELECT category,total,last_at FROM failure_counts ORDER BY last_at DESC"
+            )
+        ],
+        "pending_evidence": sum(counts.values()),
+        "window_counts": {
+            **{k: counts.get(k, 0) for k in ("open", "pending", "running", "failed")},
+            "active": active,
+            "messages": min(config["batch_messages"], config["queue_limit"]),
+            "chars": config["batch_chars"],
+            "max_writes": config["extract_limit"],
+            "windows": [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT count(*) AS size,sum(length(e.text)) AS chars,min(e.at) AS first_at,"
+                    "max(e.at) AS last_at,b.ready_at FROM buffers b JOIN evidence e ON e.thread=b.thread "
+                    "WHERE e.processed=0 AND e.job_id IS NULL AND e.summary_id IS NULL "
+                    "GROUP BY b.thread ORDER BY b.ready_at,b.thread LIMIT 8"
+                )
+            ],
+            "limit": config["queue_limit"],
+            "quota_exhausted": exhausted,
+            "paused": not config["auto_capture"] or not config["use_llm"],
+        },
         "schema_version": conn.execute("PRAGMA user_version").fetchone()[0],
         "integrity": info,
         "warnings": warnings,
@@ -133,7 +190,7 @@ def overview(conn: sqlite3.Connection, access: Access, config: Config) -> Row:
     ]
     latest = days[today.date().isoformat()]
     return {
-        **diagnostics(conn),
+        **diagnostics(conn, config),
         **{k: hist.get(k, 0) for k in ("active", "fading", "dormant", "archived")},
         "total": sum(hist.values()),
         "people": count,
@@ -144,6 +201,17 @@ def overview(conn: sqlite3.Connection, access: Access, config: Config) -> Row:
         "cache_rate": perf[2] / perf[3] if perf[3] else None,
         "recent": recent,
         "identities": identities,
+        # The authenticated overview may label the open windows in the
+        # same read snapshot. Do not send identifiers to diagnostics.
+        "default_scope": config["default_scope"],
+        "window_sources": [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT {','.join('e.' + key for key in IDENTITY)} FROM buffers b "
+                "JOIN evidence e ON e.thread=b.thread WHERE e.processed=0 AND e.job_id IS NULL "
+                "AND e.summary_id IS NULL GROUP BY b.thread ORDER BY b.ready_at,b.thread LIMIT 8"
+            )
+        ],
         "personas": personas,
         "trend": [{"day": day, **n} for day, n in days.items()],
     }
@@ -216,8 +284,9 @@ def lifecycle(
 
 def usage(conn: sqlite3.Connection, data: f.Usage) -> Row:
     """Separate observed provider usage from local estimates and unavailable counters."""
-    args = []
-    where = ["1"]
+    # Exclude legacy whole-chat telemetry from every aggregate.
+    args: list = list(TASKS)
+    where = ["task IN (" + ",".join("?" for _ in TASKS) + ")"]
     for name in ("persona_id", "task", "model"):
         if value := getattr(data, name):
             where.append(f"{name}=?")
@@ -238,12 +307,31 @@ def usage(conn: sqlite3.Connection, data: f.Usage) -> Row:
     formula = ",".join(sums)
     raw = dict(
         conn.execute(
-            f"SELECT {formula},sum(cache_read) cache_read,sum(cache_miss) cache_miss,"
+            f"SELECT {formula},sum(cache_read) cache_read,sum(cache_miss) cache_miss,sum(cache_write) cache_write,"
             "sum(cache_hits) hits,sum(cache_checks) checks,coalesce(sum(1-success),0) failures,"
             f"coalesce(sum(degraded),0) degraded,coalesce(sum(calls),0) calls FROM usage WHERE {clause}",
             args,
         ).fetchone()
     )
+    sources = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT task,sum(input) input,sum(output) output,sum(cache_read) cache_read,"
+            "sum(cache_miss) cache_miss,sum(cache_write) cache_write,count(cache_read) reported,"
+            "count(*) samples FROM usage "
+            f"WHERE {clause} AND task IN ('extract','deep') GROUP BY task ORDER BY task",
+            args,
+        )
+    ]
+    for row in [raw, *sources]:
+        measured = (row["cache_read"] or 0) + (row["cache_miss"] or 0)
+        row["provider_cache_rate"] = (
+            row["cache_read"] / measured
+            if measured
+            and row["cache_read"] is not None
+            and row["cache_miss"] is not None
+            else None
+        )
     trend = [
         dict(r)
         for r in conn.execute(
@@ -262,12 +350,14 @@ def usage(conn: sqlite3.Connection, data: f.Usage) -> Row:
     models = [
         r[0]
         for r in conn.execute(
-            "SELECT DISTINCT model FROM usage WHERE model<>'' LIMIT 100"
+            "SELECT DISTINCT model FROM usage WHERE task IN ('extract','deep','embedding','rerank') AND model<>'' ORDER BY model LIMIT 100"
         )
     ]
     return {
         **raw,
         **storage(conn),
+        "sources": sources,
+        "estimate_source": estimate_info()["source"],
         "cache_rate": raw["hits"] / raw["checks"] if raw["checks"] else None,
         **{
             f"p{p}": latencies[math.ceil(len(latencies) * p / 100) - 1]

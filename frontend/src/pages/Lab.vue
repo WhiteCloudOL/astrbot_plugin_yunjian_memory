@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+import { choices } from '../choices'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   CircleAlert,
@@ -14,7 +16,15 @@ import {
 } from '@lucide/vue'
 import { explain, post } from '../api'
 import { bounds, compact, duration, identityOf, memoryOwner, numberText, stamp } from '../format'
-import { emptyIdentity, modes, types, type LabInput, type LabResult, type Mode } from '../types'
+import {
+  speakerLabels,
+  emptyIdentity,
+  modes,
+  types,
+  type LabInput,
+  type LabResult,
+  type Mode,
+} from '../types'
 import { changed, confirmAction, notify, overview, showMemory } from '../workspace'
 import IdentityFields from '../components/IdentityFields.vue'
 import ModelWait from '../components/ModelWait.vue'
@@ -52,7 +62,7 @@ onBeforeUnmount(() => {
 function stopWaiting() {
   generation++
   running.value = false
-  notify('已停止等待，后续对照请求不会发出。已发出的请求仍可能计费。')
+  notify('已停止等待，后续对照请求不会发出。已发出的请求仍可能计费')
 }
 async function run() {
   if (running.value) return
@@ -60,14 +70,14 @@ async function run() {
   error.value = ''
   try {
     const text = message.value.trim()
-    if (!text) throw new Error('请输入一条待检验的消息。')
+    if (!text) throw new Error('请输入一条待检验的消息')
     const dates = bounds(start.value, end.value)
-    if (compare.value && alternate.value === mode.value) throw new Error('请选择两种不同的策略。')
+    if (compare.value && alternate.value === mode.value) throw new Error('请选择两种不同的策略')
     if (
       costly.value &&
       !(await confirmAction(
         '允许实验调用模型？',
-        '当前实验可调用 AstrBot 已配置的向量、重排序或深度回忆模型，可能产生费用。对比实验将分别运行两种策略。',
+        '当前实验可调用 AstrBot 已配置的向量、重排序或深度回忆模型，可能产生费用。对比实验将分别运行两种策略',
         '允许运行',
       ))
     )
@@ -77,7 +87,7 @@ async function run() {
       .map((line) => line.trim())
       .filter(Boolean)
       .slice(-4)
-    if (context.some((line) => [...line].length > 256)) throw new Error('最近消息每行最多 256 字。')
+    if (context.some((line) => [...line].length > 256)) throw new Error('最近消息每行最多 256 字')
     const options = modesToTest.value.map((m) => ({
       text,
       identity: identityOf(identity.value),
@@ -109,7 +119,7 @@ async function run() {
     <header class="page-head">
       <div>
         <h1>召回实验室</h1>
-        <p>复现一轮消息，查看哪些线索被采用、哪些被过滤。</p>
+        <p>复现一轮消息，查看哪些线索被采用、哪些被过滤</p>
       </div>
       <span class="badge green"><ShieldCheck />只读 · 不强化记忆</span>
     </header>
@@ -128,11 +138,7 @@ async function run() {
           <IdentityFields v-model="identity" />
           <hr class="divider" />
           <div class="field-grid">
-            <label class="field"
-              >检索策略<select v-model="mode">
-                <option v-for="(label, k) in modes" :key="k" :value="k">{{ label }}</option>
-              </select></label
-            >
+            <label class="field">检索策略<Choice v-model="mode" :options="modes" /></label>
             <label class="field"
               >Token 预算<input type="number" v-model.number="budget" min="0" max="8000" step="1" required
             /></label>
@@ -144,12 +150,10 @@ async function run() {
             >
           </div>
           <label v-if="compare" class="field"
-            >对照策略<select v-model="alternate">
-              <option v-for="(label, k) in modes" :key="k" :value="k" :disabled="mode === k">
-                {{ label }}
-              </option>
-            </select></label
-          >
+            >对照策略<Choice
+              v-model="alternate"
+              :options="choices(modes).map((item) => ({ ...item, disabled: item.value === mode }))"
+          /></label>
           <details class="fold">
             <summary>时间范围与近期对话</summary>
             <div class="stack">
@@ -162,7 +166,7 @@ async function run() {
                   v-model="recent"
                   rows="3"
                   maxlength="2000"
-                  placeholder="仅用于补充短句和指代，取最后四条。"
+                  placeholder="仅用于补充短句和指代，取最后四条"
                 />
               </label>
             </div>
@@ -170,9 +174,9 @@ async function run() {
         </fieldset>
         <p v-if="costly" class="notice warning">
           <CircleAlert />关键词模式只在本地检索。其他策略可能调用付费模型，每次调用默认等待 60
-          秒，独立于本地检索预算。多次调用可能需要更久。
+          秒，独立于本地检索预算。多次调用可能需要更久
         </p>
-        <p v-else class="hint">仅使用本地检索。实验不会写入聊天历史或改变正常召回统计。</p>
+        <p v-else class="hint">仅使用本地检索。实验不会写入聊天历史或改变正常召回统计</p>
         <p class="notice danger" v-if="error" role="alert">{{ error }}</p>
         <ModelWait v-if="running && costly" @stop="stopWaiting" />
         <button v-else type="submit" class="btn primary" :disabled="running">
@@ -190,7 +194,7 @@ async function run() {
           <template v-else>
             <span class="icon-tile"><FlaskConical /></span>
             <h2>用真实问题检验召回</h2>
-            <p>选择会话身份，输入一条消息。可以从这些例句开始。</p>
+            <p>选择会话身份，输入一条消息。可以从这些例句开始</p>
             <div class="examples stack tight">
               <button v-for="eg in examples" :key="eg" type="button" @click="message = eg">{{ eg }}</button>
             </div>
@@ -250,7 +254,7 @@ async function run() {
             <div class="stack tight">
               <h3>注入预览</h3>
               <pre v-if="results.text" class="inset">{{ results.text }}</pre>
-              <p v-else class="inset muted">本次没有注入任何记忆。</p>
+              <p v-else class="inset muted">本次没有注入任何记忆</p>
             </div>
             <div class="stack tight" v-if="results.selected.length">
               <h3>最终采用</h3>
@@ -262,7 +266,12 @@ async function run() {
                 :disabled="m.id <= 0"
                 @click="showMemory(m.id)"
               >
-                <span>{{ compact(m.text, 130) }}</span><small class="success">{{ m.reason }}</small>
+                <span
+                  ><span class="badge" v-if="m.subject && speakerLabels[m.subject]">{{
+                    speakerLabels[m.subject]
+                  }}</span>
+                  {{ compact(m.text, 130) }}</span
+                ><small class="success">{{ m.reason }}</small>
               </button>
             </div>
           </section>
@@ -272,7 +281,7 @@ async function run() {
             <div v-if="results.keywords.length" class="row wrap tight">
               <span class="badge indigo" v-for="k in results.keywords" :key="k">{{ compact(k, 30) }}</span>
             </div>
-            <p v-if="!Object.keys(results.paths).length" class="hint">本次没有执行检索路径。</p>
+            <p v-if="!Object.keys(results.paths).length" class="hint">本次没有执行检索路径</p>
             <details v-for="(list, label) in results.paths" :key="label" class="fold">
               <summary>
                 {{ label }} <small>{{ list.length }} 条</small>
@@ -281,12 +290,12 @@ async function run() {
                 <span class="muted">{{ i + 1 }}</span><span class="grow">{{ compact(item.text, 140) }}</span
                 ><b>{{ numberText(item.score, 4) }}</b>
               </div>
-              <p v-if="!list.length" class="hint">没有找到符合条件的记忆。</p>
+              <p v-if="!list.length" class="hint">没有找到符合条件的记忆</p>
             </details>
           </section>
           <section class="panel stack">
             <h2>融合排序与取舍</h2>
-            <p v-if="!results.candidates.length" class="hint">没有候选项。</p>
+            <p v-if="!results.candidates.length" class="hint">没有候选项</p>
             <details v-for="(c, i) in results.candidates" :key="c.id" class="fold">
               <summary>
                 {{ i + 1 }}. {{ compact(c.text, 70) }}
@@ -295,7 +304,12 @@ async function run() {
                 }}</span>
               </summary>
               <div class="stack tight">
-                <p>{{ c.text }}</p>
+                <p>
+                  <span class="badge" v-if="c.subject && speakerLabels[c.subject]">{{
+                    speakerLabels[c.subject]
+                  }}</span>
+                  {{ c.text }}
+                </p>
                 <p :class="selected.has(c.id) ? 'success' : 'warning'">{{ c.reason }}</p>
                 <dl class="kv">
                   <dt>类型 / 时间</dt>

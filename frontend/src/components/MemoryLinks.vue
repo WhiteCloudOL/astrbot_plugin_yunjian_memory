@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import QQBadge from './QQBadge.vue'
+import { isQQ } from '../qq'
 import { ChevronRight, Pin } from '@lucide/vue'
 import { memoryOwner, stamp } from '../format'
-import { states, types, type Memory } from '../types'
+import { speakerLabels, states, types, type Memory } from '../types'
 import { showMemory } from '../workspace'
 import KindIcon from './KindIcon.vue'
 defineProps<{
@@ -26,8 +28,12 @@ defineProps<{
         <span class="clamp" :title="item.text">{{ item.text }}</span>
         <small class="row muted tight">
           <Pin v-if="item.pinned" class="accent" aria-label="已固定" />
+          <span v-if="speakerLabels[item.subject]" class="accent">{{ speakerLabels[item.subject] }}</span>
           <span>{{ types[item.kind] || item.kind }}</span>
-          <span v-if="owner" class="ellipsis">{{ memoryOwner(item) }}</span>
+          <template v-if="owner && isQQ(item)"
+            ><QQBadge :identity="item" :size="16" /><span class="ellipsis">{{ item.persona_id }}</span
+            ><QQBadge v-if="item.group_id" :identity="item" group :size="16" /></template
+          ><span v-else-if="owner" class="ellipsis">{{ memoryOwner(item) }}</span>
           <time class="soft" v-if="deadline && item.deadline"
             >预计 {{ stamp(item.deadline, 'date') }} 归档</time
           ><time v-else class="soft">{{ stamp(item[time || 'updated_at'], 'short') }}</time>

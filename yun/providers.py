@@ -4,7 +4,8 @@ import asyncio
 import copy
 import math
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import date
 from functools import partial
@@ -19,8 +20,9 @@ from .db import Database
 from .recall.text import count_tokens
 from .records import Config, insert, require_room
 
+foreground = ContextVar("yunjian_foreground", default=False)
 active_model: ContextVar[str] = ContextVar("yunjian_chat_model", default="")
-TASKS = ("recall", "extract", "embedding", "rerank", "deep", "chat", "tool")
+TASKS = ("recall", "extract", "embedding", "rerank", "deep", "tool")
 _TYPES = {
     "llm": "get_all_providers",
     "embedding": "get_all_embedding_providers",
@@ -29,34 +31,76 @@ _TYPES = {
 
 
 def token_report(response: Any) -> dict[str, int]:
-    """Read only numeric host usage. An absent cache breakdown stays unavailable."""
-    usage = getattr(response, "usage", None)
-    if not usage:
-        return {}
-    other = getattr(usage, "input_other", None)
-    cached = getattr(usage, "input_cached", None)
-    output = getattr(usage, "output", None)
+    """Prefer normalized AstrBot usage and preserve only verified cache counts.
+
+    A default zero on TokenUsage also occurs when an adapter has no cache
+    statistics. Only an explicit provider field proves a reported zero.
+    """
+
+    def field(obj: Any, key: str) -> Any:
+        return obj.get(key) if isinstance(obj, Mapping) else getattr(obj, key, None)
+
+    def count(obj: Any, key: str) -> int | None:
+        value = field(obj, key)
+        return value if type(value) is int and 0 <= value <= 2**40 else None
+
+    usage = field(response, "usage")
+    raw = field(response, "raw_completion")
+    vendor = field(raw, "usage") or field(raw, "usage_metadata") or usage
+    other = count(usage, "input_other")
+    cached = count(usage, "input_cached")
+    output = count(usage, "output")
+    read = next(
+        (
+            n
+            for n in (
+                count(field(vendor, "prompt_tokens_details"), "cached_tokens"),
+                count(field(vendor, "input_tokens_details"), "cached_tokens"),
+                count(vendor, "prompt_cache_hit_tokens"),
+                count(vendor, "cache_read_input_tokens"),
+                count(vendor, "cached_content_token_count"),
+            )
+            if n is not None
+        ),
+        None,
+    )
+    written = count(vendor, "cache_creation_input_tokens")
     if (
-        type(other) is not int
-        or type(cached) is not int
-        or type(output) is not int
-        or min(other, cached, output) < 0
+        other is not None
+        and cached is not None
+        and output is not None
+        and other + cached + output > 0
     ):
+        total = other + cached
+        if cached:
+            read = cached
+    else:
+        total = count(vendor, "prompt_tokens")
+        output = count(vendor, "completion_tokens")
+        if total is None:
+            total = count(vendor, "input_tokens")
+            output = count(vendor, "output_tokens")
+            if total is not None and (
+                written is not None
+                or count(vendor, "cache_read_input_tokens") is not None
+            ):
+                total += (read or 0) + (written or 0)
+    if total is None or output is None or total + output == 0:
         return {}
-    report = {"input": int(other) + int(cached), "output": int(output)}
-    provider_usage = getattr(getattr(response, "raw_completion", None), "usage", None)
-    details = getattr(provider_usage, "prompt_tokens_details", None)
-    if (
-        cached
-        or getattr(details, "cached_tokens", None) is not None
-        or getattr(provider_usage, "cache_read_input_tokens", None) is not None
-    ):
-        report.update(cache_read=int(cached), cache_miss=int(other))
+    report = {"input": total, "output": output}
+    if read is not None and read <= total:
+        report.update(cache_read=read, cache_miss=total - read)
+    if written is not None and written <= total - (read or 0):
+        report["cache_write"] = written
     return report
 
 
 class ProviderBackoff(RuntimeError):
-    """A recent 429 suspended this instance before quota or network use."""
+    """An upstream cooldown or exhausted quota prevented dispatch."""
+
+    def __init__(self, message: str, delay: float = 5.0) -> None:
+        super().__init__(message)
+        self.delay = delay
 
 
 class Providers:
@@ -66,14 +110,27 @@ class Providers:
         self.context, self.db, self.config = context, db, config
         self.activity = ActivityLog(config["activity_log"])
         self._call_number = 0
-        self._slots = asyncio.Semaphore(config["model_concurrency"])
+        self._capacity = config["model_concurrency"]
+        self._slots = asyncio.Condition()
+        self._extract_start = asyncio.Lock()
+        self._last_extraction: float | None = None
+        self._running = self._background = self._waiting = 0
+        self._counts: asyncio.Queue[
+            tuple[dict[str, Any], list[tuple[str, float, int, int]]]
+        ] = asyncio.Queue(256)
         self._warned: dict[str, float] = {}
         self._retry_at: dict[str, float] = {}
         self.closed = False
 
     def _instances(self, kind: str) -> list[tuple[str, str, Any]]:
         result = []
-        for item in getattr(self.context, _TYPES[kind])():
+        getter = getattr(self.context, _TYPES[kind], None)
+        # AstrBot 4.30.0 has the registry but no Context accessor for rerankers.
+        if kind == "rerank" and not getter:
+            instances = self.context.provider_manager.rerank_provider_insts
+        else:
+            instances = getter() if getter else ()
+        for item in instances:
             try:
                 meta = item.meta()
                 raw = getattr(item, "provider_config", {})
@@ -147,11 +204,98 @@ class Providers:
         """Identify the selected document scoring model."""
         return self._fingerprint("rerank")
 
+    @asynccontextmanager
+    async def _lease(self) -> AsyncIterator[None]:
+        # A multi-slot host keeps one slot for chat. With a single slot,
+        # interactive waiters have priority as soon as the active call exits.
+        front = foreground.get()
+        async with self._slots:
+
+            def available() -> bool:
+                return self._running < self._capacity and (
+                    front
+                    or (
+                        not self._waiting
+                        and self._background < max(1, self._capacity - 1)
+                    )
+                )
+
+            if front and not available():
+                self.activity.mark("online_wait")
+            self._waiting += int(front)
+            try:
+                await self._slots.wait_for(available)
+            finally:
+                self._waiting -= int(front)
+                self._slots.notify_all()
+            self._running += 1
+            self._background += int(not front)
+        try:
+            yield
+        finally:
+            async with self._slots:
+                self._running -= 1
+                self._background -= int(not front)
+                self._slots.notify_all()
+
+    def defer(
+        self,
+        task: str,
+        persona_id: str,
+        model: str = "",
+        *,
+        recalled: list[tuple[str, float, int, int]] | None = None,
+        **values: Any,
+    ) -> None:
+        """Offer read-only metrics to a bounded writer without delaying injection."""
+        if self.closed or task not in TASKS:
+            return
+        if self._counts.full():
+            self.activity.mark("stats_full")
+            return
+        self._counts.put_nowait(
+            (
+                {
+                    "at": time.time(),
+                    "task": task,
+                    "persona_id": persona_id,
+                    "model": model[:256],
+                    **values,
+                },
+                recalled or [],
+            )
+        )
+
+    async def accounting(self) -> None:
+        """Commit short batches of numeric usage and authorized recall metadata."""
+        while True:
+            batch = [await self._counts.get()]
+            while len(batch) < 32 and not self._counts.empty():
+                batch.append(self._counts.get_nowait())
+
+            def flush(conn: Any, items=batch) -> None:
+                require_room(conn, self.config)
+                for row, selected in items:
+                    insert(conn, "usage", row)
+                    if selected:
+                        conn.executemany(
+                            "UPDATE memories SET reason=?,recalled_at=? WHERE id=? AND revision=?",
+                            selected,
+                        )
+
+            try:
+                await self.db.write(flush, changed=False)
+            except Exception as exc:
+                self.warn("accounting", exc)
+            finally:
+                for _ in batch:
+                    self._counts.task_done()
+
     async def record(
         self, task: str, persona_id: str, model: str = "", **values: Any
     ) -> None:
         """Persist only aggregate counts and timings. No prompt is stored."""
-        if self.closed:
+        if self.closed or task not in TASKS:
             return
         try:
 
@@ -190,10 +334,11 @@ class Providers:
         *,
         lab: bool,
         provider_id: str,
+        authorized: Callable[[], Awaitable[bool]] | None = None,
     ) -> Any:
         def reserve(conn: Any) -> bool:
             limit = self.config["daily_calls"]
-            return (
+            accepted = (
                 conn.execute(
                     "INSERT INTO quotas VALUES (?,1) ON CONFLICT(day) DO UPDATE "
                     "SET calls=calls+1 WHERE ?=0 OR calls<?",
@@ -202,18 +347,64 @@ class Providers:
                 == 1
             )
 
-        timeout = self.config["model_timeout"]
-        async with asyncio.timeout(timeout) as deadline, self._slots:
-            if time.monotonic() < self._retry_at.get(provider_id, 0):
-                self.activity.debug("model skipped task=%s reason=backoff", task)
-                raise ProviderBackoff("Provider temporarily rate-limited")
-            if self.closed or not await self.db.write(reserve, changed=False):
-                self.activity.debug(
-                    "model skipped task=%s reason=%s",
-                    task,
-                    "closed" if self.closed else "quota",
+            if accepted and task == "extract":
+                conn.execute(
+                    "INSERT OR REPLACE INTO maintenance VALUES ('last_extract_start',?)",
+                    (str(time.time()),),
                 )
-                raise RuntimeError("Model quota exhausted or provider suspended")
+            return accepted
+
+        timeout = self.config["model_timeout"]
+        extraction = task == "extract"
+        async with (
+            asyncio.timeout(None if extraction else timeout) as deadline,
+            AsyncExitStack() as slots,
+        ):
+            # Pace real starts, not enqueue times. Release the gate before awaiting
+            # the response, and never occupy a chat slot while waiting for it.
+            async with self._extract_start if extraction else nullcontext():
+                if extraction:
+                    interval = self.config["extract_interval_ms"] / 1000
+                    if self._last_extraction is None:
+                        previous = await self.db.read(
+                            lambda c: c.execute(
+                                "SELECT value FROM maintenance WHERE key='last_extract_start'"
+                            ).fetchone()
+                        )
+                        age = (
+                            max(0.0, time.time() - float(previous[0]))
+                            if previous
+                            else interval
+                        )
+                        self._last_extraction = time.perf_counter() - age
+                    # On Windows an event-loop timer can fire one clock tick
+                    # early. Verify the elapsed time under the start lock.
+                    due = self._last_extraction + interval
+                    while (delay := due - time.perf_counter()) > 0:
+                        if self.closed:
+                            raise RuntimeError("Extraction stopped")
+                        await asyncio.sleep(delay)
+                await slots.enter_async_context(self._lease())
+                if time.monotonic() < self._retry_at.get(provider_id, 0):
+                    self.activity.debug("model skipped task=%s reason=backoff", task)
+                    raise ProviderBackoff(
+                        "Provider temporarily rate-limited",
+                        self._retry_at[provider_id] - time.monotonic(),
+                    )
+                if authorized is not None and not await authorized():
+                    raise PermissionError("Source lease revoked before dispatch")
+                if self.closed or not await self.db.write(reserve, changed=False):
+                    self.activity.debug(
+                        "model skipped task=%s reason=%s",
+                        task,
+                        "closed" if self.closed else "quota",
+                    )
+                    if extraction and not self.closed:
+                        raise ProviderBackoff("Daily quota exhausted")
+                    raise RuntimeError("Model quota exhausted or provider suspended")
+                if extraction:
+                    self._last_extraction = time.perf_counter()
+                    deadline.reschedule(asyncio.get_running_loop().time() + timeout)
             self._call_number += 1
             number = self._call_number
             self.activity.debug(
@@ -225,7 +416,7 @@ class Providers:
                 "true" if lab else "false",
             )
             start = time.perf_counter()
-            report: dict[str, int] = {"estimated_input": predicted}
+            report: dict[str, Any] = {"estimated_input": predicted}
             outcome = "error"
             try:
                 response = await run()
@@ -281,7 +472,18 @@ class Providers:
                     outcome,
                     elapsed,
                 )
-                if not lab:
+                if not lab and foreground.get():
+                    self.defer(
+                        task,
+                        persona_id,
+                        model,
+                        **report,
+                        success=int(outcome == "ok"),
+                        degraded=int(outcome != "ok"),
+                        calls=1,
+                        elapsed_ms=elapsed,
+                    )
+                elif not lab:
                     await self.record(
                         task,
                         persona_id,
@@ -301,6 +503,7 @@ class Providers:
         provider: str = "",
         task: str = "extract",
         lab: bool = False,
+        authorized: Callable[[], Awaitable[bool]] | None = None,
     ) -> str:
         """Request a bounded JSON response without a chat session, tools or history."""
         pid = (
@@ -318,7 +521,11 @@ class Providers:
             )
             raise RuntimeError("No extraction model available")
         model, llm = found
-        output_limit = 768 if task == "deep" else 2048
+        output_limit = (
+            768
+            if task == "deep"
+            else min(8192, max(2048, self.config["extract_limit"] * 256))
+        )
         # The native OpenAI adapter reads generation options from its instance
         # config. Keep per-call limits isolated from the shared chat provider.
         raw = getattr(llm, "provider_config", {})
@@ -341,7 +548,7 @@ class Providers:
             ):
                 extra[field] = output_limit
             llm.provider_config = {**raw, "custom_extra_body": extra}
-        if count_tokens(prompt) > (24000 if task == "deep" else 48000):
+        if len(prompt.encode("utf-8")) > (24000 if task == "deep" else 65536):
             raise ValueError("Extraction prompt too large")
         return await self._call(
             task,
@@ -356,6 +563,7 @@ class Providers:
             ),
             lab=lab,
             provider_id=pid,
+            authorized=authorized,
         )
 
     async def deep(self, prompt: str, *, persona_id: str, lab: bool = False) -> str:

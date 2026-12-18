@@ -3,7 +3,7 @@
 import asyncio
 import sqlite3
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -13,8 +13,8 @@ from yun.backup import Backups
 from yun.config import DEFAULTS
 from yun.db import Database
 from yun.maintenance import inspect_storage
-from yun.records import checked, erase, remember, rescope, source
-from yun.schema import BASE
+from yun.records import checked, erase, insert, remember, rescope, source
+from yun.schema import BASE, OPERATIONS
 from yun.write import local_extract, manual
 
 ME = Identity("qq", "instance-a", "bot", "rain", "1001", "", "c1", "origin")
@@ -150,7 +150,7 @@ async def test_ticket_revocation_during_extraction_and_recovery(db):
             )
         )
     job = await db.write(lambda c: queue.claim(c, extraction=True, now=NOW + 5))
-    drafts = local_extract(job["messages"])
+    drafts = [replace(d, model_reviewed=True) for d in local_extract(job["messages"])]
     await db.write(lambda c: erase(c, [], [m.id for m in job["messages"]]))
     assert not await db.write(lambda c: queue.commit_batch(c, job, drafts, config))
     assert not await db.read(lambda c: visible(c, Access(ME, config)))
@@ -233,6 +233,156 @@ async def test_parallel_redelivery_single_commit_and_cold_restart(db):
         assert all(ids == {max(accepted)} for ids in results)
     finally:
         await reopened.close()
+
+
+async def test_v2_upgrade_preserves_support_and_never_guesses_host_turns(tmp_path):
+    db = Database(tmp_path)
+    c = sqlite3.connect(db.path)
+    try:
+        c.executescript(BASE + OPERATIONS + "PRAGMA user_version=2;")
+        owner = {**asdict(ME), "owner_id": ME.owner}
+        source_id = insert(
+            c,
+            "evidence",
+            {
+                **owner,
+                "uid": "raw",
+                "message_id": "original",
+                "text": "我喜欢喝茶",
+                "sender": ME.user_id,
+                "at": NOW,
+                "role": "user",
+                "thread": ME.thread,
+                "processed": 1,
+            },
+        )
+        for uid, text in (("has-source", "我喜欢喝茶"), ("aged-out", "我喜欢游泳")):
+            mid = insert(
+                c,
+                "memories",
+                {
+                    **owner,
+                    "uid": uid,
+                    "family": uid,
+                    "scope": "persona_user",
+                    "visibility": "private",
+                    "audience": ME.audience("persona_user"),
+                    "text": text,
+                    "kind": "fact",
+                    "importance": 0.7,
+                    "confidence": 1,
+                    "event_at": NOW,
+                    "created_at": NOW,
+                    "updated_at": NOW,
+                    "valid_from": NOW,
+                    "reinforced_at": NOW,
+                    "source": "auto",
+                    "dedup_key": uid,
+                },
+            )
+            if uid == "has-source":
+                c.execute("INSERT INTO memory_evidence VALUES (?,?)", (mid, source_id))
+        c.executemany(
+            "INSERT INTO jobs(kind,state,attempts,created_at,updated_at,ready_at,error) "
+            "VALUES ('check',?,?,0,0,0,?)",
+            [
+                ("running", 2, ""),
+                ("running", 3, ""),
+                ("failed", 3, "private provider text"),
+            ],
+        )
+        c.commit()
+    finally:
+        c.close()
+    try:
+        await db.open()
+        assert len(list(tmp_path.glob("before-v2-*.sqlite3"))) == 1
+
+        def verify(conn):
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+            assert visible(conn, Access(ME, DEFAULTS)) == {1, 2}
+            assert not conn.execute("SELECT 1 FROM turn_links").fetchone()
+            assert conn.execute("SELECT turn_id FROM evidence").fetchone()[0] == ""
+            assert dict(conn.execute("SELECT memory_id,uid FROM memory_sources")) == {
+                1: "raw",
+                2: "legacy:aged-out",
+            }
+            assert dict(conn.execute("SELECT id,state FROM jobs")) == {
+                1: "pending",
+                2: "failed",
+                3: "failed",
+            }
+            assert dict(conn.execute("SELECT category,total FROM failure_counts")) == {
+                "LegacyFailure": 1,
+                "Interrupted": 1,
+            }
+            assert not conn.execute(
+                "SELECT 1 FROM jobs WHERE error LIKE '%private%'"
+            ).fetchone()
+            assert not conn.execute("PRAGMA foreign_key_check").fetchall()
+
+        await db.read(verify)
+    finally:
+        await db.close()
+
+
+async def test_pre_scope_pending_window_cannot_inherit_a_broader_default(tmp_path):
+    """An upgrade must preserve stored grants, constrain old queues and skip unknown windows."""
+    old = Database(tmp_path)
+    cfg = {**DEFAULTS, "default_scope": "user", "instant_llm": True}
+    await old.open()
+    try:
+
+        def seed(c):
+            save(c, scope="persona_user")
+            save(c, note="我喜欢喝绿茶", key="secret", scope="session")
+            assert queue.capture(c, ME, "later", "本周开始学习木雕", NOW, cfg)
+            assert queue.capture(
+                c,
+                replace(ME, conversation_id=""),
+                "missing",
+                "今天计划去散步",
+                NOW,
+                cfg,
+            )
+            return [
+                tuple(row) for row in c.execute("SELECT * FROM memories ORDER BY id")
+            ]
+
+        before = await old.write(seed)
+    finally:
+        await old.close()
+    c = sqlite3.connect(old.path)
+    try:
+        c.executescript(
+            "ALTER TABLE evidence DROP COLUMN capture_scope; PRAGMA user_version=6;"
+        )
+    finally:
+        c.close()
+    new = Database(tmp_path)
+    await new.open()
+    try:
+
+        def verify(c):
+            assert [
+                tuple(row) for row in c.execute("SELECT * FROM memories ORDER BY id")
+            ] == before
+            now = time.time() + 1
+            valid = queue.claim(c, extraction=True, config=cfg, now=now)
+            [message] = valid["messages"]
+            assert message.capture_scope == "session" and message.key == "later"
+            assert queue.claim(c, extraction=True, config=cfg, now=now) is None
+            [failed] = c.execute("SELECT id,error FROM jobs WHERE state='failed'")
+            assert failed["error"] == "UnconfirmedWindow"
+            with pytest.raises(ValueError):
+                queue.retry(c, failed["id"], cfg)
+            assert queue.pending_count(c) == 1
+            assert list(c.execute("PRAGMA foreign_key_check")) == []
+
+        await new.write(verify)
+        assert len(list(tmp_path.glob("before-v6-*.sqlite3"))) == 1
+    finally:
+        await new.close()
 
 
 async def test_migration_rollback_and_backup_before_revision_change(

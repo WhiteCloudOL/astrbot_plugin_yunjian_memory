@@ -27,13 +27,17 @@ KINDS = tuple(HALF_LIVES)
 
 @dataclass(slots=True)
 class ExtractionStats:
-    """One batch's local and model candidate counts before database admission."""
+    """Window request and candidate counts before database admission."""
 
-    local: int = 0
     attempts: int = 0
     model_status: str = "not_permitted"
     model_facts: int = 0
     model_filtered: int = 0
+    summary_rejected: bool = False
+    invalid_sources: int = 0
+    submitted: int = 0
+    selected: int = 0
+    limited: int = 0
 
 
 @dataclass(slots=True, frozen=True)
@@ -45,6 +49,10 @@ class Message:
     at: float
     role: str = "user"
     reply_to: str = ""
+    provider: str = ""
+    key: str = ""
+    zone: str = ""
+    capture_scope: str = ""
 
 
 @dataclass(slots=True, frozen=True)
@@ -70,3 +78,4 @@ class Draft:
     entities: tuple[tuple[str, str, str], ...] = ()
     valid_from: float | None = None
     pinned: bool = False
+    model_reviewed: bool = False

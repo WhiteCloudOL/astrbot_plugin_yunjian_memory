@@ -21,9 +21,9 @@ export const states = {
   expired: '已失效',
 } as const
 export const scopes = {
-  persona_user: '当前人格与用户',
-  session: '当前会话',
-  user: '当前用户',
+  persona_user: '同人格跨会话',
+  session: '会话',
+  user: '用户',
   group: '当前群聊',
   persona: '人格公共',
   bot: '机器人公共',
@@ -50,13 +50,20 @@ export const entityKinds = {
   relation: '关系',
 } as const
 export const nodeKinds = { ...entityKinds, memory: '记忆' } as const
+export const speakerLabels: Record<string, string> = {
+  assistant: '自身回复',
+  reported: '提及他人',
+  dialogue: '对话经过',
+  interaction: '互动与经历',
+  context: '上下文线索',
+}
 export const taskLabels: Record<string, string> = {
   recall: '检索',
+  instant: '即时处理',
   extract: '记忆提取',
   embedding: '向量化',
   rerank: '重排序',
   deep: '深度回忆',
-  chat: '对话',
   tool: '工具',
   maintain: '维护',
   maintenance: '维护',
@@ -197,6 +204,21 @@ export interface Job {
   updated_at: number
   error: string
   attempts: number
+  total?: number | null
+  processed?: number | null
+  submitted?: number | null
+  selected?: number | null
+  filtered?: number | null
+  invalid?: number | null
+  added?: number | null
+  revised?: number | null
+  merged?: number | null
+  summaries?: number | null
+  limited?: number | null
+  first_at?: number | null
+  last_at?: number | null
+  remaining?: number | null
+  failed?: number | null
 }
 export interface Model {
   id: string
@@ -210,6 +232,9 @@ export interface Counts {
   archived: number
 }
 export interface Overview extends Counts {
+  window_counts: Diagnostics['window_counts']
+  default_scope: 'persona_user' | 'session' | 'user'
+  window_sources: Identity[]
   total: number
   people: number
   today_new: number
@@ -243,7 +268,9 @@ export interface Profile {
   relations: (Entity & { memory_id: number })[]
   history: { day: string; count: number }[]
 }
+export type QQLabels = { user?: string; group?: string }
 export interface GraphNode {
+  identity?: Identity
   id: string
   label: string
   kind: NodeKind
@@ -262,6 +289,7 @@ export interface Graph {
 }
 
 export interface Candidate {
+  subject?: string
   id: number
   text: string
   score: number
@@ -313,7 +341,24 @@ export interface TokenUsage {
   extract: number
   deep: number
 }
+export interface UsageSource {
+  task: string
+  input: number
+  output: number
+  cache_read: number | null
+  cache_miss: number | null
+  cache_write: number | null
+  reported: number
+  samples: number
+  provider_cache_rate: number | null
+}
 export interface Usage extends TokenUsage {
+  hits: number
+  checks: number
+  estimate_source: string
+  cache_write: number | null
+  provider_cache_rate: number | null
+  sources: UsageSource[]
   cache_read: number | null
   cache_miss: number | null
   cache_rate: number | null
@@ -340,11 +385,13 @@ export interface Field {
   options?: string[]
   labels?: string[]
   _special?: string
+  _max_chars?: number
   default: Value
   slider?: { min: number; max: number; step: number }
 }
 export type Preset = 'light' | 'balanced' | 'deep'
 export interface Settings {
+  sessions: string[]
   presets: Record<Preset, Values>
   schema: Record<string, Field>
   values: Values
@@ -354,6 +401,30 @@ export interface Settings {
   bounds: Record<string, [number, number]>
 }
 export interface Diagnostics {
+  counter: { source: string; hits: number; checks: number }
+  activity: { state: string; at: number }[]
+  pending_evidence: number
+  window_counts: {
+    open: number
+    pending: number
+    running: number
+    failed: number
+    active: number
+    limit: number
+    paused: boolean
+    quota_exhausted: boolean
+    messages: number
+    chars: number
+    max_writes: number
+    windows: {
+      size: number
+      chars: number
+      first_at: number
+      last_at: number
+      ready_at: number
+    }[]
+  }
+  failure_counts: { category: string; total: number; last_at: number }[]
   index: IndexState
   jobs: Job[]
   backups: { name: string; bytes: number; created_at: number }[]
@@ -394,6 +465,7 @@ export interface LabInput {
 export type Imported = Pick<
   Memory,
   | keyof Identity
+  | 'subject'
   | 'text'
   | 'kind'
   | 'scope'
@@ -404,11 +476,15 @@ export type Imported = Pick<
   | 'state'
 >
 type Count = { count: number }
+export type PurgeKey =
+  'platform_id' | 'adapter_id' | 'bot_id' | 'persona_id' | 'user_id' | 'source_session_id'
+export type PurgeOption = { value: string; identity?: Identity }
 export type PurgePreview = Count & { evidence_count: number; profile_count: number; snapshot: string }
 type List = Page<Memory> & { page: number; size: number }
 type Read = Record<string, never>
 export type Routes = {
   overview: [Read, Overview]
+  qq_display: [{ targets: Identity[] }, { items: QQLabels[] }]
   memories: [MemoryFilter, List & { degraded: string[] }]
   detail: [{ id: number }, Detail]
   save: [Omit<SaveInput, 'entities'> & { entities?: Entity[] }, { memory: Memory }]
@@ -422,6 +498,10 @@ export type Routes = {
       text?: string
     },
     Count,
+  ]
+  purge_options: [
+    { field: PurgeKey; filters: Partial<Record<PurgeKey, string>>; q: string; after: string },
+    { items: PurgeOption[]; more: boolean },
   ]
   purge: [Partial<Identity & PurgePreview> & { confirm?: boolean }, PurgePreview]
   export: [MemoryFilter, List]
@@ -440,6 +520,10 @@ export type Routes = {
   lifecycle: [{ days?: number }, Lifecycle]
   usage: [{ start?: number; end?: number; persona_id?: string; model?: string; task?: string }, Usage]
   settings: [Read, Settings]
+  preview_prompt: [
+    { field: string; values: Values },
+    { text: string; estimated_tokens: number; counter: string },
+  ]
   configure: [{ values: Values; version: string; confirm: true }, Settings]
   maintenance: [{ action: Maintenance; name?: string; id?: number; confirm?: boolean }, { message: string }]
   diagnostics: [Read, Diagnostics]

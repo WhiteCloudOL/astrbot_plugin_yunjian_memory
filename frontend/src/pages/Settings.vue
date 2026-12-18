@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
@@ -20,6 +22,7 @@ import {
   Shield,
   SlidersHorizontal,
   Sparkles,
+  TextQuote,
   Timer,
   TriangleAlert,
   Wrench,
@@ -29,6 +32,7 @@ import { displayValue, invalid, normalized, validateFile } from '../configuratio
 import { inputDate } from '../format'
 import type { Preset, Values } from '../types'
 import { confirmAction, dirty, mutate, mutation, notify, route } from '../workspace'
+import CapturePolicy from '../components/CapturePolicy.vue'
 import MaintenanceTools from '../components/MaintenanceTools.vue'
 import SettingField from '../components/SettingField.vue'
 import State from '../components/State.vue'
@@ -42,6 +46,8 @@ const query = ref('')
 const advanced = ref(false)
 const maintenance = ref(route.value.setting === 'maintenance')
 const reviewing = ref(false)
+const previewing = ref(false)
+const preview = ref<{ title: string; text: string; estimated_tokens: number; counter: string }>()
 const fileInput = ref<HTMLInputElement>()
 const icons: Record<string, typeof Cpu> = {
   models: Cpu,
@@ -50,13 +56,19 @@ const icons: Record<string, typeof Cpu> = {
   retrieval: Search,
   forgetting: Timer,
   tools: Sparkles,
+  prompts: TextQuote,
   limits: Coins,
   retention: FolderClock,
 }
+function idleLabel(seconds: number) {
+  if (seconds % 3600 === 0) return seconds / 3600 + ' 小时'
+  if (seconds % 60 === 0) return seconds / 60 + ' 分钟'
+  return seconds + ' 秒'
+}
 const presets = {
-  light: { name: '轻量', caption: '降低额外开销', icon: Leaf },
-  balanced: { name: '均衡', caption: '推荐默认策略', icon: Cloud },
-  deep: { name: '深度', caption: '扩大证据预算', icon: Brain },
+  light: { name: '轻量', caption: '省费 · 50 条 · 本地检索', icon: Leaf },
+  balanced: { name: '均衡', caption: '日常 · 25 条 · 按需检索', icon: Cloud },
+  deep: { name: '增强', caption: '细致 · 10 条 · 深度检索', icon: Brain },
 }
 const keys = computed(() => Object.keys(settings.value?.schema ?? {}))
 const matching = computed(() => {
@@ -83,18 +95,47 @@ const changedKeys = computed(() =>
     (k) => JSON.stringify(normalizedDraft.value[k]) !== JSON.stringify(data.value.values[k]),
   ),
 )
+const extractionSlots = computed(() =>
+  Math.min(Number(draft.value.extract_concurrency), Math.max(1, Number(draft.value.model_concurrency) - 1)),
+)
+const emptyWhitelist = computed(
+  () =>
+    draft.value.capture_whitelist_enabled &&
+    !(normalizedDraft.value.capture_sessions as string[] | undefined)?.length,
+)
 const warnings = computed(() => {
   if (!changedKeys.value.length) return []
   const groups = data.value.groups
     .filter((g) => g.keys.some((k) => k !== 'activity_log' && changedKeys.value.includes(k)))
     .map((g) => g.key)
   const messages = []
-  if (groups.includes('privacy') || groups.includes('tools'))
-    messages.push('访问范围或工具权限将变化，请核对允许的身份与授权对象。')
+  if (groups.includes('prompts'))
+    messages.push('提示词只对后续请求生效，不会重写已有记忆。在线模型会收到相应提示词，请勿填入密钥')
+  if (groups.includes('capture') && draft.value.auto_capture) {
+    if (!draft.value.use_llm) messages.push('模型处理暂停，待处理原文仍占用队列，到期后清理')
+    else if (draft.value.instant_llm)
+      messages.push('即时 LLM 会逐条排队发送新消息，活跃群聊可能显著增加模型费用')
+  }
+  if (draft.value.auto_capture && draft.value.full_capture && groups.includes('capture'))
+    messages.push('未唤醒的群消息也可能被采集')
+  if (draft.value.auto_capture && emptyWhitelist.value)
+    messages.push('采集白名单已开启且为空，所有自动采集将停止')
+  if (changedKeys.value.includes('capture_whitelist_enabled') && !draft.value.capture_whitelist_enabled)
+    messages.push('采集白名单将停用，原有准入和拒绝规则继续生效')
+  if (changedKeys.value.includes('default_scope'))
+    messages.push('默认私人范围只用于之后采集的消息和新建的手动记忆，已有记忆和排队消息的范围不会改变')
+  if (
+    groups.includes('tools') ||
+    data.value.groups.some(
+      (g) =>
+        g.key === 'privacy' && g.keys.some((k) => k !== 'default_scope' && changedKeys.value.includes(k)),
+    )
+  )
+    messages.push('访问范围或工具权限将变化，请核对允许的身份与授权对象')
   if (groups.includes('retention') || groups.includes('forgetting'))
-    messages.push('缩短保留期可能在下一轮维护时清理原文、摘要或备份。')
-  if (groups.some((g) => ['models', 'retrieval', 'limits', 'capture'].includes(g)))
-    messages.push('调整模型和检索参数可能增加模型调用费用或触发索引重建。')
+    messages.push('缩短保留期可能在下一轮维护时清理原文、摘要或备份')
+  if (groups.some((g) => ['models', 'retrieval', 'limits'].includes(g)))
+    messages.push('调整模型和检索参数可能增加模型调用费用或触发索引重建')
   return messages
 })
 const currentPreset = computed(() =>
@@ -132,7 +173,7 @@ async function focusField(key: string) {
     (el) => el.dataset.setting === key,
   )
   row?.scrollIntoView({ block: 'center' })
-  row?.querySelector<HTMLElement>('input,select,textarea')?.focus({ preventScroll: true })
+  row?.querySelector<HTMLElement>("input,[role='combobox'],textarea")?.focus({ preventScroll: true })
 }
 async function changeGroup(key: string) {
   group.value = key
@@ -148,15 +189,18 @@ function applyPreset(key: Preset) {
     if (
       !Object.hasOwn(data.value.schema, k) ||
       data.value.schema[k]._special ||
-      data.value.groups.some((g) => ['privacy', 'tools', 'models'].includes(g.key) && g.keys.includes(k))
+      data.value.schema[k].type === 'list' ||
+      data.value.groups.some(
+        (g) => ['privacy', 'tools', 'models', 'retention'].includes(g.key) && g.keys.includes(k),
+      )
     )
       continue
     draft.value[k] = structuredClone(v)
   }
   notify(
     changedKeys.value.length
-      ? presets[key].name + '预设已写入草稿。请检查修改后保存。'
-      : '当前配置已符合所选预设。',
+      ? presets[key].name + '预设已写入草稿。请检查修改后保存'
+      : '当前配置已符合所选预设',
   )
 }
 function undo() {
@@ -164,7 +208,7 @@ function undo() {
 }
 function exportConfig() {
   download('yunjian-settings-' + inputDate() + '.json', [JSON.stringify(data.value.values, null, 2)])
-  notify('已导出当前生效的设置，不包含未保存的草稿。')
+  notify('已导出当前生效的设置，不包含未保存的草稿')
 }
 async function importConfig(event: Event) {
   const input = event.target as HTMLInputElement
@@ -175,12 +219,12 @@ async function importConfig(event: Event) {
     const values = validateFile(await readJsonFile(file, 1024 * 1024), data.value)
     if (
       dirty.value &&
-      !(await confirmAction('替换当前草稿？', '导入的设置将替换所有未保存的修改。', '替换草稿', true))
+      !(await confirmAction('替换当前草稿？', '导入的设置将替换所有未保存的修改', '替换草稿', true))
     )
       return
     draft.value = values
-    if (changedKeys.value.length) reviewing.value = true
-    else notify('文件与当前设置一致。')
+    if (changedKeys.value.length) review()
+    else notify('文件与当前设置一致')
   } catch (e) {
     notify(explain(e), true)
   }
@@ -189,7 +233,7 @@ async function reset() {
   if (
     !(await confirmAction(
       '恢复默认设置？',
-      '将用默认值替换当前草稿，包括已选择的模型和共享规则。保存后才会生效。',
+      '将用默认值替换当前草稿，包括已选择的模型和共享规则。保存后才会生效',
       '载入默认值',
       true,
     ))
@@ -198,7 +242,7 @@ async function reset() {
   draft.value = Object.fromEntries(
     keys.value.map((k) => [k, structuredClone(data.value.schema[k].default)]),
   )
-  if (!changedKeys.value.length) notify('当前设置已是默认值。')
+  if (!changedKeys.value.length) notify('当前设置已是默认值')
   else reviewing.value = true
 }
 function review() {
@@ -212,6 +256,30 @@ function review() {
   }
   reviewing.value = true
 }
+async function previewPrompt(field: string) {
+  if (previewing.value) return
+  previewing.value = true
+  try {
+    const inputs = ['prompt_extract', 'prompt_summary'].includes(field)
+      ? [
+          'prompt_extract',
+          'prompt_summary',
+          'auto_summary',
+          'model_min_confidence',
+          'capture_replies',
+          'extract_detail',
+          'extract_limit',
+        ]
+      : [field]
+    const values = Object.fromEntries(inputs.map((k) => [k, normalizedDraft.value[k]]))
+    const result = await post('preview_prompt', { field, values })
+    preview.value = { title: data.value.schema[field].description, ...result }
+  } catch (err) {
+    notify(explain(err), true)
+  } finally {
+    previewing.value = false
+  }
+}
 async function save() {
   await mutate(async () => {
     const response = await post('configure', {
@@ -221,14 +289,14 @@ async function save() {
     })
     settings.value = response
     reviewing.value = false
-    notify('设置已保存并生效。')
+    notify('设置已保存并生效')
   })
 }
 async function toggle(value: boolean) {
   if (
     value &&
     dirty.value &&
-    !(await confirmAction('先放弃未保存的设置？', '维护操作需要使用已生效的配置。', '放弃修改', true))
+    !(await confirmAction('先放弃未保存的设置？', '维护操作需要使用已生效的配置', '放弃修改', true))
   )
     return
   if (value && dirty.value) draft.value = structuredClone(data.value.values)
@@ -260,7 +328,11 @@ async function toggle(value: boolean) {
         <div class="intro">
           <h2 class="row"><SlidersHorizontal class="accent" />策略预设</h2>
           <p class="hint">
-            三种策略都使用相同的身份隔离和联合证据选择。仅修改草稿，保留模型和权限。深度模式可能增加费用。
+            轻量合并更多消息，均衡按需检索，增强缩短等待并复核复杂问题。已选向量模型时，三档均在后台向量化，可能产生费用
+          </p>
+          <p class="hint">
+            三档均开启全量记忆、关闭采集白名单和即时
+            LLM，保留名单、模型、提示词、访问规则与保留期。修改可在保存前预览
           </p>
         </div>
         <div class="choices">
@@ -281,6 +353,20 @@ async function toggle(value: boolean) {
           </button>
         </div>
       </section>
+      <aside
+        v-if="draft.full_capture || emptyWhitelist || !draft.auto_capture"
+        class="notice warning policy-notice"
+      >
+        <TriangleAlert />
+        <div>
+          <p v-if="!draft.auto_capture">自动采集已关闭，手动记住与召回仍可用</p>
+          <p v-if="emptyWhitelist">采集白名单已开启且为空，不会自动采集任何会话</p>
+          <p v-if="draft.full_capture">全量记忆开启时，未唤醒的群消息也可能被采集</p>
+        </div>
+        <button v-if="dirty" type="button" class="link" @click="review">
+          预览 {{ changedKeys.length }} 项修改
+        </button>
+      </aside>
       <div class="grid settings">
         <aside class="stack sticky">
           <label class="search"
@@ -304,30 +390,58 @@ async function toggle(value: boolean) {
               <ChevronRight v-else />
             </button>
           </div>
-          <select
-            class="compact-groups"
-            aria-label="设置分组"
-            :value="query ? '' : group"
-            @change="changeGroup(($event.target as HTMLSelectElement).value)"
-          >
-            <option v-if="query" disabled value="">搜索结果</option>
-            <option v-for="g in data.groups" :key="g.key" :value="g.key">{{ g.title }}</option>
-          </select>
+          <div class="compact-groups">
+            <Choice
+              aria-label="设置分组"
+              :model-value="query ? '' : group"
+              placeholder="搜索结果"
+              @change="changeGroup"
+              :options="data.groups.map((g) => ({ value: g.key, label: g.title }))"
+            />
+          </div>
         </aside>
         <div class="stack">
           <section v-for="g in matching" :key="g.key" class="panel config">
             <header class="panel-head">
               <h2><component :is="icons[g.key] || Settings2" />{{ g.title }}</h2>
               <small v-if="g.key === 'models'" class="muted"
-                >模型均可选，可复用 AstrBot 已配置的服务。无需安装本地推理引擎。</small
+                >自动入库需要可用的对话模型，可复用 AstrBot 已配置的服务。无需安装本地推理引擎</small
               >
             </header>
+            <p class="hint" v-if="g.key === 'capture'">
+              全量记忆决定采集范围，白名单按会话筛选。自动入库由 LLM 判断，手动记住直接保存
+            </p>
+            <p class="notice warning" v-if="g.key === 'capture' && draft.auto_capture && !draft.use_llm">
+              <TriangleAlert />自动模型处理已暂停，队列满后将拒收新消息，超期原文会被清理
+            </p>
+            <p
+              class="notice warning"
+              v-else-if="g.key === 'capture' && draft.auto_capture && draft.instant_llm"
+            >
+              <TriangleAlert />即时 LLM 会逐条排队。活跃群聊建议关闭此项，以合并请求并保留上下文
+            </p>
+            <p class="hint" v-else-if="g.key === 'capture' && draft.auto_capture">
+              窗口 LLM · 每批最多 {{ draft.batch_messages }} 条，达到 {{ draft.batch_chars }} 字或空闲
+              {{ idleLabel(Number(draft.idle_seconds)) }} 也会处理，每窗最多归纳
+              {{ draft.extract_limit }} 条记忆
+            </p>
+            <p class="hint" v-if="g.key === 'limits'">
+              同时最多处理 {{ extractionSlots }} 批，发起请求至少间隔
+              {{ draft.extract_interval_ms }} 毫秒。模型总并发大于 1 时为聊天保留一个名额
+            </p>
+            <p class="hint" v-if="g.key === 'prompts'">
+              写下你希望模型如何判断和表达。无需填写变量，证据、权限和输出格式由插件管理。预览使用虚构示例，不发起模型请求
+            </p>
+            <p class="notice warning" v-if="g.key === 'prompts' && (!draft.use_llm || !draft.auto_capture)">
+              <TriangleAlert />当前不会调用提取模型，提取和摘要提示词可先保存备用
+            </p>
             <div>
               <SettingField
                 v-for="key of g.basic"
                 :name="key"
                 :settings="data"
                 v-model="draft[key]"
+                @preview="previewPrompt"
                 :key="key"
               />
             </div>
@@ -345,9 +459,15 @@ async function toggle(value: boolean) {
                 :name="key"
                 :settings="data"
                 v-model="draft[key]"
+                @preview="previewPrompt"
                 :key="key"
               />
             </details>
+            <CapturePolicy
+              v-if="!query && (g.key === 'models' || g.key === 'capture')"
+              :settings="data"
+              :draft="draft"
+            />
           </section>
           <State v-if="!matching.length" class="panel" title="没有匹配的设置"
             ><button class="link" @click="query = ''">清除搜索</button></State
@@ -376,6 +496,20 @@ async function toggle(value: boolean) {
         </div>
       </footer>
       <DialogFrame
+        v-if="preview"
+        :title="preview.title + ' · 提示词预览'"
+        wide
+        @close="preview = undefined"
+      >
+        <p class="hint">
+          虚构示例 · 未调用模型 · 约 {{ preview.estimated_tokens }} Token · {{ preview.counter }} 估算
+        </p>
+        <pre class="preview-text inset">{{ preview.text }}</pre>
+        <template #footer>
+          <button type="button" class="btn primary" @click="preview = undefined">返回编辑</button>
+        </template>
+      </DialogFrame>
+      <DialogFrame
         v-if="reviewing"
         wide
         :title="'检查 ' + changedKeys.length + ' 项修改'"
@@ -387,9 +521,30 @@ async function toggle(value: boolean) {
         </p>
         <div class="diff" v-for="k in changedKeys" :key="k">
           <strong>{{ data.schema[k].description }}</strong>
-          <small class="muted">{{ displayValue(data.values[k]) }}</small>
-          <span>{{ displayValue(normalizedDraft[k]) }}</span>
+          <small class="muted">{{ displayValue(data.values[k], data.schema[k]) }}</small>
+          <span>{{ displayValue(normalizedDraft[k], data.schema[k]) }}</span>
         </div>
+        <CapturePolicy
+          v-if="
+            changedKeys.some(
+              (k) =>
+                [
+                  'full_capture',
+                  'auto_capture',
+                  'capture_whitelist_enabled',
+                  'use_llm',
+                  'instant_llm',
+                  'capture_replies',
+                  'extract_detail',
+                  'mode',
+                  'rerank',
+                  'deep_llm',
+                ].includes(k) || k.endsWith('_provider'),
+            )
+          "
+          :settings="data"
+          :draft="draft"
+        />
         <template #footer>
           <button class="btn" type="button" :disabled="mutation" @click="reviewing = false">
             返回编辑
@@ -403,6 +558,17 @@ async function toggle(value: boolean) {
   </div>
 </template>
 <style scoped>
+.policy-notice {
+  align-items: center;
+  flex-wrap: wrap;
+}
+.policy-notice div {
+  flex: 1;
+  min-width: 160px;
+}
+.policy-notice button {
+  margin-left: auto;
+}
 .presets {
   display: grid;
   grid-template-columns: minmax(255px, 1fr) minmax(500px, 1.6fr);
@@ -513,6 +679,16 @@ async function toggle(value: boolean) {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.preview-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+  font-family: inherit;
+  line-height: 1.75;
+  margin: 15px 0 0;
 }
 .diff small {
   text-decoration: line-through;

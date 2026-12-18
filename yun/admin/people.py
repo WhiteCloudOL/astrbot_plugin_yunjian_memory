@@ -284,6 +284,8 @@ def graph(conn: sqlite3.Connection, access: Access, data: f.Graph, fts: bool) ->
             f"{row['persona_id']} · {row['platform_id']}",
         )
         if owner in nodes:
+            if row["platform_id"] == "aiocqhttp" and "identity" not in nodes[owner]:
+                nodes[owner]["identity"] = {field: row[field] for field in IDENTITY}
             edges.append({"source": owner, "target": key, "label": "来源"})
         for tag in tags[mid]:
             if data.kind and tag["kind"] != data.kind:

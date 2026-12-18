@@ -1,4 +1,4 @@
-/* All assets are local. The host controls data-theme, the view owns data-mode. */
+/* The host controls data-theme, the view owns data-mode. */
 :root {
   --bg: #f2f5fa;
   --surface: #fff;
@@ -230,7 +230,7 @@ pre {
   stroke-width: 1.85;
 }
 button,
-select,
+.choice,
 input,
 textarea {
   font: inherit;
@@ -250,7 +250,7 @@ button {
     box-shadow var(--ease);
 }
 button:disabled,
-select:disabled,
+.choice:disabled,
 input:disabled,
 textarea:disabled {
   cursor: not-allowed;

@@ -360,6 +360,7 @@ class VectorIndex:
         lab: bool,
         cache: dict[str, bool],
         scope_key: str = "",
+        coverage: dict[str, bool] | None = None,
     ) -> list[tuple[int, float]]:
         """Query only a fully promoted, fingerprint-matched index."""
         model = self.model()
@@ -367,7 +368,7 @@ class VectorIndex:
             raise RuntimeError("Embedding unavailable")
         meta = await self.db.read(
             lambda c: c.execute(
-                "SELECT g.id,g.dimension,g.fingerprint,g.indexed,s.target "
+                "SELECT g.id,g.dimension,g.fingerprint,g.indexed,s.target,s.total "
                 "FROM recall_state s JOIN recall_generation g ON g.id=s.active "
                 "JOIN recall_generation t ON t.id=s.target WHERE s.slot=1 AND g.model=? "
                 "AND (t.model<>g.model OR t.dimension IN (0,g.dimension))",
@@ -376,6 +377,8 @@ class VectorIndex:
         )
         if not meta:
             raise RuntimeError("Embedding index not ready")
+        if coverage is not None:
+            coverage["lagging"] = meta["indexed"] < meta["total"]
         if not meta["indexed"]:
             return []
         if meta["fingerprint"] != _generation(model, meta["dimension"]):

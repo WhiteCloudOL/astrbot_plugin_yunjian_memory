@@ -2,8 +2,9 @@
 
 import re
 import unicodedata
-from datetime import date
 
+from ..config import DEFAULTS
+from .dates import local_time
 from .types import Message, Settings
 
 # Strip nonprinting separators used to split a credential or impersonate a role.
@@ -136,13 +137,6 @@ def casual(compact: str) -> bool:
     return bool(_POLITE.fullmatch(compact) or _CHAT_REQUEST.fullmatch(compact))
 
 
-_PERSONAL = re.compile(
-    r"我|咱|叫我|记住|改(?:喝|吃|用|叫|为)|以后|计划|打算|约定|约好|答应|承诺|"
-    r"重要|生日|纪念日|毕业|搬家|开始|完成|取消|改期|通过|录取|项目|"
-    r"今天|昨天|明天|上周|下周|上个月|下个月|上次|最近|喜欢|迷上|爱上|着迷|兴趣|中意|偏爱|不再|别忘了|"
-    r"\b(?:i|my|we|our|i['’]m|remember|yesterday|tomorrow)\b",
-    re.I,
-)
 _EXPLICIT = re.compile(
     r"^(?:我想让|我需要|我希望|麻烦|请|帮我|替我|给我|务必|你|一定|要|永远|长期|牢牢){0,6}"
     r"(?:记住|记下|记好|记得保存|别忘了|别忘记)(?:这件事|以下内容)?[：:，,\s]*|"
@@ -153,19 +147,6 @@ _TRAILING_REMINDER = re.compile(
     r"[,，。！!；;]\s{0,8}(?:这一点|这件事|这个)?"
     r"(?:请|帮我|你|要|务必|一定|牢牢|长期){0,5}"
     r"(?:记住|记好|记下|别忘了|不要忘了)(?:它|这件事|这一点)?[哦呀啊啦了。！!\s]{0,8}$"
-)
-_URGENT = re.compile(
-    r"不再|不[喝吃用].{1,24}了|不喜欢|别叫我|改(?:为|成|喝|用|叫|吃)|"
-    r"更正|纠正|说错|重要|纪念日|生日|毕业|结婚|离婚|录取|升职|搬家|"
-    r"答应|承诺|约定|取消|改期|已经完成|我叫|叫我|记住|别忘了|"
-    r"最(?:爱|喜欢|讨厌)|特别喜欢|迷上|爱上了|我住在|现居|我是一名|收养了|领养了|"
-    r"\b(?:remember|correction|no longer|my name is)\b",
-    re.I,
-)
-_TOPIC = re.compile(
-    r"^(?:换(?:个|一个)?话题|另外|说到别的|对了|顺便说|再说个事|"
-    r"还有一件事|by the way\b|on another note\b)",
-    re.I,
 )
 
 # Short conversational answers often omit "I". Require a complete utterance
@@ -180,7 +161,7 @@ _REACTION = re.compile(r"[\s\ufe0f\u2600-\u27bf\U0001F300-\U0001FAFF]{1,20}$")
 _FEELING = re.compile(
     _WHEN + r"(?:(?:做|作)(?:了|过)?(?:一?个|一?场)?(?:噩梦|恶梦)|被(?:噩梦|恶梦)?吓醒|"
     r"失眠|睡不着|没睡(?:好|着)|整夜没睡|醒了好几次|压力(?:真的|有点|好|很|太)?大|"
-    r"心情(?:很|特别|有点|好|不太|不)?(?:好|差|糟糕?|糟透|低落)|"
+    r"(?:我的)?心情(?:最近|现在|今天|这几天)?(?:很|特别|有点|好|不太|不)?(?:好|差|糟糕?|糟透|低落)|"
     r"(?:心情|感觉|觉得|心里)?(?:真的|好|有点儿?|很|挺|特别|太|超级|非常|有些|不太){0,2}"
     r"(?:低落|失落|委屈|害怕|难过|难受|伤心|沮丧|焦虑|紧张|孤独|孤单|想哭|崩溃|不?开心|不?高兴|兴奋|"
     r"烦躁|难熬|不安|幸福|生气|感动|激动|惊喜|烦恼|emo))" + _END,
@@ -210,11 +191,43 @@ _EN_STATE = re.compile(
     r"(?: last night| yesterday| today| this morning| right now)?[.!]*",
     re.I,
 )
-_IMPLICIT = re.compile(
-    r"^(?:刚刚?|刚才|终于|早上|上午|中午|下午|晚上|今天|今早|昨天|昨晚|前天|最近|这几天|这周|上周|上个月)"
-    r"(?!.*(?:[我你您他她它@]|朋友|室友|同事|同学|老师|别人|大家|据说|好像|应该|也许|可能|帮忙|请问))"
-    r".{1,36}(?:了|过|完|正在|开始|拿到|持续|坚持|迷上|通过|学会)"
+_STEP = re.compile(
+    r"^(?:我|我们|让我|我来|咱们)?(?:现在|这就|马上|接下来|先|再|来|去|帮你|给你|接着|继续|准备|正在|在|想|会){0,4}"
+    r"(?:看看?|查查?|读一?下|核对|对照|排查|分析|检查|定位|查看|跑一?下|试一?下|验证)"
+    r".{0,80}?(?:日志|输出|堆栈|栈信息|报错|异常|崩溃|错误|递归|调用链|代码|配置|报文|测试结果|log\b|traceback\b)"
+    r"|^我(?:现在|正在|先|在|会|再){0,3}(?:做|跑|执行)(?:一下)?(?:压力|性能|冒烟|回归)测试[了呢啊]*$"
+    r"|^(?:我的?)?崩溃(?:前|后|时)?(?:信息|日志|报告|输出|转储|记录)"
+    r"|^(?:我的?|这[台个份次])?(?:程序|进程|服务[器端]?|客户端|软件|系统|插件|浏览器|游戏|应用|网站|电脑|手机|脚本|机器人)"
+    r"(?:刚才|突然|刚|又|一直|已经|直接|老是|总是|频繁|在启动时){0,3}(?:崩溃|闪退|报错|宕机|卡死|挂了)(?:了|啊|啦|呢|呀)*$",
+    re.I,
 )
+_MOOD = (
+    r"(?:难过|难受|伤心|开心(?!果)|高兴|惊喜|激动|焦虑|压力(?:特别|很|好|太|有点)?大|孤单|委屈|失落|幸福|生气|感动|"
+    r"害怕|紧张|想哭|烦恼|崩溃(?!前|后|时|原因|信息|日志|报告|问题|输出|分析|测试|转储|栈|点|码|记录)|"
+    r"失眠|沮丧|孤独|兴奋|心烦|失望|不安|低落|烦躁|难熬)"
+)
+_MOOD_TIME = r"(?:今天|最近|昨天|前天|这周|上周|刚才|昨晚|当时|现在|那时|这几天|这两天|一直|其实){0,2}"
+_SELF_FEELING = re.compile(
+    r"(?:^|[让使令]|因为|所以|但|而|之后|以后|时|得)"
+    + _MOOD_TIME
+    + r"(?:我|本人|我的心情|我的情绪)"
+    + _MOOD_TIME
+    + r"(?:又|也|还是|真是|已经|快要?|特别|挺|真|真的|非常|十分|"
+    r"不太|不|很|太|有点儿?|有些|超级|好|感到|感觉|觉得|心里|心情|情绪|内心){0,5}"
+    + _MOOD
+    + r"|^"
+    + _MOOD_TIME
+    + r"我"
+    + _MOOD_TIME
+    + r"(?:因为|因|想到|听到|得知|为|对)[^，。！？,!?]{1,42}?"
+    r"(?<![他她你您])(?<!别人)(?<!朋友)(?<!同事)(?<!同学)"
+    r"(?:感到|觉得|变得|感觉|真的很|特别|十分|非常|有点|很|好|而|挺)"
+    + _MOOD
+    + r"(?:极了|起来|得很|的)?"
+    + _END
+    + r"$"
+)
+
 _SHARED_EVENT = re.compile(
     r"^(?:因为|刚才|昨天|之前|最近|上次|今天|刚刚?)?(?:我|我们|咱们)?"
     r"(?:刚刚?|昨天|今天|上次|一起|之前|最近)?(?:给你|帮你|和你一起|跟你一起|咱俩一起)"
@@ -230,9 +243,18 @@ _OLD_ADDRESS = re.compile(
 )
 
 
-def implicit_experience(value: str) -> bool:
-    """Identify a time-anchored fragment eligible for model review, without inferring its subject."""
-    return 6 <= len(value) <= 120 and bool(_IMPLICIT.match(value))
+def personal_feeling(value: str) -> bool:
+    """Require a feeling attributed to the speaker rather than a nearby keyword."""
+    return bool(
+        _FEELING.fullmatch(value)
+        or _SELF_FEELING.search(value)
+        or ((english := _EN_STATE.fullmatch(value)) and english["mood"])
+    )
+
+
+def transient_step(value: str) -> bool:
+    """Exclude operational narration from automatic drafts and model rescue."""
+    return bool(_STEP.search(value)) and not personal_feeling(value)
 
 
 def conversation_detail(value: str) -> tuple[str, str] | None:
@@ -338,42 +360,29 @@ def statement_text(value: str) -> str:
 
 
 def collectible(text: str, role: str = "user") -> bool:
-    """Accept a useful user assertion or caption for this writer's batch."""
-    if role not in {"user", "image"} or not (value := clean(text)):
+    """Enforce source and opt-out policy without judging a message's meaning.
+
+    An unrelated question, a short reply or a technical term may accompany
+    a useful disclosure. Only the extraction model decides its value.
+    """
+    if role not in {"user", "image", "assistant"} or not (value := clean(text)):
         return False
-    if role == "user":
-        value = statement_text(value)
-    if not value or (role == "image" and not direct_statement(value)):
+    if value.startswith(("/", ">", "[CQ:", "[转发", "[引用")) or _PRIVATE.search(value):
         return False
-    letters = "".join(ch for ch in value if ch.isalnum())
-    if not letters or casual(letters):
-        return False
-    if (
-        role == "user"
-        and (len(letters) >= 3 or letters in {"失眠", "没课", "调休", "生病", "发烧"})
-        and conversation_detail(value)
-    ):
-        return True
-    if len(letters) < 3 or len(set(letters)) < 2:
-        return False
-    if role == "image":
-        return len(letters) >= 6 and not re.fullmatch(
-            r"(?:一张|一个|这是|图片|照片|截图|表情包|无法识别|看不清|模糊)+", letters
-        )
-    return bool(
-        _PERSONAL.search(value) or len(letters) >= 18 or implicit_experience(value)
-    )
+    if role == "user" and explicit_body(value) is not None:
+        return direct_statement(value)
+    return any(ch.isalnum() for ch in value)
 
 
 def batch_size(messages: list[Message], config: Settings) -> int:
     """Return the length of the oldest complete segment or pending tail.
 
     The first oversized or explicit item is consumed alone to guarantee
-    progress. Following topics, dates and idle segments stay in the queue.
+    progress. Different providers, dates and idle segments stay separate.
     """
-    limit = int(config.get("batch_messages", 8))
-    chars = int(config.get("batch_chars", 1800))
-    idle = float(config.get("idle_seconds", 900))
+    limit = int(config.get("batch_messages", DEFAULTS["batch_messages"]))
+    chars = int(config.get("batch_chars", DEFAULTS["batch_chars"]))
+    idle = float(config.get("idle_seconds", DEFAULTS["idle_seconds"]))
     length = 0
     for i, item in enumerate(messages):
         if i:
@@ -382,16 +391,17 @@ def batch_size(messages: list[Message], config: Settings) -> int:
                 i >= limit
                 or length + len(item.text) > chars
                 or item.at - last.at >= idle
-                or date.fromtimestamp(last.at) != date.fromtimestamp(item.at)
-                or _TOPIC.match(item.text)
-                or explicit_body(item.text) is not None
+                or item.zone != last.zone
+                or item.capture_scope != last.capture_scope
+                or local_time(last.at, last.zone).date()
+                != local_time(item.at, item.zone).date()
+                or item.provider != last.provider
+                or (item.role == "user" and explicit_body(item.text) is not None)
             ):
                 return i
         length += len(item.text)
-        if (
-            length >= chars
-            or _URGENT.search(item.text)
-            or explicit_body(item.text) is not None
+        if length >= chars or (
+            item.role == "user" and explicit_body(item.text) is not None
         ):
             return i + 1
     return len(messages)
@@ -408,22 +418,20 @@ def trigger(messages: list[Message], now: float, config: Settings) -> bool:
     Returns:
         True when a meaningful segment can be consumed.
     """
-    valid = [m for m in messages if collectible(m.text, m.role)]
+    # Admission is checked before persistence and again before dispatch.
+    valid = messages
     if not valid:
         return False
-    idle = float(config.get("idle_seconds", 900))
+    idle = float(config.get("idle_seconds", DEFAULTS["idle_seconds"]))
     return (
-        len(valid) >= int(config.get("batch_messages", 8))
-        or sum(len(m.text) for m in valid) >= int(config.get("batch_chars", 1800))
+        len(valid)
+        >= min(
+            int(config.get("batch_messages", DEFAULTS["batch_messages"])),
+            int(config.get("queue_limit", DEFAULTS["queue_limit"])),
+        )
+        or sum(len(m.text) for m in valid)
+        >= int(config.get("batch_chars", DEFAULTS["batch_chars"]))
         or now - valid[-1].at >= idle
         or batch_size(valid, config) < len(valid)
-        or any(
-            _URGENT.search(m.text)
-            or explicit_body(m.text) is not None
-            or (
-                m.role == "user"
-                and conversation_detail(statement_text(clean(m.text))) is not None
-            )
-            for m in valid
-        )
+        or any(m.role == "user" and explicit_body(m.text) is not None for m in valid)
     )

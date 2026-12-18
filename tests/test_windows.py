@@ -1,0 +1,637 @@
+"""Real worker, provider budget and SQLite recovery, using only synthetic messages."""
+
+import asyncio
+import json
+import time
+from dataclasses import replace
+from datetime import date, datetime
+from types import SimpleNamespace
+
+from yun import queue
+from yun.access import Identity
+from yun.admin.stats import diagnostics, jobs
+from yun.config import DEFAULTS, PRESETS, nested, version
+from yun.db import Database
+from yun.service import Memory
+from yun.write import ExtractionStats, extract
+
+ME = Identity(
+    "demo",
+    "adapter",
+    "bot@profile",
+    "persona",
+    "author",
+    "group",
+    "chat",
+    "adapter:GroupMessage:group",
+)
+
+
+class WindowModel:
+    """Delay a real provider slot until the test releases the request."""
+
+    def __init__(self):
+        self.release = asyncio.Event()
+        self.started = asyncio.Queue()
+        self.calls = []
+        self.running = self.peak = 0
+        self.decisions = {}
+
+    def meta(self):
+        return SimpleNamespace(id="windows", model="stub")
+
+    def instance(self, tmp_path, **options):
+        config = {
+            **DEFAULTS,
+            "extract_provider": "windows",
+            "mode": "keyword",
+            "extract_interval_ms": 120,
+            **options,
+        }
+        return Memory(
+            SimpleNamespace(get_all_providers=lambda: [self]), nested(config), tmp_path
+        )
+
+    async def text_chat(self, **kwargs):
+        rows = json.loads(kwargs["prompt"].splitlines()[-1])
+        texts = [row["text"] for row in rows]
+        self.calls.append((time.monotonic(), texts))
+        self.started.put_nowait(texts)
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        try:
+            await self.release.wait()
+            facts = []
+            for row in rows:
+                if row["text"] in self.decisions:
+                    facts.append(
+                        {
+                            "evidence": row["n"],
+                            "whole": True,
+                            "kind": "episode",
+                            "confidence": 0.9,
+                            "importance": 0.25,
+                            **self.decisions[row["text"]],
+                        }
+                    )
+                if row["text"].startswith("我喜欢玩桌游和DIY"):
+                    facts.append(
+                        {
+                            "evidence": row["n"],
+                            "quote": "我喜欢玩桌游和DIY",
+                            "note": "喜欢玩桌游和DIY",
+                            "kind": "preference",
+                            "attribute": "preference.like",
+                            "value": "桌游和DIY",
+                            "importance": 0.8,
+                            "confidence": 0.95,
+                        }
+                    )
+            return SimpleNamespace(
+                role="assistant", completion_text=json.dumps({"facts": facts})
+            )
+        finally:
+            self.running -= 1
+
+
+async def test_summary_counts_running_work_once_and_resumes_after_interruption(
+    tmp_path,
+):
+    model = WindowModel()
+    answer = "我答应陪你练最后十六小节"
+    parent = "我总是在最后一段拉错"
+    report = "小林过来帮我调好了琴弦"
+    model.decisions = {
+        parent: {"note": "总在最后一段拉错"},
+        answer: {"note": "答应陪练最后十六小节"},
+        report: {"about": "third_party", "note": "小林帮我调好了琴弦"},
+        "似乎有点难": {"confidence": 0.52, "note": "似乎难"},
+    }
+    options = {"batch_messages": 16, "default_scope": "user"}
+    first = model.instance(tmp_path, **options)
+    await first.open()
+    try:
+        assert "没有待整理" in await first.summarize()
+        access = await first.access(ME)
+        assert not await first.capture(
+            access, "ghost", answer, reply_to="missing", own_reply=True
+        )
+        assert await first.capture(access, "parent", parent)
+        assert await first.capture(
+            access, "receipt", answer, reply_to="parent", own_reply=True
+        )
+        assert not await first.capture(
+            access, "receipt", answer, reply_to="parent", own_reply=True
+        )
+        assert await first.capture(access, "news", report)
+        assert await first.capture(access, "low", "似乎有点难")
+        assert await first.capture(access, "skip", "早上好")
+        assert "等待分窗 5" in await first.summarize(start=False)
+        assert not model.calls
+        assert "已安排整理 5" in await first.summarize()
+        assert await asyncio.wait_for(model.started.get(), 4) == [
+            parent,
+            answer,
+            report,
+            "似乎有点难",
+            "早上好",
+        ]
+        assert "无需重复" in await first.summarize()
+        assert "处理中 5" in await first.summarize(start=False)
+        assert await first.capture(access, "later", "下个窗口再说")
+    finally:
+        await first.close()
+    model.release.set()
+    resumed = model.instance(tmp_path, **options)
+    await resumed.open()
+    try:
+        for _ in range(500):
+            if await resumed.db.read(queue.pending_count) == 1:
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("Interrupted run did not resume")
+        assert len(model.calls) == 2 and model.calls[0][1] == model.calls[1][1]
+        progress = await resumed.summarize(start=False)
+        assert (
+            "已处理 5/5 条" in progress
+            and "新增 3" in progress
+            and "低于采信分 1" in progress
+        )
+        assert "等待分窗 1" in progress
+        history = await resumed.db.read(jobs)
+        assert not any(t in str(history) for t in (parent, answer, report))
+        assert [
+            (r["processed"], r["added"], r["selected"])
+            for r in history
+            if r["kind"] == "summarize"
+        ] == [(5, 3, 3)]
+        access = await resumed.access(ME)
+        remembered = await resumed.recall(access, "你上次说过什么")
+        assert (
+            "答应陪练最后十六小节" in remembered["text"]
+            and "我当时的回复" in remembered["text"]
+        )
+        assert (
+            "拉错" not in remembered["text"] and "调好了琴弦" not in remembered["text"]
+        )
+        assert (
+            "答应陪练最后十六小节"
+            in (await resumed.recall(access, "你当时答应我什么"))["text"]
+        )
+        own = (await resumed.recall(access, "你还记得我吗"))["text"]
+        assert (
+            "总在最后一段拉错" in own
+            and "答应陪练" not in own
+            and "调好了琴弦" not in own
+        )
+        other = (await resumed.recall(access, "小林帮我做了什么"))["text"]
+        assert "小林帮我调好了琴弦" in other and "提到他人" in other
+        for who in (
+            replace(ME, persona_id="another"),
+            replace(ME, user_id="another"),
+            replace(ME, group_id=""),
+        ):
+            assert not (
+                await resumed.recall(await resumed.access(who), "你上次说过什么")
+            )["text"]
+        assert "已安排整理 1" in await resumed.summarize()
+        for _ in range(500):
+            if not await resumed.db.read(queue.pending_count):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("Empty model decision was not committed")
+        assert len(model.calls) == 3
+        latest = await resumed.summarize()
+        assert "没有待整理" in latest and "模型未选中" in latest and "新增 0" in latest
+    finally:
+        await resumed.close()
+
+
+async def test_summary_notifies_without_model_retry_when_paused_or_empty(tmp_path):
+    model = WindowModel()
+    paused = model.instance(tmp_path, use_llm=False)
+    await paused.open()
+    try:
+        await paused.capture(await paused.access(ME), "wait", "我做完纸船了")
+        assert "已暂停" in await paused.summarize()
+        assert not model.calls and await paused.db.read(queue.pending_count) == 1
+        assert not [
+            row for row in await paused.db.read(jobs) if row["kind"] == "summarize"
+        ]
+    finally:
+        await paused.close()
+
+
+async def test_window_and_interrupted_request_resume_exactly_once(tmp_path):
+    model = WindowModel()
+    text = "我喜欢玩桌游和DIY，你喜欢什么"
+    cfg = {"batch_messages": 2, "extract_interval_ms": 450}
+    first = model.instance(tmp_path, **cfg)
+    await first.open()
+    try:
+        assert await first.capture(await first.access(ME), "one", text)
+        assert not model.calls and await first.db.read(queue.pending_count) == 1
+    finally:
+        await first.close()
+    second = model.instance(tmp_path, **cfg)
+    await second.open()
+    try:
+        assert await second.capture(await second.access(ME), "two", "你平时玩什么")
+        assert await asyncio.wait_for(model.started.get(), 3) == [text, "你平时玩什么"]
+        assert await second.db.read(queue.pending_count) == 2
+    finally:
+        await second.close()
+    assert model.running == 0
+    model.release.set()
+    third = model.instance(tmp_path, **cfg)
+    await third.open()
+    try:
+        for _ in range(500):
+            if not await third.db.read(queue.pending_count):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("Durable queue did not drain")
+        assert len(model.calls) == 2 and model.calls[0][1] == model.calls[1][1]
+        assert model.calls[1][0] - model.calls[0][0] >= 0.40
+        assert not await third.capture(await third.access(ME), "one", text)
+        assert await third.db.read(
+            lambda c: [
+                tuple(r)
+                for r in c.execute("SELECT text,reinforcements,pinned FROM memories")
+            ]
+        ) == [("喜欢玩桌游和DIY", 0, 0)]
+        assert (
+            await third.db.read(
+                lambda c: c.execute(
+                    "SELECT text FROM evidence WHERE message_id='one'"
+                ).fetchone()[0]
+            )
+            == text
+        )
+        for question in ("我喜欢玩什么", "我有什么爱好", "我喜欢桌游吗"):
+            result = await third.recall(await third.access(ME), question)
+            assert (
+                "喜欢玩桌游和DIY" in result["text"]
+                and "你喜欢什么" not in result["text"]
+            )
+    finally:
+        await third.close()
+
+
+async def test_instant_burst_is_paced_bounded_and_preserves_per_thread_order(tmp_path):
+    model = WindowModel()
+    mem = model.instance(
+        tmp_path,
+        instant_llm=True,
+        queue_limit=10,
+        model_concurrency=3,
+        extract_concurrency=3,
+    )
+    await mem.open()
+    try:
+        for n in range(11):
+            # Two messages per thread, including the first two arriving back-to-back.
+            who = replace(ME, user_id=str(n // 2))
+            accepted = await mem.capture(await mem.access(who), str(n), f"合成消息{n}")
+            assert accepted == (n < 10)
+        assert any(s["state"] == "full" for s in mem.activity.recent)
+        assert await mem.db.read(queue.pending_count) == 10
+        async with asyncio.timeout(4):
+            assert await model.started.get() == ["合成消息0"]
+            assert await model.started.get() == ["合成消息2"]
+        assert model.peak == 2
+        await mem.pause(replace(ME, user_id="4"), True)
+        model.release.set()
+        for _ in range(600):
+            if not await mem.db.read(queue.pending_count):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError("Durable queue did not drain")
+        times = [t for t, _ in model.calls]
+        texts = [items[0] for _, items in model.calls]
+        assert all(len(items) == 1 for _, items in model.calls)
+        assert len(times) == 8 and all(
+            b - a >= 0.1 for a, b in zip(times, times[1:], strict=False)
+        )
+        assert all(
+            texts.index(f"合成消息{n}") < texts.index(f"合成消息{n + 1}")
+            for n in range(0, 8, 2)
+        )
+        assert not await mem.db.read(
+            lambda c: c.execute("SELECT 1 FROM memories").fetchone()
+        )
+    finally:
+        model.release.set()
+        await mem.close()
+
+
+async def test_paused_extraction_preserves_queue_and_migrates_unsent_immediate_sources(
+    tmp_path,
+):
+    model = WindowModel()
+    paused = model.instance(tmp_path, use_llm=False, batch_messages=2)
+    await paused.open()
+    try:
+
+        def legacy(c):
+            for i in range(2):
+                assert queue.capture(
+                    c,
+                    ME,
+                    str(i),
+                    f"会话消息{i}",
+                    time.time(),
+                    {**DEFAULTS, "instant_llm": True},
+                )
+            assert not queue.claim(
+                c, extraction=True, now=time.time(), config=paused.config
+            )
+
+        await paused.db.write(legacy)
+        assert not model.calls
+    finally:
+        await paused.close()
+    resumed = model.instance(tmp_path, batch_messages=2)
+    await resumed.open()
+    try:
+        assert await asyncio.wait_for(model.started.get(), 3) == [
+            "会话消息0",
+            "会话消息1",
+        ]
+        assert len(model.calls) == 1
+    finally:
+        model.release.set()
+        await resumed.close()
+
+
+async def test_smaller_windows_and_rate_limits_cannot_reorder_or_exhaust_waiting_evidence(
+    db,
+):
+    now = time.time()
+    old = {**DEFAULTS, "batch_messages": 4}
+    current = {**old, "batch_messages": 2, "daily_calls": 1}
+
+    def cycle(c):
+        for i in range(6):
+            assert queue.capture(c, ME, str(i), f"发言{i}", now, old)
+        assert queue.schedule(c, ME.thread, now, old, force=True)
+        c.execute(
+            "INSERT INTO quotas VALUES (?,1)", (date.fromtimestamp(now).isoformat(),)
+        )
+        assert not queue.claim(c, extraction=True, now=now, config=current)
+        assert diagnostics(c, current)["window_counts"]["quota_exhausted"]
+        assert c.execute("SELECT sum(attempts) FROM jobs").fetchone()[0] == 0
+        c.execute("DELETE FROM quotas")
+        first = queue.claim(c, extraction=True, now=now, config=current)
+        queue.defer_unsent(c, first, 30)
+        assert not queue.dispatchable(c, first, current)
+        assert not queue.claim(c, extraction=True, now=now + 10, config=current)
+        for offset in (0, 2, 4):
+            job = queue.claim(c, extraction=True, now=now + 60, config=current)
+            assert job["attempts"] == 1
+            assert [m.text for m in job["messages"]] == [
+                f"发言{offset}",
+                f"发言{offset + 1}",
+            ]
+            assert not queue.claim(c, extraction=True, now=now + 100, config=current)
+            assert queue.commit_batch(c, job, [], current) == 0
+        assert queue.pending_count(c) == 0
+
+    await db.write(cycle)
+
+
+async def test_long_window_survives_restart_and_caps_all_persisted_outputs(tmp_path):
+    """A 33-row read cap once hid larger windows, even after the idle timer fired."""
+    cfg = {**DEFAULTS, **PRESETS["light"], "extract_limit": 2}
+    assert cfg["batch_messages"] == 50
+    at = datetime.fromisoformat("2026-12-18T23:48:00+08:00").timestamp()
+    text = [
+        "刚刚约好去拿报告啦",
+        "明天下午三点半",
+        "我在东门等小林",
+        "我最近在学编曲",
+        "我每周练一次小提琴",
+    ]
+    text += [f"过程补充{i}" for i in range(45)]
+    first = Database(tmp_path)
+    await first.open()
+    try:
+
+        def start(c):
+            for i, body in enumerate(text[:40]):
+                assert queue.capture(
+                    c, ME, str(i), body, at + i, cfg, zone="Asia/Shanghai"
+                )
+            assert queue.claim(c, extraction=True, now=at + 40, config=cfg) is None
+            [window] = diagnostics(c, cfg)["window_counts"]["windows"]
+            assert (window["size"], window["ready_at"]) == (
+                40,
+                at + 39 + cfg["idle_seconds"],
+            )
+            assert body not in str(window)
+            assert not set(window) & set(ME.__dataclass_fields__)
+
+        await first.write(start)
+    finally:
+        await first.close()
+    db = Database(tmp_path)
+    await db.open()
+    try:
+
+        def lease(c):
+            queue.prepare(c, cfg, at + 40)
+            queue.tick(c, cfg, at + 40)
+            for i in range(40, 50):
+                assert queue.capture(
+                    c, ME, str(i), text[i], at + i, cfg, zone="Asia/Shanghai"
+                )
+            return queue.claim(c, extraction=True, now=at + 51, config=cfg)
+
+        job = await db.write(lease)
+        assert len(job["messages"]) == 50
+        stats = ExtractionStats()
+        prompts = []
+
+        async def model(prompt):
+            prompts.append(prompt)
+            base = {"importance": 0.4, "confidence": 0.95}
+            return json.dumps(
+                {
+                    "facts": [
+                        dict(
+                            base,
+                            kind="summary",
+                            evidence=[1, 2, 3],
+                            note="明天下午三点半约好去拿报告，在东门等小林",
+                        ),
+                        dict(base, kind="episode", evidence=[4], note="最近在学编曲"),
+                        dict(
+                            base, kind="episode", evidence=[5], note="每周练一次小提琴"
+                        ),
+                    ]
+                }
+            )
+
+        drafts = await extract(job["messages"], cfg, model, stats=stats)
+        [prompt] = prompts
+        rows = json.loads(prompt.splitlines()[-1])
+        assert [r["text"] for r in rows] == text
+        assert (rows[0]["date"], rows[-1]["date"], rows[-1]["weekday"]) == (
+            "2026-12-18T23:48:00+08:00",
+            "2026-12-18T23:48:49+08:00",
+            "星期五",
+        )
+        assert "最多 2 条" in prompt
+        assert len(drafts) == 2 and stats.limited == 1 and stats.selected == 4
+        assert (
+            drafts[0].event_at
+            == datetime.fromisoformat("2026-12-19T15:30:00+08:00").timestamp()
+        )
+        assert drafts[0].valid_from == at + 2
+        assert drafts[0].text == "明天下午三点半约好去拿报告，在东门等小林"
+
+        def commit(c):
+            # Recheck the effective cap even for a stale worker with a larger budget.
+            stricter = {**cfg, "extract_limit": 1}
+            assert (
+                queue.commit_batch(
+                    c, job, drafts, stricter, now=at + 86400, stats=stats
+                )
+                == 1
+            )
+            assert queue.commit_batch(c, job, drafts, stricter, now=at + 86401) == 0
+            [saved] = c.execute("SELECT text,kind FROM memories")
+            assert tuple(saved) == (drafts[0].text, "summary")
+            assert [
+                r[0]
+                for r in c.execute(
+                    "SELECT e.text FROM evidence e JOIN memory_evidence l ON e.id=l.evidence_id ORDER BY e.at"
+                )
+            ] == text[:3]
+            assert queue.pending_count(c) == 0
+            [report] = jobs(c)
+            assert report["selected"] == 3
+            assert (
+                report["processed"],
+                report["summaries"],
+                report["limited"],
+                report["first_at"],
+                report["last_at"],
+            ) == (50, 1, 2, at, at + 49)
+
+        await db.write(commit)
+    finally:
+        await db.close()
+
+
+async def test_default_scope_changes_only_future_admissions_and_preserves_cached_access(
+    tmp_path,
+):
+    """Switch during extraction, retaining queued scopes, revisions and old grants."""
+
+    class Native(dict):
+        async def save_config_async(self, updated):
+            self.update(updated)
+            return True
+
+    model = WindowModel()
+    incoming = "我刚完成了木刻小船"
+    next_one = "我昨天完成了帆布背包"
+    model.decisions = {
+        incoming: {"note": "刚完成木刻小船"},
+        next_one: {"note": "昨天完成帆布背包"},
+    }
+    native = Native(
+        nested(
+            {
+                **DEFAULTS,
+                "extract_provider": "windows",
+                "mode": "keyword",
+                "extract_interval_ms": 100,
+                "default_scope": "session",
+            }
+        )
+    )
+    mem = Memory(SimpleNamespace(get_all_providers=lambda: [model]), native, tmp_path)
+    here = replace(ME, group_id="", source_session_id="adapter:FriendMessage:author")
+    another = replace(here, conversation_id="later")
+    persona = replace(here, persona_id="another")
+
+    async def change(scope):
+        await mem.configure({**mem.config, "default_scope": scope}, version(mem.config))
+
+    async def lookup(who, topic):
+        return (await mem.recall(await mem.access(who), topic, explicit=True))["text"]
+
+    def snapshot(c):
+        return [
+            list(map(tuple, c.execute(sql)))
+            for sql in (
+                "SELECT * FROM memories ORDER BY id",
+                "SELECT * FROM evidence ORDER BY id",
+                "SELECT * FROM memory_evidence ORDER BY memory_id,evidence_id",
+                "SELECT * FROM memory_sources ORDER BY memory_id,uid",
+            )
+        ]
+
+    await mem.open()
+    try:
+        access = await mem.access(here)
+        await mem.note(access, "我喜欢喝乌龙茶", key="first")
+        assert "乌龙茶" in await lookup(here, "乌龙茶")
+        assert not await lookup(another, "乌龙茶")
+        assert await mem.capture(access, "one", incoming)
+        await mem.summarize()
+        assert await asyncio.wait_for(model.started.get(), 3) == [incoming]
+        assert await mem.capture(access, "two", next_one)
+        stored = await mem.db.read(snapshot)
+        await change("user")
+        assert stored == await mem.db.read(snapshot)
+        assert not await lookup(another, "乌龙茶")
+        assert not await lookup(persona, "乌龙茶")
+        assert "乌龙茶" in await lookup(here, "乌龙茶")
+        assert await mem.capture(await mem.access(here), "three", "之后再聊")
+        model.release.set()
+        assert await asyncio.wait_for(model.started.get(), 4) == [next_one]
+        for _ in range(400):
+            if await mem.db.read(queue.pending_count) == 1:
+                break
+            await asyncio.sleep(0.01)
+        assert await mem.db.read(queue.pending_count) == 1
+        assert [m for _, m in model.calls] == [[incoming], [next_one]]
+        assert await mem.db.read(
+            lambda c: list(
+                map(tuple, c.execute("SELECT text,scope FROM memories ORDER BY id"))
+            )
+        ) == [
+            ("我喜欢喝乌龙茶", "session"),
+            ("刚完成木刻小船", "session"),
+            ("昨天完成帆布背包", "session"),
+        ]
+        assert not await lookup(another, "木刻小船")
+        assert not await lookup(persona, "帆布背包")
+        await mem.note(await mem.access(here), "我喜欢喝乌龙茶", key="again")
+        assert "乌龙茶" in await lookup(persona, "乌龙茶")
+        await change("persona_user")
+        assert "乌龙茶" in await lookup(persona, "乌龙茶")
+        await mem.note(await mem.access(here), "我喜欢听昆曲", key="four")
+        assert "昆曲" in await lookup(another, "昆曲")
+        assert not await lookup(persona, "昆曲")
+        assert not await lookup(replace(here, group_id="elsewhere"), "昆曲")
+        assert await mem.db.read(
+            lambda c: list(
+                map(
+                    tuple,
+                    c.execute(
+                        "SELECT scope,revision,reinforcements FROM memories WHERE text='我喜欢喝乌龙茶' ORDER BY id"
+                    ),
+                )
+            )
+        ) == [("session", 1, 0), ("user", 1, 0)]
+    finally:
+        model.release.set()
+        await mem.close()

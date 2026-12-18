@@ -7,8 +7,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import date
 from typing import Any
+from urllib.parse import unquote
 
 from .access import Access, Identity, digest, visibility
+from .origin import HostTurn
 from .recall.schema import index_evidence, index_memory
 from .write import (
     KINDS,
@@ -63,6 +65,9 @@ def source(
     reply_to: str = "",
     provider: str = "",
     processed: bool = False,
+    zone: str = "",
+    capture_scope: str = "",
+    link: HostTurn | None = None,
 ) -> Message | None:
     """Persist a sanitized fragment once, even across redelivery or deletion.
 
@@ -75,7 +80,10 @@ def source(
         role: Trusted source label.
         reply_to: Optional referenced platform message ID.
         provider: Resolved provider instance at capture time.
+        capture_scope: Private scope frozen when entering the durable queue.
+        zone: AstrBot calendar zone at admission, if available.
         processed: Whether this is an immediate manual record.
+        link: Verified WebChat user history row for this source, if available.
 
     Returns:
         A reference for the extractor or None for a repeated or rejected fragment.
@@ -83,16 +91,19 @@ def source(
     text = clean(text)
     if (
         not text
-        or role not in ("user", "image", "manual")
+        or role not in ("user", "image", "manual", "assistant")
         or not 0 < len(message_id) <= 256
     ):
         return None
     thread = who.thread
-    uid = digest(thread, message_id, "user" if role == "manual" else role)
+    uid = digest(
+        thread, link.key if link else message_id, "user" if role == "manual" else role
+    )
     if conn.execute(
         "SELECT 1 FROM evidence WHERE uid=? UNION ALL "
-        "SELECT 1 FROM erasures WHERE kind='evidence' AND key=? LIMIT 1",
-        (uid, uid),
+        "SELECT 1 FROM erasures WHERE kind='evidence' AND key=? UNION ALL "
+        "SELECT 1 FROM memory_sources WHERE uid=? LIMIT 1",
+        (uid, uid, uid),
     ).fetchone():
         return None
     ref = insert(
@@ -104,22 +115,38 @@ def source(
             "thread": thread,
             "uid": uid,
             "message_id": message_id,
-            "sender": who.user_id,
+            "turn_id": link.turn_id if link else "",
+            "sender": unquote(who.bot_id.partition("@")[0])
+            if role == "assistant"
+            else who.user_id,
             "text": text,
             "at": at,
+            "timezone": zone,
+            "capture_scope": capture_scope,
             "role": role,
             "reply_to": reply_to[:256],
             "provider": provider[:256],
             "processed": int(processed),
         },
     )
+    if link:
+        conn.execute(
+            "INSERT INTO turn_links VALUES (?,?,?)",
+            (uid, link.history_id, link.origin_hash),
+        )
     index_evidence(conn, ref, text)
+    if role == "assistant":
+        return Message(
+            ref, text, at, role, reply_to, provider, message_id, zone, capture_scope
+        )
     conn.execute(
         "INSERT INTO activity_days VALUES(?,?,?,1,?) "
         "ON CONFLICT(owner_id,persona_id,day) DO UPDATE SET count=count+1,last_at=max(last_at,excluded.last_at)",
         (who.owner, who.persona_id, date.fromtimestamp(at).isoformat(), at),
     )
-    return Message(ref, text, at, role, reply_to)
+    return Message(
+        ref, text, at, role, reply_to, provider, message_id, zone, capture_scope
+    )
 
 
 def present(row: Mapping[str, Any], config: Config, now: float | None = None) -> Row:
@@ -277,7 +304,7 @@ def remember(
     if not draft.evidence_ids:
         raise ValueError("缺少来源证据")
     refs = conn.execute(
-        f"SELECT id,thread,at,role FROM evidence WHERE id IN ({','.join('?' for _ in draft.evidence_ids)})",
+        f"SELECT id,uid,thread,at,role FROM evidence WHERE id IN ({','.join('?' for _ in draft.evidence_ids)})",
         draft.evidence_ids,
     ).fetchall()
     if len(refs) != len(set(draft.evidence_ids)) or any(
@@ -394,6 +421,10 @@ def remember(
     conn.executemany(
         "INSERT OR IGNORE INTO memory_evidence(memory_id,evidence_id) VALUES (?,?)",
         ((mid, eid) for eid in draft.evidence_ids),
+    )
+    conn.executemany(
+        "INSERT OR IGNORE INTO memory_sources(memory_id,uid) VALUES (?,?)",
+        ((mid, row["uid"]) for row in refs),
     )
     conn.executemany(
         "INSERT OR IGNORE INTO entities VALUES (?,?,?,?)",
@@ -516,13 +547,29 @@ def stage_erasure(
     )
 
 
-def erase_staged(conn: sqlite3.Connection) -> int:
-    """Commit a staged deletion in its original transaction, retaining only tombstones."""
+def discard_fragments(
+    conn: sqlite3.Connection, pending: Iterable[int] | None = None
+) -> int:
+    """Retire only unprocessed sources or finish an explicitly staged deletion.
+
+    Args:
+        conn: Serialized writer in the caller's transaction.
+        pending: Pending IDs to retire. Omit only after staging a deletion.
+
+    Returns:
+        Number of removed fragments. Invalidating a lease keeps its other
+        unprocessed members eligible for a fresh batch.
+    """
+    if pending is not None:
+        conn.execute(
+            "CREATE TEMP TABLE IF NOT EXISTS fragments(id INTEGER PRIMARY KEY)"
+        )
+        conn.execute("DELETE FROM fragments")
+        conn.executemany(
+            "INSERT OR IGNORE INTO fragments SELECT id FROM evidence WHERE id=? AND processed=0",
+            ((i,) for i in pending),
+        )
     now = time.time()
-    conn.execute(
-        "INSERT OR REPLACE INTO erasures SELECT 'memory',uid,? FROM memories WHERE id IN wipe",
-        (now,),
-    )
     conn.execute(
         "INSERT OR REPLACE INTO erasures SELECT 'evidence',uid,? FROM evidence WHERE id IN fragments",
         (now,),
@@ -540,20 +587,47 @@ def erase_staged(conn: sqlite3.Connection) -> int:
         "AND state IN ('running','pending','failed')"
     )
     conn.execute(
+        "DELETE FROM buffers WHERE thread IN (SELECT thread FROM evidence WHERE id IN fragments) "
+        "AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.thread=buffers.thread "
+        "AND e.processed=0 AND e.job_id IS NULL AND e.id NOT IN fragments)"
+    )
+    conn.execute(
+        "DELETE FROM turn_links WHERE uid IN (SELECT uid FROM evidence WHERE id IN fragments) "
+        "AND NOT EXISTS (SELECT 1 FROM memory_sources s WHERE s.uid=turn_links.uid)"
+    )
+    removed = conn.execute("DELETE FROM evidence WHERE id IN fragments").rowcount
+    conn.execute("DELETE FROM fragments")
+    return removed
+
+
+def erase_staged(conn: sqlite3.Connection) -> int:
+    """Commit a staged deletion in its original transaction, retaining only tombstones."""
+    now = time.time()
+    conn.execute(
+        "INSERT OR REPLACE INTO erasures SELECT 'memory',uid,? FROM memories WHERE id IN wipe",
+        (now,),
+    )
+    conn.execute(
+        "DELETE FROM decisions WHERE owner_id IN "
+        "(SELECT owner_id FROM evidence WHERE id IN fragments "
+        "UNION SELECT owner_id FROM memories WHERE id IN wipe)"
+    )
+    conn.execute(
         "DELETE FROM activity_days WHERE (owner_id,persona_id) IN "
         "(SELECT owner_id,persona_id FROM evidence WHERE id IN fragments "
         "UNION SELECT owner_id,persona_id FROM wipe_profiles)"
     )
     conn.execute("DELETE FROM profiles WHERE (owner_id,persona_id) IN wipe_profiles")
     conn.execute(
-        "DELETE FROM buffers WHERE thread IN (SELECT thread FROM evidence WHERE id IN fragments) "
-        "AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.thread=buffers.thread "
-        "AND e.processed=0 AND e.job_id IS NULL AND e.id NOT IN fragments)"
+        "INSERT OR IGNORE INTO erasures SELECT 'evidence',uid,? FROM memory_sources "
+        "WHERE memory_id IN wipe AND uid NOT LIKE 'legacy:%' "
+        "AND NOT EXISTS (SELECT 1 FROM memory_sources other WHERE other.uid=memory_sources.uid "
+        "AND other.memory_id NOT IN wipe)",
+        (now,),
     )
-    conn.execute("DELETE FROM evidence WHERE id IN fragments")
+    discard_fragments(conn)
     removed = conn.execute("DELETE FROM memories WHERE id IN wipe").rowcount
-    conn.execute("DELETE FROM decisions")
-    for table in ("wipe", "fragments", "wipe_profiles"):
+    for table in ("wipe", "wipe_profiles"):
         conn.execute(f"DELETE FROM {table}")
     return removed
 

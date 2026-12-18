@@ -18,6 +18,7 @@ import {
 import { arrange, nodeColor, type MapNode, type MapEdge } from '../network'
 import type { Graph } from '../types'
 import { compact } from '../format'
+import { qqName, requestQQ } from '../qq'
 
 const props = defineProps<{ graph: Graph; selected: string; neighbors: string[]; path: string[] }>()
 const emit = defineEmits<{ select: [id: string] }>()
@@ -80,7 +81,7 @@ const screen = computed(() =>
     const x = n.x * zoom.value + tx.value
     const y = n.y * zoom.value + ty.value
     const r = Math.max(5, Math.min(40, n.r * Math.pow(zoom.value, 0.6)))
-    return { ...n, x, y, r }
+    return { ...n, label: n.identity ? qqName(n.identity) : n.label, x, y, r }
   }),
 )
 const positions = computed(() => new Map(screen.value.map((n) => [n.id, n])))
@@ -131,6 +132,31 @@ const labels = computed(() => {
   }
   return out
 })
+
+// Only visible labels need directory lookups. Keep the in-flight entries
+// across pan, zoom and layout updates instead of re-queuing the graph.
+const visibleNames = new Map<string, () => void>()
+watch(labels, (shown) => {
+  const next = new Set<string>()
+  for (const node of shown) {
+    const identity = positions.value.get(node.id)?.identity
+    if (!identity) continue
+    const key = JSON.stringify(identity)
+    next.add(key)
+    if (!visibleNames.has(key)) {
+      const cancel = requestQQ(identity)
+      if (cancel) visibleNames.set(key, cancel)
+    }
+    if (next.size >= 20) break
+  }
+  for (const [key, cancel] of visibleNames) {
+    if (!next.has(key)) {
+      cancel()
+      visibleNames.delete(key)
+    }
+  }
+})
+onBeforeUnmount(() => visibleNames.forEach((cancel) => cancel()))
 
 type Point = { x: number; y: number }
 const pointers = new Map<number, Point>()
@@ -228,7 +254,7 @@ onBeforeUnmount(() => {
       ref="view"
       role="group"
       tabindex="0"
-      aria-label="记忆图谱。方向键平移，加减键缩放，Home 复位。"
+      aria-label="记忆图谱。方向键平移，加减键缩放，Home 复位"
       class="map-svg"
       :viewBox="'0 0 ' + width + ' ' + height"
       @wheel.prevent="wheel"

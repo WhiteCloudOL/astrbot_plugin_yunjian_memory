@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+import { suggestions } from '../choices'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
   Activity,
@@ -33,10 +35,8 @@ const task = ref('')
 const selected = shallowRef<Routes['usage'][0]>(bounds(start.value, end.value))
 const usage = useLoad(() => post('usage', selected.value))
 const data = computed(() => usage.value!)
-const modelList = computed(() => [
-  ...new Set([...(usage.value?.models ?? []), ...(overview.value?.models ?? []).map((m) => m.id)]),
-])
-const tasks = ['recall', 'chat', 'extract', 'embedding', 'rerank', 'deep', 'tool']
+const modelList = computed(() => usage.value?.models ?? [])
+const tasks = computed(() => usage.value?.tasks ?? [])
 const breakdown: { key: keyof TokenUsage; name: string; color: string }[] = [
   { key: 'extract', name: '记忆提取', color: 'var(--plot-blue)' },
   { key: 'embedding', name: '向量化', color: 'var(--plot-teal)' },
@@ -61,6 +61,10 @@ const series = computed(() =>
   seriesGroups[group.value].map((b) => ({ ...b, values: data.value.trend.map((row) => row[b.key]) })),
 )
 const maxUsage = computed(() => Math.max(1, ...breakdown.map((b) => data.value[b.key])))
+const sourceLabels: Record<string, string> = { extract: '记忆提取', deep: '深度校验' }
+function tokenValue(n: number | null) {
+  return n == null ? '未报告' : numberText(n)
+}
 const latencyKeys = ['p50', 'p95', 'p99'] as const
 function search() {
   selected.value = {
@@ -86,40 +90,31 @@ watch(changed, () => void usage.run())
     <header class="page-head">
       <div>
         <h1>用量与性能</h1>
-        <p>查看模型返回的实际用量、插件估算和本地资源开销。</p>
+        <p>仅统计云笺发起的模型请求。记忆注入单独估算，不计入模型输入，主聊天和其他插件的用量不在此列</p>
       </div>
     </header>
     <form class="filter-row" @submit.prevent="search">
       <label class="field">从<input type="date" v-model="start" :max="end" /></label>
       <label class="field">至<input type="date" v-model="end" :min="start" /></label>
       <label class="field"
-        >人格<input
-          v-model.trim="persona"
-          type="text"
-          list="usage-personas"
-          maxlength="256"
-          placeholder="全部人格"
+        >人格<Choice
+          aria-label="人格"
+          v-model="persona"
+          free
+          :options="suggestions(overview?.personas, '全部人格')"
         />
-        <datalist id="usage-personas">
-          <option v-for="p in overview?.personas" :key="p" :value="p" />
-        </datalist>
       </label>
       <label class="field"
-        >模型<input
-          v-model.trim="model"
-          type="text"
-          list="usage-models"
-          maxlength="256"
-          placeholder="全部模型"
-        />
-        <datalist id="usage-models"><option v-for="m in modelList" :key="m" :value="m" /></datalist>
+        >模型<Choice aria-label="模型" v-model="model" free :options="suggestions(modelList, '全部模型')" />
       </label>
       <label class="field"
-        >任务类型<select v-model="task">
-          <option value="">全部任务</option>
-          <option v-for="t in tasks" :key="t" :value="t">{{ taskLabels[t] || t }}</option>
-        </select></label
-      >
+        >任务类型<Choice
+          v-model="task"
+          :options="[
+            { value: '', label: '全部任务' },
+            ...tasks.map((t) => ({ value: t, label: taskLabels[t] || t })),
+          ]"
+      /></label>
       <div class="row tight">
         <button class="btn primary" type="submit" :disabled="usage.busy"><Filter />筛选</button>
         <button class="icon-btn" type="button" aria-label="清除用量筛选" @click="reset">
@@ -159,8 +154,10 @@ watch(changed, () => void usage.run())
               </dd>
             </div>
             <div>
-              <dt>额外记忆注入</dt>
-              <dd>{{ numberText(data.injected) }}<small>Token</small></dd>
+              <dt>记忆注入估算</dt>
+              <dd>
+                {{ numberText(data.injected) }}<small>{{ data.estimate_source }} 估算 · Token</small>
+              </dd>
             </div>
           </dl>
           <TrendChart
@@ -170,7 +167,7 @@ watch(changed, () => void usage.run())
             :labels="chartDays(data.trend)"
             :height="219"
           />
-          <State v-else compact title="暂无用量数据" hint="尝试扩大时间范围，或等待消息处理完成。" />
+          <State v-else compact title="暂无用量数据" hint="尝试扩大时间范围，或等待消息处理完成" />
         </section>
         <section class="panel stack model-panel">
           <h2 class="row"><Cpu class="accent" />模型用量</h2>
@@ -186,10 +183,57 @@ watch(changed, () => void usage.run())
           </div>
           <hr class="divider" />
           <p class="hint">
-            模型未返回完整用量时，插件会单独记录估算。统计用于排查开销，最终费用请以提供商账单为准。
+            只统计插件请求，优先使用模型实际返回的用量。缺少用量时采用
+            {{ data.estimate_source }} 估算，费用以供应商账单为准
           </p>
         </section>
       </div>
+      <section class="panel stack provider-cache">
+        <header class="panel-head">
+          <h2 class="row"><Gauge class="accent" />供应商输入缓存</h2>
+          <small class="muted">按已报告缓存明细的输入 Token 加权</small>
+        </header>
+        <div class="provider-metrics">
+          <div class="inset stack tight">
+            <span class="hint">输入命中率</span>
+            <strong class="accent cache">{{
+              data.provider_cache_rate == null ? '未报告' : percent(data.provider_cache_rate, 2)
+            }}</strong>
+            <div v-if="data.provider_cache_rate != null" class="progress">
+              <span :style="{ width: percent(data.provider_cache_rate, 2) }"></span>
+            </div>
+          </div>
+          <dl class="kv">
+            <dt>命中</dt>
+            <dd>{{ tokenValue(data.cache_read) }}<span v-if="data.cache_read != null"> Token</span></dd>
+            <dt>未命中</dt>
+            <dd>{{ tokenValue(data.cache_miss) }}<span v-if="data.cache_miss != null"> Token</span></dd>
+            <dt>其中写入缓存</dt>
+            <dd>{{ tokenValue(data.cache_write) }}<span v-if="data.cache_write != null"> Token</span></dd>
+          </dl>
+        </div>
+        <div v-if="data.sources.length" class="sources">
+          <div v-for="s in data.sources" :key="s.task" class="source">
+            <strong>{{ sourceLabels[s.task] || s.task }}</strong>
+            <span><small>实际输入</small>{{ numberText(s.input) }}</span>
+            <span><small>实际输出</small>{{ numberText(s.output) }}</span>
+            <span><small>命中</small>{{ tokenValue(s.cache_read) }}</span>
+            <span><small>未命中</small>{{ tokenValue(s.cache_miss) }}</span>
+            <span
+              ><small>输入命中率</small
+              >{{ s.provider_cache_rate == null ? '未报告' : percent(s.provider_cache_rate, 2) }}</span
+            >
+            <span
+              ><small>报告明细 / 记录</small>{{ numberText(s.reported) }} /
+              {{ numberText(s.samples) }}</span
+            >
+          </div>
+        </div>
+        <p class="hint">
+          命中率 = 命中 ÷（命中 +
+          未命中）。只计云笺请求中供应商已报告的缓存明细。未报告或只有估算值的记录不参与计算
+        </p>
+      </section>
       <div class="grid lower">
         <section class="panel stack">
           <h2 class="row"><Timer class="accent" />检索延迟</h2>
@@ -214,25 +258,28 @@ watch(changed, () => void usage.run())
           </dl>
         </section>
         <section class="panel stack">
-          <h2 class="row"><Gauge class="accent" />缓存使用</h2>
+          <h2 class="row"><Gauge class="accent" />本地检索缓存</h2>
           <div class="inset stack tight">
-            <span class="hint">本地命中率</span>
-            <strong class="accent cache">{{ percent(data.cache_rate) }}</strong>
-            <div v-if="data.cache_rate !== null" class="progress">
-              <span :style="{ width: percent(data.cache_rate) }"></span>
+            <span class="hint">按缓存检查次数统计</span>
+            <strong class="accent cache">{{
+              data.cache_rate == null ? '暂无样本' : percent(data.cache_rate, 2)
+            }}</strong>
+            <div v-if="data.cache_rate != null" class="progress">
+              <span :style="{ width: percent(data.cache_rate, 2) }"></span>
             </div>
           </div>
           <dl class="kv">
-            <dt>提供商命中</dt>
-            <dd>{{ data.cache_read == null ? '不可用' : numberText(data.cache_read) + ' Token' }}</dd>
-            <dt>提供商未命中</dt>
-            <dd>{{ data.cache_miss == null ? '不可用' : numberText(data.cache_miss) + ' Token' }}</dd>
+            <dt>命中 / 检查</dt>
+            <dd>{{ numberText(data.hits) }} / {{ numberText(data.checks) }} 次</dd>
           </dl>
-          <p class="hint">提供商未返回的缓存指标显示为「不可用」。</p>
+          <p class="hint">
+            包含本地候选、关系、查询向量和重排结果的复用。一次召回可能检查多项，也可能不检查。与供应商缓存和
+            Token 估算复用分别统计
+          </p>
         </section>
         <section class="panel stack">
           <h2 class="row"><Database class="accent" />当前资源</h2>
-          <p class="hint">当前全库状态，不随历史用量筛选变化。</p>
+          <p class="hint">当前全库状态，不随历史用量筛选变化</p>
           <dl class="kv">
             <dt>数据库体积</dt>
             <dd>{{ bytes(data.db_bytes) }}</dd>
@@ -287,6 +334,51 @@ watch(changed, () => void usage.run())
 }
 .metric-grid dd {
   font-size: clamp(21px, 1.9vw, 29px);
+}
+.provider-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: center;
+  gap: clamp(20px, 4vw, 70px);
+}
+.source {
+  display: grid;
+  grid-template-columns: 1.1fr repeat(6, minmax(0, 1fr));
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+  font-size: 14px;
+}
+.source span {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.source small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+@media (max-width: 910px) {
+  .source {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .source strong {
+    grid-column: 1/-1;
+  }
+  .source span {
+    text-align: left;
+  }
+}
+@media (max-width: 580px) {
+  .provider-metrics {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+  .source {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .cache {
   font-size: 29px;

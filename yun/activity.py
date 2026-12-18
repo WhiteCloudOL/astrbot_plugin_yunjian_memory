@@ -1,5 +1,7 @@
 """Report committed memory writes and completed retrievals through AstrBot."""
 
+from collections import deque
+from time import time
 from typing import Literal
 
 from astrbot.api import logger
@@ -23,6 +25,12 @@ class ActivityLog:
 
     def __init__(self, level: str) -> None:
         self.level = level
+        self.recent: deque[Row] = deque(maxlen=32)
+
+    def mark(self, state: str) -> None:
+        """Keep a bounded, in-memory trail containing only statuses and timestamps."""
+        self.recent.appendleft({"state": state, "at": time()})
+        self.debug("activity state=%s", state)
 
     def debug(self, message: str, *args: int | float | str) -> None:
         """Send intermediate steps to the plugin logger only at DEBUG."""
@@ -31,11 +39,13 @@ class ActivityLog:
 
     def write(
         self,
-        source: Literal["automatic", "manual", "dashboard"],
+        source: Literal["automatic", "manual", "dashboard", "instant"],
         counts: WriteCounts,
     ) -> None:
         """Report only successfully committed operations, including consolidation."""
         total = counts.added + counts.revised + counts.merged
+        if total:
+            self.mark(source)
         if not total or self.level == "关闭":
             return
         if self.level == "详细":
@@ -64,6 +74,7 @@ class ActivityLog:
             result: Final authorized result, empty if a stale read was rejected.
             injected: Estimated tokens actually appended to the current chat request.
         """
+        self.mark("recalled" if result.get("selected") else "miss")
         if self.level == "关闭":
             return
         if not result or not result["budget"]:

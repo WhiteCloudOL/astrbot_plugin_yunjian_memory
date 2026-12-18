@@ -281,6 +281,46 @@ async def test_prompt_budget_covers_markup_and_rejects_tool_instructions(db):
     assert not small["selected"] and not small["text"] and not small["tokens"]
 
 
+async def test_legacy_technical_moods_are_excluded_without_mutating_the_record(db):
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    old = await db.write(
+        lambda c: save(c, "old", "我先看看程序崩溃前的输出", kind="emotion")
+    )
+    result = await engine.search(
+        OWN, "还记得程序崩溃前的输出吗？", explicit=True, now=NOW
+    )
+    assert not result["text"]
+    assert any(
+        c["id"] == old and "技术故障" in c["reason"] for c in result["candidates"]
+    )
+    assert (await db.read(lambda c: checked(c, OWN, old)))["state"] == "active"
+
+
+async def test_custom_review_and_context_keep_prompts_separate_and_budgeted(db):
+    reviewer = Review()
+    settings = {
+        **DEFAULTS,
+        "deep_llm": True,
+        "prompt_verify": "优先核对地点 {question}",
+        "prompt_inject": "自然引用 <材料>，不猜测",
+    }
+    engine = RecallEngine(db, reviewer, settings)
+    await db.write(lambda c: save(c, "a", "石桥照片使用了青色滤镜。"))
+    await db.write(lambda c: save(c, "b", "石桥照片使用了红色滤镜。"))
+    question = "详细说说我的石桥照片用了哪些滤镜？"
+    result = await engine.search(OWN, question, mode="deep", now=NOW)
+    [prompt] = reviewer.prompts
+    assert "优先核对地点 {question}" in prompt and "只使用候选" in prompt
+    assert "自然引用" not in prompt and "优先核对" not in result["text"]
+    assert "自然引用 &lt;材料&gt;" in result["text"]
+    assert result["tokens"] <= result["budget"] and len(result["selected"]) == 1
+    settings["prompt_inject"] = "很长的提示" * 40
+    limited = await engine.search(
+        OWN, question, mode="keyword", now=NOW, max_tokens=130
+    )
+    assert not limited["selected"] and not limited["text"]
+
+
 async def test_literal_names_disambiguate_and_closed_plans_stay_closed(db):
     engine = RecallEngine(db, Review(), DEFAULTS)
 
@@ -353,10 +393,12 @@ async def test_remote_failures_return_only_valid_local_evidence(db):
     review.answer = '{"keep":[]}'
     assert not (await engine.search(OWN, question, mode="deep", now=NOW))["text"]
     review.resume.clear()
+    before_timeout = len(review.prompts)
     fallback = await engine.search(
         OWN, question, mode="deep", retrieval_ms=180, now=NOW
     )
     assert fallback["degraded"] and fallback["text"] == local["text"]
+    assert len(review.prompts) == before_timeout
 
 
 @pytest.mark.parametrize("fts", [True, False])
@@ -478,3 +520,131 @@ async def test_other_members_public_profiles_do_not_override_the_speaker(db):
         Access(me, DEFAULTS), "群里我说过自己的生日是哪天？", now=NOW
     )
     assert "三月四日" in result["text"] and "四月十日" not in result["text"]
+
+
+async def test_speaker_browse_and_continuation_share_event_bounds_not_display_names(db):
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    first = await db.write(
+        lambda c: save(
+            c, "1", "我给山茶花拍了照。", at=NOW - 12 * DAY, event_at=NOW - 2 * DAY
+        )
+    )
+    second = await db.write(lambda c: save(c, "2", "我在听民谣。", at=NOW - DAY))
+    await db.write(
+        lambda c: save(
+            c,
+            "3",
+            "同名用户的私密资料。",
+            who=replace(ME, user_id="b"),
+            scope="persona",
+        )
+    )
+    await db.write(
+        lambda c: save(
+            c, "4", "另一个群的山茶花。", who=replace(ME, group_id="another")
+        )
+    )
+    result = await engine.search(OWN, "你还记得我吗？", now=NOW)
+    assert (
+        result["keywords"] == [] and result["selected"] and "同名" not in repr(result)
+    )
+    assert "另一个群" not in repr(result)
+    result = await engine.search(
+        OWN,
+        "",
+        speaker=True,
+        summaries_only=True,
+        now=NOW,
+        start=NOW - 2 * DAY,
+        end=NOW - DAY,
+        excluded=(),
+    )
+    assert [r["id"] for r in result["selected"]] == [first]
+    result = await engine.search(
+        OWN, "", speaker=True, summaries_only=True, now=NOW, excluded=(first,)
+    )
+    assert [r["id"] for r in result["selected"]] == [second]
+    assert not (await engine.search(OWN, "", now=NOW))["selected"]
+
+
+async def test_other_sessions_is_an_additional_filter_on_authenticated_private_grants(
+    db,
+):
+    """Keep ordinary and cross-window caches separate without widening the read boundary."""
+    old = replace(ME, conversation_id="older")
+    foreign = replace(
+        old, source_session_id="webchat:other", conversation_id="elsewhere"
+    )
+
+    def populate(c):
+        local = save(c, "now", "这次去听了音乐会")
+        earlier = save(c, "older", "在小剧院排练", who=old)
+        earlier2 = save(c, "elsewhere", "在美术馆看展览", who=foreign)
+        save(c, "limited", "之前看了电影", who=old, scope="session")
+        save(
+            c,
+            "public",
+            "认识了新朋友",
+            who=replace(old, user_id="bob"),
+            scope="persona",
+        )
+        save(c, "group", "在群里讨论菜谱", who=replace(old, group_id="abc"))
+        save(
+            c,
+            "persona",
+            "写了一篇日志",
+            who=replace(old, persona_id="sun"),
+            scope="user",
+        )
+        save(c, "otherbot", "上台唱歌", who=replace(old, bot_id="another"))
+        return local, earlier, earlier2
+
+    local, earlier, earlier2 = await db.write(populate)
+    opts = {**DEFAULTS, "group_to_private": True, "mode": "keyword"}
+    engine = RecallEngine(db, Review(), opts)
+
+    async def ids(who=ME, policy=opts, other=True, excluded=()):
+        result = await engine.search(
+            Access(who, policy),
+            "",
+            speaker=True,
+            other_sessions=other,
+            excluded=excluded,
+            summaries_only=True,
+            now=NOW,
+        )
+        return {row["id"] for row in result["candidates"]}
+
+    assert local in await ids(other=False)
+    assert await ids() == {earlier, earlier2}
+    assert await ids(excluded=(earlier,)) == {earlier2}
+    assert local in await ids(other=False)
+    assert await ids(
+        policy={**opts, "isolated_sessions": [foreign.source_session_id]}
+    ) == {earlier}
+    assert not await ids(policy={**opts, "isolated_sessions": [ME.source_session_id]})
+    assert not await ids(replace(ME, conversation_id=""))
+    assert not await ids(replace(ME, user_id="bob"))
+
+
+async def test_repeated_fact_removes_only_itself_and_keeps_deliberate_verification(db):
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    one = await db.write(
+        lambda c: save(
+            c, "1", "石桥照片用了青色滤镜，拍于凌晨。", claim="石桥照片用了青色滤镜"
+        )
+    )
+    two = await db.write(lambda c: save(c, "2", "石桥照片的作者是小柚。"))
+    result = await engine.search(
+        OWN, "石桥照片用了青色滤镜，石桥照片的作者是谁？", now=NOW, omit_echo=True
+    )
+    assert [r["id"] for r in result["selected"]] == [two]
+    verification = await engine.search(
+        OWN, "核实原话：石桥照片用了青色滤镜，对不对？", now=NOW, omit_echo=True
+    )
+    assert one in {r["id"] for r in verification["selected"]}
+    assert "凌晨" in verification["text"]
+    abstract = await engine.search(
+        OWN, "石桥照片的原话", now=NOW, explicit=True, summaries_only=True
+    )
+    assert "凌晨" not in repr(abstract)

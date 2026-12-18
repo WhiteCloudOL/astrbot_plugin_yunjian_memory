@@ -66,7 +66,7 @@ export async function mayLeave() {
   return (
     !mutation.value &&
     (!dirty.value ||
-      (await confirmAction('放弃未保存的设置？', '离开后，未保存的修改将丢失。', '放弃修改', true)))
+      (await confirmAction('放弃未保存的设置？', '离开后，未保存的修改将丢失', '放弃修改', true)))
   )
 }
 

@@ -1,3 +1,4 @@
+import { qqName } from './qq'
 import type { Identity } from './types'
 import { emptyIdentity } from './types'
 
@@ -50,7 +51,7 @@ export function stamp(seconds: number | null | undefined, mode: 'full' | 'date' 
 }
 
 export function bounds(start: string, end: string) {
-  if (start && end && end < start) throw new Error('结束日期不能早于开始日期。')
+  if (start && end && end < start) throw new Error('结束日期不能早于开始日期')
   const dates: { start?: number; end?: number } = {}
   if (start) dates.start = Date.parse(start + 'T00:00:00') / 1000
   if (end) {
@@ -62,7 +63,7 @@ export function bounds(start: string, end: string) {
 }
 
 export function memoryOwner(m: Identity) {
-  return m.user_id + ' · ' + m.persona_id + (m.group_id ? ' · 群 ' + m.group_id : '')
+  return qqName(m) + ' · ' + m.persona_id + (m.group_id ? ' · 群 ' + qqName(m, true) : '')
 }
 
 export function compact(s: string, max = 40) {

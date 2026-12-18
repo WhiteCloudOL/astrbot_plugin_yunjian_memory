@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 
 from ..access import Access
 from ..write import clean, event_time
+from ..write.dates import calendar_zone
 from ..write.quality import casual
 from .text import normalize, terms
 
@@ -31,6 +32,11 @@ _RECAP = re.compile(
     r"(?:还记得|你还记得)?(?:我们|咱们|我俩|我|你)?(?:上次|上回|之前|前一次|最近一次|最近|刚才)"
     r"(?:我们|咱们|我俩|我|你)?(?:都|一起)?(?:聊|谈|说|讲|讨论)(?:过|了|的|到|些){0,3}"
     r"(?:什么|啥|哪些)(?:事|话题|内容)?(?:来着|吗|呢|呀|啊)?"
+)
+_REPLY = re.compile(
+    r"(?:你(?:自己)?(?:上次|上回|之前|以前|刚才|当时|曾经|最近|那天|又|是|怎么|都|还|跟我|对我|给我){0,4}"
+    r"(?:说过|说了|说的|说啥|说什么|回答|回复|回我|答应|承诺|告诉过|建议过|讲过|讲了)"
+    r"|(?:whatdidyou(?:say|reply|promise)|youtoldme))"
 )
 _SHORT = re.compile(
     r"(?:还记得|记得|知道)?(?:上次|那次|后来|那|这个|那个|他|她|它|这件事|那件事|之后){0,3}"
@@ -93,6 +99,10 @@ _PERSON = re.compile(
     r"我(?:叫|的名|的生|的住|住|是谁|来自|几岁|的昵称|的别名)|怎么称呼我|"
     r"叫我|称呼|生日|我的家乡|姓名|真名|本名|定居|常住地|住址|住处|"
     r"住的城市|居住地|家在哪|我的职业|我的工作(?!室|站|日)|做什么工作|改回.{0,6}名字|my name|my birthday"
+)
+_OLD_USER_ADDRESS = re.compile(
+    r"(?:以前|之前|原来|当时|曾经|最早|最初|过去)(?:你)?(?:都|是|怎么|管我)?(?:叫我|称呼我|喊我|管我叫|叫我的|喊我的)"
+    r"|我(?:以前|之前|原来|当时|曾经|最早|最初|过去)(?:的)?(?:称呼|旧称|昵称)"
 )
 _OLD_ADDRESS = re.compile(
     r"你(?:以前|之前|原来|当时|曾经|最早|最初|过去)(?:的)?(?:叫(?:啥|什么)|名字|昵称|旧称)|"
@@ -267,12 +277,65 @@ class Query:
     personal: bool
     explicit: bool
     mention: bool
+    speaker: bool = False
+    other_sessions: bool = False
+    own_reply: bool = False
+    zone: str = ""
+    excluded: tuple[int, ...] = ()
+    summaries_only: bool = False
+    omit_echo: bool = False
 
     def where(self, access: Access, now: float) -> tuple[str, list]:
         """Produce one parameterized visibility filter shared by all retrieval paths."""
         grant, args = access.sql()
         clauses = [grant, "m.valid_from<=?", "m.state<>'deleted'"]
         args.append(now)
+        if self.other_sessions:
+            who = access.identity
+            if not who.source_session_id or not who.conversation_id:
+                return "(0)", []
+            clauses.append(
+                "m.owner_id=? AND m.persona_id=? AND m.group_id=? "
+                "AND m.scope IN ('persona_user','user') "
+                "AND m.source_session_id<>'' AND m.conversation_id<>'' "
+                "AND (m.source_session_id<>? OR m.conversation_id<>?)"
+            )
+            args.extend(
+                (
+                    who.owner,
+                    who.persona_id,
+                    who.group_id,
+                    who.source_session_id,
+                    who.conversation_id,
+                )
+            )
+        if self.speaker:
+            clauses.append(
+                "m.owner_id=? AND m.subject NOT IN ('assistant','dialogue','reported')"
+            )
+            args.append(access.identity.owner)
+        if self.own_reply:
+            clauses.append("m.subject IN ('assistant','dialogue')")
+        elif not self.third_party and {"profile", "preference"}.intersection(
+            self.kinds
+        ):
+            clauses.append("m.subject NOT IN ('assistant','dialogue','reported')")
+        if not access.admin:
+            # Another persona's answer must never become a first-person recollection.
+            clauses.append(
+                "(m.subject NOT IN ('assistant','dialogue') OR (m.owner_id=? AND m.persona_id=? AND m.group_id=?))"
+            )
+            args.extend(
+                (
+                    access.identity.owner,
+                    access.identity.persona_id,
+                    access.identity.group_id,
+                )
+            )
+        if self.excluded:
+            marks = ",".join("?" for _ in self.excluded)
+            clauses.append(f"m.id NOT IN ({marks})")
+            args.extend(self.excluded)
         if not self.historical:
             clauses.extend(
                 [
@@ -293,16 +356,19 @@ class Query:
         return " AND ".join(clauses), args
 
 
-def _interval(text: str, now: float) -> tuple[float, float] | None:
+def _interval(text: str, now: float, zone: str) -> tuple[float, float] | None:
     found = _CALENDAR.search(text)
     if not found:
         return None
     token = found[0]
     try:
         stamp = event_time(
-            token, now, future=bool(_PLAN.search(text) and not _PAST.search(text))
+            token,
+            now,
+            future=bool(_PLAN.search(text) and not _PAST.search(text)),
+            zone=zone,
         )
-        first = datetime.fromtimestamp(stamp)
+        first = datetime.fromtimestamp(stamp, calendar_zone(zone))
         if stamp == now and any(
             (first.hour, first.minute, first.second, first.microsecond)
         ):
@@ -341,6 +407,12 @@ def analyze(
     explicit: bool,
     start: float | None,
     end: float | None,
+    speaker: bool = False,
+    other_sessions: bool = False,
+    excluded: tuple[int, ...] = (),
+    summaries_only: bool = False,
+    omit_echo: bool = False,
+    zone: str = "",
 ) -> Query:
     """Choose a query, calendar window, eligible versions and scene token cap.
 
@@ -352,6 +424,12 @@ def analyze(
         explicit: User requested recall via a command or tool.
         start: Optional inclusive event timestamp.
         end: Optional exclusive event timestamp.
+        speaker: Require the current authenticated account, including for shared grants.
+        other_sessions: Exclude the active window and all unrelated principals.
+        excluded: Previously displayed IDs in this event only.
+        summaries_only: Suppress all raw evidence retrieval for search tools.
+        zone: AstrBot timezone for this request.
+        omit_echo: Skip repeated statements during chat unless verification was requested.
 
     Returns:
         A local plan, with zero budget for messages that need no memory.
@@ -366,6 +444,30 @@ def analyze(
         or bool(_ACK.fullmatch(compact))
         or bool(re.fullmatch(r"[好嗯啊哦哎哈嘿呵哇嚯诶啦噢呃唔呀哒]+|[6]+", compact))
     )
+    myself = bool(
+        re.fullmatch(
+            r"(?:你)?(?:还|仍然|是否还)?(?:记得|记住|认识)我(?:是谁)?(?:吗|么|嘛|呀|呢)?|"
+            r"关于我(?:你)?(?:知道|记得|了解)什么|doyou(?:still)?rememberme",
+            compact,
+        )
+    )
+    own_reply = (
+        bool(_REPLY.search(_CALENDAR.sub("", compact))) and not speaker and not myself
+    )
+    speaker = (
+        speaker
+        or myself
+        or bool(
+            re.fullmatch(
+                r"(?:还记得|你还记得)?(?:我(?:自己)?(?:之前|上次|刚才|当时|上回|最近)?|(?:之前|上次|刚才|当时|上回|最近)我)(?:都)?(?:说|讲|提)(?:了|过|些){0,3}(?:什么|啥)(?:来着|吗|呢)?",
+                compact,
+            )
+        )
+    )
+    browse = myself or ((speaker or other_sessions) and not original)
+    if browse:
+        explicit = True
+        skip = False
     short = _CALENDAR.sub("", compact)
     follow = bool(
         _FOLLOW.fullmatch(compact)
@@ -419,7 +521,7 @@ def analyze(
         )
     ):
         literal_time = True
-    window = None if literal_time else _interval(value, now)
+    window = None if literal_time else _interval(value, now, zone)
     mention = recap or bool(
         window
         and date_match
@@ -470,7 +572,14 @@ def analyze(
     attribute = next(
         (key for pattern, key in _ATTRIBUTE if re.search(pattern, value)), ""
     )
-    if _OLD_ADDRESS.search(value):
+    if _OLD_USER_ADDRESS.search(value):
+        intent, cap, kinds, attribute = (
+            "对话中的旧称",
+            380,
+            ("episode",),
+            "episode.user_address",
+        )
+    elif _OLD_ADDRESS.search(value):
         intent, cap, kinds, attribute = (
             "对话中的旧称",
             380,
@@ -544,6 +653,36 @@ def analyze(
             ):
                 anchors = (found[1],)
                 break
+    if browse:
+        words, specific, anchors, kinds, attribute, topic = (
+            (),
+            frozenset(),
+            (),
+            (),
+            "",
+            "",
+        )
+        intent, cap, mention, history, complex_query = (
+            "其他会话" if other_sessions else "当前发言者",
+            min(limit, 480),
+            False,
+            False,
+            False,
+        )
+    if own_reply:
+        intent, cap, mention, explicit = "自身回复", max(480, cap), True, True
+        attribute, kinds = "", ()
+        if recap or re.fullmatch(
+            r"(?:还记得|记得|你还记得)?(?:之前|上次|当时|刚才|最近|上回|那天)?你(?:自己)?(?:之前|上次|当时|刚才|最近|上回|那天|怎么|都|还|跟我|对我|给我|是){0,4}"
+            r"(?:说|讲|回|回复|回答|答应|承诺)(?:了|过|我|的|些){0,4}(?:什么|啥|哪句话|怎么说)?(?:来着|吗|呢|呀)?",
+            _CALENDAR.sub("", compact),
+        ):
+            words, specific, anchors = (), frozenset(), ()
+            if re.search(r"答应|承诺", compact):
+                topic = r"答应|承诺|约好|说好|我会|我来|我陪|我帮|我一定|我负责"
+    if start is not None or end is not None:
+        if summaries_only:
+            mention = False
     if (
         skip
         or (follow and enhanced == original and not explicit)
@@ -568,8 +707,15 @@ def analyze(
         archive=history or explicit or raw,
         compare=compare,
         complex=complex_query,
-        raw=raw,
+        raw=raw and not summaries_only,
         personal=personal,
         explicit=explicit,
         mention=mention,
+        speaker=speaker,
+        other_sessions=other_sessions,
+        own_reply=own_reply,
+        zone=zone,
+        excluded=excluded,
+        summaries_only=summaries_only,
+        omit_echo=omit_echo,
     )

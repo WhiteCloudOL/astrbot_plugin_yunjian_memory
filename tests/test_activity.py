@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 
@@ -33,9 +34,22 @@ async def observed(tmp_path, monkeypatch):
 
     info, debug = [], []
     monkeypatch.setattr(activity, "logger", Sink())
-    config = nested({**DEFAULTS, "batch_messages": 2, "use_llm": False})
+
+    class Provider:
+        def meta(self):
+            return SimpleNamespace(id="fixture", model="stub")
+
+        async def text_chat(self, **kwargs):
+            return SimpleNamespace(
+                role="assistant",
+                completion_text='{"facts":[{"evidence":1,"quote":"我喜欢喝乌龙茶","note":"喜欢喝乌龙茶","kind":"preference","attribute":"preference.drink","value":"乌龙茶","importance":0.7,"confidence":0.9},{"evidence":2,"quote":"我喜欢吃苹果","note":"喜欢吃苹果","kind":"preference","attribute":"preference.food","value":"苹果","importance":0.7,"confidence":0.9}]}',
+            )
+
+    config = nested({**DEFAULTS, "batch_messages": 2, "extract_provider": "fixture"})
     del config["capture"]["activity_log"]
-    memory = Memory(None, config, tmp_path)
+    memory = Memory(
+        SimpleNamespace(get_all_providers=lambda: [Provider()]), config, tmp_path
+    )
     await memory.open()
     try:
         yield memory, info, debug, recorded

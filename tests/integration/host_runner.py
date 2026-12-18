@@ -18,6 +18,72 @@ NAME = "astrbot_plugin_yunjian_memory"
 ROOT = Path(__file__).resolve().parents[2]
 
 
+class WindowProvider:
+    """Return predefined annotations for synthetic host messages only."""
+
+    def meta(self):
+        return SimpleNamespace(id="window-fixture", model="test")
+
+    async def text_chat(self, **kwargs):
+        assert not kwargs["contexts"]
+        labels = {
+            "昨晚又做了个噩梦": {
+                "kind": "emotion",
+                "time": "昨晚",
+                "note": "昨晚又做噩梦",
+            },
+            "明天我陪你练最后十六小节": {
+                "kind": "episode",
+                "note": "明天陪练最后十六小节",
+            },
+            "小蓝帮我调好了琴弦": {
+                "kind": "episode",
+                "about": "third_party",
+                "note": "小蓝帮我调好琴弦",
+            },
+            "我叫晨星": {
+                "kind": "profile",
+                "attribute": "profile.name",
+                "value": "晨星",
+                "note": "名字是晨星",
+            },
+            "我喜欢玩桌游和DIY，你喜欢什么": {
+                "quote": "我喜欢玩桌游和DIY",
+                "note": "喜欢玩桌游和DIY",
+                "kind": "preference",
+                "attribute": "preference.like",
+                "value": "桌游和DIY",
+            },
+            **{
+                f"我喜欢吃{food}": {
+                    "kind": "preference",
+                    "attribute": "preference.food",
+                    "value": food,
+                    "note": f"喜欢吃{food}",
+                }
+                for food in ("红豆", "绿豆", "黄豆", "黑豆", "荔枝", "葡萄", "芒果")
+            },
+        }
+        rows = json.loads(kwargs["prompt"].splitlines()[-1])
+        facts = [
+            {
+                "evidence": row["n"],
+                "quote": row["text"],
+                "importance": 0.7,
+                "confidence": 0.95,
+                **labels[row["text"]],
+            }
+            for row in rows
+            if row["text"] in labels
+        ]
+        return SimpleNamespace(
+            role="assistant",
+            completion_text=json.dumps(
+                {"facts": facts, "summary": []}, ensure_ascii=False
+            ),
+        )
+
+
 async def check(
     work: Path, *, browser: bool, archive: Path | None, measure: Path | None
 ) -> None:
@@ -25,7 +91,9 @@ async def check(
     os.environ["ASTRBOT_ROOT"] = str(work)
     os.environ["ASTRBOT_RELOAD"] = "0"
     sys.path.insert(0, str(work))
-    if (ROOT.parents[2] / "astrbot" / "__init__.py").exists():
+    if os.environ.get("YUNJIAN_HOST"):
+        sys.path.insert(1, os.environ["YUNJIAN_HOST"])
+    elif (ROOT.parents[2] / "astrbot" / "__init__.py").exists():
         sys.path.insert(1, str(ROOT.parents[2]))
     plugin = work / "data" / "plugins" / NAME
     plugin.mkdir(parents=True)
@@ -87,7 +155,12 @@ async def check(
     personas = PersonaManager(db_helper, configs)
     await personas.initialize()
     conversations = ConversationManager(db_helper, configs)
+
+    async def no_provider(**kwargs):
+        return None
+
     providers = SimpleNamespace(
+        get_using_provider_async=no_provider,
         llm_tools=llm_tools,
         provider_insts=[],
         embedding_provider_insts=[],
@@ -160,7 +233,7 @@ async def check(
         success, error = await manager.load(specified_dir_name=NAME)
         assert success, error
         meta = context.get_registered_star(NAME)
-        assert meta and meta.initialized
+        assert meta and meta.activated and meta.star_cls.memory.ready
         assert Path(sys.modules[meta.module_path].__file__).parent == plugin
         instance = meta.star_cls
         assert instance.memory.db.path.parent == work / "data" / "plugin_data" / NAME
@@ -301,11 +374,21 @@ async def check(
             assert not await instance.memory.db.read(
                 lambda c: c.execute("SELECT SUM(calls) FROM quotas").fetchone()[0]
             )
-            assert not await instance.memory.db.read(
-                lambda c: c.execute(
-                    "SELECT 1 FROM evidence WHERE processed=0"
-                ).fetchone()
+            # Ordinary questions enter the persistent window. The first
+            # request was replayed once, while the warmup and timed events
+            # each have their own stable ID. None may trigger a foreground model.
+            pending = await instance.memory.db.read(
+                lambda c: tuple(
+                    c.execute(
+                        "SELECT count(*), count(DISTINCT message_id) FROM evidence WHERE processed=0"
+                    ).fetchone()
+                )
             )
+            expected = 1 + len(report["scenarios"]) * (
+                report["samples_per_case"] + report["warmup"]
+            )
+            assert pending == (expected, expected), pending
+            report["pending_sources"] = pending[0]
             await asyncio.to_thread(
                 measure.write_text,
                 json.dumps(report, ensure_ascii=False, indent=2) + "\n",
@@ -384,6 +467,40 @@ async def check(
         )
         settings = await post("settings")
         assert settings["values"]["activity_log"] == "标准"
+        assert settings["values"]["use_llm"] and not settings["values"]["instant_llm"]
+        sample = {
+            "field": "prompt_extract",
+            "values": {
+                "prompt_extract": "仅选明确自述 {literal}",
+                "prompt_summary": "只选完成的经历",
+            },
+        }
+        await post("preview_prompt", sample, username="viewer", expected=403)
+        demo = await post("preview_prompt", sample)
+        assert (
+            "仅选明确自述 {literal}" in demo["text"]
+            and "只选完成的经历" in demo["text"]
+        )
+        assert "奶茶" not in demo["text"] and "陶艺课" in demo["text"]
+        from astrbot.core.agent.context.token_counter import EstimateTokenCounter
+        from astrbot.core.agent.message import Message
+
+        estimate = EstimateTokenCounter().count_tokens(
+            [Message(role="user", content=demo["text"])]
+        )
+        assert demo["estimated_tokens"] == estimate and demo["counter"] == "AstrBot"
+        before_tokens = (await post("diagnostics"))["counter"]["hits"]
+        assert (await post("preview_prompt", sample))["estimated_tokens"] == estimate
+        assert (await post("diagnostics"))["counter"]["hits"] >= before_tokens + 1
+        await post(
+            "preview_prompt",
+            {**sample, "values": {"prompt_extract": "字" * 2401}},
+            expected=400,
+        )
+        await post(
+            "preview_prompt", {**sample, "values": {"deny_users": []}}, expected=400
+        )
+        assert (await post("settings"))["version"] == settings["version"]
         scheduler = instance.memory.scheduler
         for level in ("关闭", "详细"):
             settings = await post(
@@ -397,6 +514,42 @@ async def check(
             assert instance.memory.scheduler is scheduler
             assert settings["values"]["activity_log"] == level
         print("Logging updates preserve running workers: OK")
+        settings = await post(
+            "configure",
+            {
+                "values": {
+                    **settings["values"],
+                    "prompt_search": "先找当前发言者的相关线索",
+                    "prompt_inject": "只引用可靠片段 <线索>",
+                },
+                "version": settings["version"],
+                "confirm": True,
+            },
+        )
+        registered = next(
+            t for t in llm_tools.func_list if t.name == "yunjian_search_memory"
+        )
+        previous = registered.description
+        lookup = event("我喜欢喝什么？")
+        customized = ProviderRequest(
+            prompt=lookup.message_str,
+            conversation=conversation,
+            system_prompt="Fixed",
+            func_tool=ToolSet(tools=[registered]),
+        )
+        await instance.before_chat(lookup, customized)
+        assert registered.description == previous
+        assert (
+            customized.func_tool.get_tool(registered.name).description
+            == "先找当前发言者的相关线索"
+        )
+        assert customized.system_prompt == "Fixed" and not customized.contexts
+        assert (
+            "只引用可靠片段 &lt;线索&gt;" in customized.extra_user_content_parts[0].text
+        )
+        print(
+            "Admin preview, literal guidance, request-local tools and temporary context: OK"
+        )
         for preset, values in settings["presets"].items():
             settings = await post(
                 "configure",
@@ -467,7 +620,7 @@ async def check(
         reminder = event("请记住我叫小云")
         req = ProviderRequest(prompt=reminder.message_str, conversation=conversation)
         await instance.before_chat(reminder, req)
-        assert await instance.remember_memory(reminder, "我叫小云") == "已记住。"
+        assert await instance.remember_memory(reminder, "我叫小云") == "已记住"
         assert not await instance.remember_memory(reminder, "我叫别人")
         note = await post("memories", {"q": "小云"})
         assert note["total"] == 1
@@ -485,10 +638,18 @@ async def check(
             ProviderRequest(prompt=replay.message_str, conversation=conversation),
         )
         assert not (await post("memories", {"q": "小云"}))["items"]
+        context.provider_manager.provider_insts.append(WindowProvider())
         await post(
             "configure",
             {
-                "values": {**settings["values"], "tool_remember": False},
+                "values": {
+                    **settings["values"],
+                    "tool_remember": False,
+                    "extract_provider": "window-fixture",
+                    "extract_interval_ms": 100,
+                    "use_llm": True,
+                    "instant_llm": False,
+                },
                 "version": settings["version"],
                 "confirm": True,
             },
@@ -501,13 +662,16 @@ async def check(
             incoming,
             ProviderRequest(prompt=incoming.message_str, conversation=conversation),
         )
+        assert not (await post("memories", {"q": "噩梦"}))["items"]
+        queued = await post("maintenance", {"action": "summarize"})
+        assert "已安排整理" in queued["message"]
         for _ in range(200):
             if found := (await post("memories", {"q": "噩梦"}))["items"]:
                 break
             await asyncio.sleep(0.05)
         else:
             raise AssertionError("Automatic memory did not appear in the Dashboard")
-        assert len(found) == 1 and found[0]["text"] == "昨晚又做了个噩梦"
+        assert len(found) == 1 and found[0]["text"] == "昨晚又做噩梦"
         assert any(
             entry["plugin_name"] == NAME
             and entry["level"] == "INFO"
@@ -544,7 +708,14 @@ async def check(
         success, error = await manager.reload(NAME)
         assert success, error
         assert not instance.memory.ready and len(context.registered_web_apis) == 1
-        assert (await post("settings"))["values"]["activity_log"] == "详细"
+        reloaded = await post("settings")
+        assert reloaded["values"]["activity_log"] == "详细"
+        assert reloaded["values"]["prompt_search"] == "先找当前发言者的相关线索"
+        if browser:
+            assert (
+                reloaded["values"]["prompt_inject"]
+                == reloaded["schema"]["prompt_inject"]["default"]
+            )
         assert (
             len([t for t in llm_tools.func_list if t.name.startswith("yunjian_")]) == 4
         )
@@ -556,12 +727,10 @@ async def check(
         assert not (await post("memories", {"q": "小云"}))["items"]
         scope = {"user_id": identity["user_id"]}
         summary = await post("purge", scope)
-        assert (
-            summary["count"]
-            == summary["evidence_count"]
-            == summary["profile_count"]
-            == 1
-        )
+        assert summary["count"] == summary["profile_count"] == 1
+        # The two drink queries and the follow-up are collected for the model.
+        # Replaying the same request never creates a second message.
+        assert summary["evidence_count"] == 4 + (315 if measure else 0), summary
         await post(
             "profile", {"identity": identity, "name": "另一个名字", "confirm": True}
         )
@@ -570,6 +739,13 @@ async def check(
         assert await post("purge", {**scope, **summary, "confirm": True}) == summary
         assert (await post("overview"))["total"] == 0
         print("Hot reload, persistence, version-chain erasure and tool uniqueness: OK")
+        from dispatch import check_dispatch
+        from webchat import check_turns
+
+        await check_dispatch(
+            context.get_registered_star(NAME).star_cls, manager, plugin, post
+        )
+        await check_turns(context.get_registered_star(NAME).star_cls, post)
     finally:
         loaded = context.get_registered_star(NAME)
         if loaded and loaded.star_cls:

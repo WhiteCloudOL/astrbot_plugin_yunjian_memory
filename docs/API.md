@@ -6,19 +6,23 @@
 
 - Identity 含 platform_id、adapter_id、bot_id、persona_id、user_id、group_id、conversation_id、source_session_id。前五个必填。新建记录需显式指定，实验室可以从已有身份中选择并覆盖字段。
 - Memory 包含 Identity 和 id、text、kind、scope、visibility、state、attribute、value、subject、plan_status、source、event_at、created_at、updated_at、valid_from、valid_to（可 null）、reinforced_at、stability、reinforcements、importance、confidence、pinned（boolean）、activity、half_life（天，固定为 null）、revision。
+  `subject` 区分 self、assistant、dialogue、reported、interaction 等。自身回复以 assistant 标注，两侧都有证据时可生成 dialogue，转述他人用 reported。范围标识不变，`persona_user`、`session`、`user` 分别显示为「同人格跨会话」「会话」「用户」
 - kind 可为 working/status/emotion/episode/preference/relation/important/core/fact/profile/plan/summary。state 可为 active/fading/dormant/archived/superseded/expired。scope 可为 persona_user/session/user/group/persona/bot/custom。visibility 为 private/group/public/custom，由 scope 与来源派生。自定义规则通过设置指定授权对象。
 - Filters 可有 q、semantic（bool，默认 false，使用模型）、persona_id、user_id、platform_id、bot_id、conversation_id、source_session_id、group_id、kind、scope、visibility、state、min_importance、start、end、pinned、ids（整数数组），空值省略。分页 page 从 1 开始，size 1–100，sort 为 updated_at/created_at/event_at/importance，order 为 desc/asc。
 - Index 为 {state: off|ready|building|failed, total, indexed, pending, dimension, fingerprint, error, bytes}。
-- Job 为 {id, kind, state, created_at, updated_at, error, attempts}，状态 pending/running/done/failed。
+- Job 含 id、kind、state、created_at、updated_at、error、attempts，状态 pending/running/done/failed。任务报告按需提供 total、processed、submitted、selected、filtered、invalid、added、revised、merged、summaries、limited、first_at、last_at、remaining、failed。无报告或尚未产生的值可为 null。汇总调度结束后仍需检查剩余数量及失败数，选中来源数与写入数分别统计
 - Model 为 {id, model, type}，type 为 llm/embedding/rerank。
 
 ## 概览与记忆
 
 - `overview` {} → {total, active, fading, dormant, archived, people, today_new, today_hits, avg_tokens, latency_ms, cache_rate, db_bytes, index:Index, queue, jobs:Job[], models:Model[], providers:{extract_provider,embedding_provider,rerank_provider,deep_provider}, recent:Memory[], trend:[{day:"YYYY-MM-DD",new,recalls,hits,tokens}], warnings:string[], identities:Identity[], personas:string[]}。identities 最多返回近期 100 条来源身份，可手输其他身份。
+  另含 `default_scope`、`window_counts`、`window_sources: Identity[]`。后者与抽样窗口按相同顺序排列，仅提供给已认证的管理概览
 - `memories` Filters → {items:Memory[],total,page,size,degraded:string[]}。
 - `detail` {id} → {memory:Memory, entities:[{name,kind,relation}], evidence:[{id,message_id,text,sender,at,role,reply_to,source_session_id}], versions:Memory[], related:Memory[], reason:string}。
-- `save` {identity:Identity,text,kind,scope,importance,pinned,event_at?,plan_status?,entities?:[{name,kind,relation}],confirm?} 新建，编辑时再传 id、revision，禁止修改来源身份。公开共享、扩大范围需要 confirm。返回 {memory:Memory}。
+- `save` {identity:Identity,text,kind,scope?,importance,pinned,event_at?,plan_status?,entities?:[{name,kind,relation}],confirm?} 新建，编辑时再传 id、revision，禁止修改来源身份。省略 scope 时新建采用当前默认值，编辑保留原记录的范围。跨人格或共享及更改旧范围需要 confirm，强制隔离来源只能选 session。返回 {memory:Memory}
 - `batch` {ids:number[], action: pin|unpin|archive|restore|delete|merge|scope|importance, confirm?, scope?, importance?, text?} → {count}。每批最多 100 条。delete/merge/scope 需确认，merge 限同归属同范围，首个 id 作为目标，需提供合并后的 text。restore 用于归档恢复，彻底删除不可撤回。
+- `purge_options` 接受 `{field,filters?,q?,after?}`。字段限定为 platform_id、adapter_id、bot_id、persona_id、user_id、source_session_id。其他字段按精确 ID 联动，返回 `{items:[{value,identity?}],more}`，每页最多 60 条。前端可搜索已加载的名称，后端仅查 ID
+- `qq_display` 接受 `{targets:Identity[]}`，每次 1–4 个，按输入顺序返回 `{items:[{user?,group?}]}`。仅核对库内已有 aiocqhttp 身份，不接受头像 URL 或自定义适配器动作
 - `purge` 接受 Identity 的可选筛选字段，至少指定用户 ID、人格或来源会话一个。先不传 confirm 预览 {count,evidence_count,profile_count,snapshot}，再原样带回这四项及原筛选条件，增加 confirm=true 确认。返回与预览相同的四项。件数包含历史版本、派生摘要、关联原文和无剩余记忆的档案。摘要值随待删除对象变化，过时须重新预览。
 - `export` Filters → {items:Memory[],total,page,size}，与 memories 同形，前端按页拉取并生成本地 JSON/JSONL。
 - `import` {items:Memory[],confirm:true} → {count}，限 100 条、1 MiB，按新记录导入，只接收导出的当前事实和明确的身份，不接受数据库路径、可执行内容或权限凭据。
@@ -31,15 +35,19 @@
 - `graph` {q?,kind?,focus?:string,limit?:number,persona_id?,user_id?} → {nodes:[{id:string,label,kind,memory_id:number|null,detail:string}],edges:[{source:string,target:string,label:string}],truncated:boolean}。kind 取 person/event/place/project/topic/relation/memory，focus 为节点 id。前端做邻接与路径查找。
 - `lab` {identity:Identity,text,budget,mode,rerank,start?,end?,recent?:string[],allow_models?:boolean} → {intent,query,keywords:string[],paths:Record<string,{id,text,score}[]>,stages:Record<string,number>,candidates:Candidate[],selected:Candidate[],text,tokens,estimated,budget,cache:Record<string,boolean>,elapsed_ms,degraded:string[]}。Candidate = {id,text,score,keywords:string[],similarity:number|null,paths:string[],reason,kind,event_at}。mode 取 auto/keyword/dense/hybrid/deep。默认 keyword 且关闭 rerank，完全本地。其余模式要求明确传 allow_models:true。
 - `lifecycle` {days?:number} → {curves:[{kind,half_life,fading_days,dormant_days,archive_days}],upcoming:Memory[],protected:Memory[],jobs:Job[],forecast:{active,fading,dormant,archived}}。默认 30 天。公式为 2^(-天数/半衰期)，强化后用实际动态半衰期或本地模拟倍率，阈值 0.5/0.125/0.03125。
-- `usage` {start?,end?,persona_id?,model?,task?} → {input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep,cache_read:number|null,cache_miss:number|null,cache_rate,p50,p95,p99,queue,db_bytes,index_bytes,failures,degraded,calls,trend:[{day,input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep}],tasks:string[],models:string[]}。task 可选 recall/extract/embedding/rerank/deep/chat/tool。未知的宿主缓存统计为 null。
+- `usage` {start?,end?,persona_id?,model?,task?} → {input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep,cache_read:number|null,cache_miss:number|null,cache_rate,p50,p95,p99,queue,db_bytes,index_bytes,failures,degraded,calls,trend:[{day,input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep}],tasks:string[],models:string[]}。task 可选 recall/extract/embedding/rerank/deep/tool。只聚合插件任务，未知的供应商缓存统计为 null，旧聊天用量不进入聚合、筛选或趋势
+  `hits`、`checks`、`cache_rate` 表示本地检索缓存。`cache_write` 是可空的供应商缓存创建量。`provider_cache_rate` 只用报告的命中与未命中输入 Token 计算。`sources` 分任务返回 task、input、output、cache_read、cache_miss、cache_write、reported、samples、provider_cache_rate。`estimate_source` 标明估算器
 
 ## 设置与维护
 
-- `settings` {} → {schema,values,version:string,models:Model[],presets}。presets 的 light、balanced、deep 分别给出可合并到 values 的局部配置，选中后预览，调用 configure 保存。切换预设保留模型选择、共享规则和日志档位。`activity_log` 的取值是 `关闭`、`标准`（默认）和 `详细`。schema 从 AstrBot 的 _conf_schema.json 提取，所有键为扁平字段，另有 groups:[{key,title,keys:string[],advanced:string[]}] 与 bounds:Record<string,[number,number]>。使用 schema 中的 description、hint、type、options、_special、default 渲染，type 取 int/float/string/text/bool/list。模型 _special 为 select_provider/select_provider_embedding/select_provider_rerank。
-- `configure` {values,version,confirm:true} → 同 settings。版本不一致需刷新再改。配置文件在浏览器本地做 JSON 导入导出，先预览并校验再保存。
-- `maintenance` {action: backup|restore|remove_backup|reindex|maintain|summarize|check|retry, name?:string,id?:number,confirm?} → {message:string}。restore/remove_backup/reindex 需确认，备份名只能取下面的列表，retry 需失败任务 id。恢复会先备份现状并执行删除保护。
-- `diagnostics` {} → {index:Index,jobs:Job[],backups:[{name,bytes,created_at}],db_bytes,queue,fts:boolean,schema_version:number,integrity:string,warnings:string[]}。
+- `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围
+- `auto_capture` 控制两条自动路径。`full_capture`、`capture_whitelist_enabled`、`capture_sessions`、`capture_replies`、`instant_llm` 分别控制全量采集、白名单启用、会话标识、已送达回复与即时提取。`extract_detail` 和 `extract_limit` 控制提取侧重和每窗写入上限。`default_scope` 仅用于新消息和新建记忆，已入库记录与待处理窗口保留原范围
+- `preview_prompt` {field,values} → {text,estimated_tokens,counter}。仅管理员可用。接受提示词及提取相关的 `auto_summary`、`capture_replies`、`extract_detail`、`extract_limit`、`model_min_confidence`。使用虚构示例，优先用 AstrBot 估算。不读取真实聊天、不保存、不调用模型
+- `configure` {values,version,confirm:true} → 同 settings。版本不一致需刷新。`use_llm` 控制自动提取，`instant_llm` 控制新消息是否独立处理，`model_min_confidence` 控制最低分。八项 `prompt_*` 为纯文本，留空使用默认值。导入导出经过本地草稿及预览，保存前仍由服务端复核
+- `maintenance` {action: backup|restore|remove_backup|reindex|maintain|summarize|check|retry, name?:string,id?:number,confirm?} → {message:string}。restore/remove_backup/reindex 需确认，备份名只能取下面的列表，retry 需失败任务 id。恢复会先备份现状并执行删除保护。 retry 在活跃容量、来源、现行策略及保留期均允许时开启新一轮有限尝试。`instant` 和 `extract` 分别表示即时和批量任务。
+- `diagnostics` {} → {index:Index,jobs:Job[],backups:[{name,bytes,created_at}],db_bytes,queue,fts:boolean,schema_version:number,integrity:string,warnings:string[],pending_evidence:number,activity:[{at,state}],failure_counts:[{category,total,last_at}]}。`activity` 按时间倒序最多 32 个状态，包含 collected、waiting、instant、automatic、filtered、full、failed、miss、online_wait、online_timeout、local_fallback 等，不含正文。`pending_evidence` 含尚未淘汰的失败原文。
+  `window_counts` 包括 open、pending、running、failed、active、limit、paused、quota_exhausted、messages、chars、max_writes 和 `windows`。窗口抽样最多 8 个，每个仅有 size、chars、first_at、last_at、ready_at。`counter` 返回进程内计数器的 source、hits、checks。`unselected` 表示模型没有选中，`provider_wait` 表示等待限流恢复
 
 ## 输入边界
 
-settings 返回的 schema、groups、bounds、values、version、models、presets 均位于顶层。每个身份字段不超过 256 字，正文 1–2000 字。实体 kind 取 person/event/place/project/topic/relation，plan_status 取空串/pending/completed/cancelled/unknown。half_<kind> 为天数。实验预算 0–8000，仍受全局上限约束。图谱 limit 为 10–250。
+settings 返回的 schema、groups、bounds、values、version、models、sessions、presets 均位于顶层。每个身份字段不超过 256 字，正文 1–2000 字。实体 kind 取 person/event/place/project/topic/relation，plan_status 取空串/pending/completed/cancelled/unknown。half_<kind> 为天数。实验预算 0–8000，仍受全局上限约束。图谱 limit 为 10–250。

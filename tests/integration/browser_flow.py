@@ -104,7 +104,10 @@ async def run_browser(manager, post) -> None:
             note = "我正在制作星港木船模型。"
             field = frame.get_by_label("记忆正文")
             await field.fill(note)
-            await frame.get_by_label("从近期会话选择").select_option("0")
+            await frame.get_by_role("combobox", name="从近期会话选择").click()
+            await frame.locator(
+                '[role="listbox"] [role="option"][data-value="0"]'
+            ).click()
             await button("保存记忆").click()
             drawer = frame.get_by_role("dialog", name="记忆详情")
             await expect(drawer.get_by_text(note, exact=True).first).to_be_visible()
@@ -131,6 +134,38 @@ async def run_browser(manager, post) -> None:
                 await expect(frame.locator("h1")).to_have_text(title)
                 await expect(frame.locator(loaded).first).to_be_visible()
                 await expect(frame.locator('[role="alert"]')).to_have_count(0)
+                if name == "设置":
+                    before = await post("settings")
+                    default = before["schema"]["prompt_inject"]["default"]
+                    saved = before["values"]["prompt_inject"]
+                    assert saved != default
+                    await button("记忆提示词").click()
+                    note_field = frame.locator(
+                        '[data-setting="prompt_inject"] textarea'
+                    )
+                    reset = button("将对话引用重置为默认值")
+                    await expect(note_field).to_have_value(saved)
+                    await reset.click()
+                    await expect(note_field).to_have_value(default)
+                    await button("撤销对话引用的修改").click()
+                    await expect(note_field).to_have_value(saved)
+                    await reset.click()
+                    await button("预览对话引用提示词").click()
+                    await expect(frame.locator("dialog pre")).to_contain_text(default)
+                    await button("返回编辑").click()
+                    assert (await post("settings"))["values"] == before["values"]
+                    await button("检查并保存").click()
+                    await expect(frame.locator("dialog .diff")).to_have_count(1)
+                    await button("确认保存").click()
+                    await expect(frame.locator("dialog")).to_have_count(0)
+                    await expect(reset).to_have_count(0)
+                    assert (await post("settings"))["values"] == {
+                        **before["values"],
+                        "prompt_inject": default,
+                    }
+                    print(
+                        "Native prompt preview, per-field reset, undo and isolated save: OK"
+                    )
             await frame.get_by_label("搜索记忆").fill("星港")
             await button("搜索").click()
             await expect(frame.locator(".entries")).not_to_contain_text("奶茶")

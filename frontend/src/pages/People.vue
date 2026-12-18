@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import Choice from '../components/Choice.vue'
+import { suggestions } from '../choices'
+import { isQQ, qqName } from '../qq'
+import QQBadge from '../components/QQBadge.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
   BookOpen,
@@ -45,6 +49,9 @@ const profile = useLoad(() => post('person', { identity: identity.value! }), fal
 const edit = ref(false)
 const form = ref({ name: '', aliases: '', binding: '' })
 const colors = ['indigo', 'teal', 'purple', 'blue', 'amber']
+function displayName(p: Person) {
+  return p.name && p.name !== p.user_id ? p.name : qqName(p)
+}
 const avatar = (p: Person) => [...(p.name || p.user_id).trim()].slice(0, 1).join('').toLocaleUpperCase()
 const currentTab = ref('all')
 const tabs: Record<string, { label: string; types?: MemoryKind[] }> = {
@@ -76,8 +83,7 @@ function begin(p: Person) {
 }
 async function close() {
   if (mutation.value) return
-  if (edit.value && !(await confirmAction('退出档案编辑？', '未保存的修改会丢失。', '退出编辑', true)))
-    return
+  if (edit.value && !(await confirmAction('退出档案编辑？', '未保存的修改会丢失', '退出编辑', true))) return
   edit.value = false
   identity.value = null
 }
@@ -94,13 +100,13 @@ async function save() {
     ),
   ]
   if (aliases.length > 20 || aliases.some((alias) => [...alias].length > 80))
-    return notify('最多 20 个别名，每个不超过 80 字。', true)
+    return notify('最多 20 个别名，每个不超过 80 字', true)
   const changedBinding = binding !== p.binding
   const text = changedBinding
     ? '即将修改「' +
       p.user_id +
-      '」的跨平台绑定。相同绑定标识的私人账号可共享同人格记忆。请先核实均属于同一人。'
-    : '将更新人物称呼和别名，不会更改平台身份。'
+      '」的跨平台绑定。相同绑定标识的私人账号可共享同人格记忆。请先核实均属于同一人'
+    : '将更新人物称呼和别名，不会更改平台身份'
   if (!(await confirmAction('保存人物档案？', text, '保存档案', changedBinding))) return
   await mutate(async () => {
     await post('profile', {
@@ -111,7 +117,7 @@ async function save() {
       confirm: true,
     })
     edit.value = false
-    notify('人物档案已更新。')
+    notify('人物档案已更新')
   })
 }
 function openAll() {
@@ -152,17 +158,12 @@ watch(changed, async () => {
           maxlength="256"
           placeholder="查找姓名、别名或用户 ID"
       /></label>
-      <input
-        type="text"
-        v-model.trim="persona"
-        list="persona-options"
+      <Choice
+        v-model="persona"
+        free
         aria-label="按人格筛选"
-        maxlength="256"
-        placeholder="全部人格"
+        :options="suggestions(overview?.personas, '全部人格')"
       />
-      <datalist id="persona-options">
-        <option v-for="p of overview?.personas" :key="p" :value="p" />
-      </datalist>
       <button type="submit" class="btn primary" :disabled="list.busy">查找</button>
     </form>
     <State v-if="!list.value" :busy="list.busy" :error="list.error" @retry="list.run()" />
@@ -170,7 +171,7 @@ watch(changed, async () => {
       v-else-if="!list.value.items.length"
       class="panel"
       title="暂无匹配的人物"
-      hint="人物档案随记忆形成。创建记忆时请填入稳定的平台身份，避免把同名用户合为一人。"
+      hint="人物档案随记忆形成。创建记忆时请填入稳定的平台身份，避免把同名用户合为一人"
     >
       <template #icon><Contact /></template
       ><button type="button" class="btn" @click="createMemory()"><Plus />新建记忆</button>
@@ -185,13 +186,18 @@ watch(changed, async () => {
           @click="open(p)"
         >
           <span class="row">
-            <span class="avatar icon-tile" :class="colors[i % colors.length]">{{ avatar(p) }}</span>
+            <QQBadge v-if="isQQ(p)" :identity="p" photo-only :size="43" />
+            <span v-else class="avatar icon-tile" :class="colors[i % colors.length]">{{ avatar(p) }}</span>
             <span class="grow person-name">
-              <strong class="ellipsis">{{ p.name || p.user_id }}</strong>
-              <small class="ellipsis muted">{{ p.platform_id }} · {{ p.user_id }}</small>
+              <strong class="ellipsis">{{ displayName(p) }}</strong>
+              <small class="ellipsis muted"
+                >{{ isQQ(p) ? (displayName(p) !== qqName(p) ? qqName(p) : 'QQ') : p.platform_id }} ·
+                {{ p.user_id }}</small
+              >
             </span>
             <Link2 v-if="p.binding" class="accent" aria-label="已绑定身份" /><ChevronRight class="soft" />
           </span>
+          <QQBadge v-if="p.group_id && isQQ(p)" class="muted" :identity="p" group show-id />
           <span v-if="p.aliases.length" class="aliases ellipsis muted" :title="p.aliases.join('、')"
             >也叫 {{ p.aliases.join('、') }}</span
           >
@@ -224,9 +230,15 @@ watch(changed, async () => {
       <template v-else>
         <section class="stack">
           <div class="row">
-            <span class="avatar icon-tile">{{ avatar(profile.value.person) }}</span>
+            <QQBadge
+              v-if="isQQ(profile.value.person)"
+              :identity="profile.value.person"
+              photo-only
+              :size="45"
+            />
+            <span v-else class="avatar icon-tile">{{ avatar(profile.value.person) }}</span>
             <div class="grow">
-              <h2>{{ profile.value.person.name || profile.value.person.user_id }}</h2>
+              <h2>{{ displayName(profile.value.person) }}</h2>
               <p v-if="profile.value.person.aliases.length" class="hint">
                 别名 {{ profile.value.person.aliases.join('、') }}
               </p>
@@ -237,7 +249,12 @@ watch(changed, async () => {
           </div>
           <dl class="kv">
             <dt>平台身份</dt>
-            <dd>{{ identity.platform_id }} · {{ identity.user_id }}</dd>
+            <dd v-if="isQQ(profile.value.person)"><QQBadge :identity="profile.value.person" show-id /></dd>
+            <dd v-else>{{ identity.platform_id }} · {{ identity.user_id }}</dd>
+            <template v-if="isQQ(profile.value.person) && profile.value.person.group_id"
+              ><dt>来源群聊</dt>
+              <dd><QQBadge :identity="profile.value.person" group show-id /></dd
+            ></template>
             <dt>适配器 / 机器人</dt>
             <dd>{{ identity.adapter_id }} / {{ identity.bot_id }}</dd>
             <dt>人格</dt>
@@ -266,7 +283,7 @@ watch(changed, async () => {
               placeholder="留空表示不绑定"
           /></label>
           <p class="notice warning">
-            仅为同一个人的私人账号设置相同标识。绑定会影响同一人格下的记忆访问，不能凭昵称判断。
+            仅为同一个人的私人账号设置相同标识。绑定会影响同一人格下的记忆访问，不能凭昵称判断
           </p>
         </form>
         <template v-else>
@@ -287,7 +304,7 @@ watch(changed, async () => {
           </section>
           <section class="stack">
             <h3 class="row"><Network class="accent" />有关联的实体</h3>
-            <p v-if="!profile.value.relations.length" class="hint">暂无可追溯的关系记录。</p>
+            <p v-if="!profile.value.relations.length" class="hint">暂无可追溯的关系记录</p>
             <div v-else class="row wrap">
               <button
                 v-for="(r, i) in profile.value.relations"
@@ -299,7 +316,7 @@ watch(changed, async () => {
                 {{ r.name }}{{ r.relation ? ' · ' + r.relation : '' }} <ChevronRight />
               </button>
             </div>
-            <p class="hint">关系标签来自记忆中的陈述。点开来源核实具体语境。</p>
+            <p class="hint">关系标签来自记忆中的陈述。点开来源核实具体语境</p>
           </section>
           <section class="stack tight">
             <div class="row between">
@@ -321,10 +338,10 @@ watch(changed, async () => {
             </div>
             <p v-if="profile.value.memories.length < profile.value.person.count" class="hint">
               按事件时间显示最近
-              {{ profile.value.memories.length }} 条记录中的匹配项。选择「全部」可继续查找。
+              {{ profile.value.memories.length }} 条记录中的匹配项。选择「全部」可继续查找
             </p>
             <MemoryLinks v-if="memories.length" :items="memories" time="event_at" status />
-            <p v-else class="hint">当前类型暂无记录。</p>
+            <p v-else class="hint">当前类型暂无记录</p>
           </section>
           <details class="fold">
             <summary class="danger">清理此人物的记忆</summary>

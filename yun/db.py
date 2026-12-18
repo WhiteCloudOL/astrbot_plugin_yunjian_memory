@@ -40,6 +40,7 @@ def connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
 
 def initialize(path: Path) -> bool:
     """Validate the file, snapshot older schemas, and atomically install all steps."""
+    from .queue import recover
     from .recall.schema import install
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -63,10 +64,7 @@ def initialize(path: Path) -> bool:
         try:
             migrate(db, previous)
             fts = install(db)
-            db.execute(
-                "UPDATE jobs SET state='pending',ticket='',ready_at=? WHERE state='running'",
-                (time.time(),),
-            )
+            recover(db, time.time())
             db.execute("DELETE FROM decisions")
             db.commit()
         except BaseException:

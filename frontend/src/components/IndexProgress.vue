@@ -21,11 +21,11 @@ const stateLabel = { off: '本地检索', ready: '可用', building: '重建中'
       >
     </div>
     <p v-if="index.state === 'failed' || index.error" class="notice warning">
-      <Info />{{ index.error || '向量模型暂时不可用，已降级为本地检索。' }}
+      <Info />{{ index.error || '向量模型暂时不可用，已降级为本地检索' }}
     </p>
     <template v-if="detail">
       <p v-if="index.state === 'off'" class="hint">
-        可在模型设置中选择向量模型。未启用时可使用本地全文、事实和关系检索。
+        可在模型设置中选择向量模型。未启用时可使用本地全文、事实和关系检索
       </p>
       <dl class="kv" v-else>
         <dt>向量维度</dt>

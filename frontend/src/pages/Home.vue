@@ -26,6 +26,7 @@ import { chartDays, bytes, numberText, percent } from '../format'
 import { createMemory, go, overview } from '../workspace'
 import { providerSlots, type MemoryState } from '../types'
 import IndexProgress from '../components/IndexProgress.vue'
+import WindowList from '../components/WindowList.vue'
 import JobList from '../components/JobList.vue'
 import MemoryLinks from '../components/MemoryLinks.vue'
 import TrendChart from '../components/TrendChart.vue'
@@ -105,12 +106,10 @@ const providers = computed(() =>
       <div class="grow stack tight">
         <h2>从第一条记忆开始</h2>
         <p class="muted">
-          试着在私聊中发送「/云笺 记住
-          我喜欢喝无糖乌龙茶」。之后新开同一人格的会话，问问机器人你喜欢喝什么。
+          试着在私聊中发送「/云笺 记住 我喜欢喝无糖乌龙茶」。之后新开同一人格的会话，问问机器人你喜欢喝什么
         </p>
         <p class="hint">
-          关键词检索可直接使用，无需安装本地推理引擎。也可以复用 AstrBot
-          已配置的服务来提取记忆或按语义查找。
+          关键词检索可直接使用，无需安装本地推理引擎。也可以复用 AstrBot 已配置的服务来提取记忆或按语义查找
         </p>
       </div>
       <button type="button" class="btn" @click="go('settings', { setting: 'extract_provider' })">
@@ -163,7 +162,7 @@ const providers = computed(() =>
           v-else
           compact
           title="尚无趋势数据"
-          hint="记录产生后，可在这里查看每天新增的记忆与召回情况。"
+          hint="记录产生后，可在这里查看每天新增的记忆与召回情况"
         />
       </section>
       <section class="panel distribution">
@@ -221,7 +220,7 @@ const providers = computed(() =>
           <button type="button" class="link" @click="go('memories')">查看全部<ArrowRight /></button>
         </header>
         <MemoryLinks v-if="data.recent.length" :items="data.recent.slice(0, 5)" owner status />
-        <State v-else title="还没有记忆" hint="有意义的事实、偏好与经历会在这里出现。">
+        <State v-else title="还没有记忆" hint="有意义的事实、偏好与经历会在这里出现">
           <button type="button" class="btn" @click="createMemory()"><Plus />添加一条</button>
         </State>
       </section>
@@ -233,7 +232,7 @@ const providers = computed(() =>
         <div class="status-list">
           <IndexProgress :index="data.index" />
           <div class="row between">
-            <span class="row"><CheckCheck />本地缓存命中率</span
+            <span class="row"><CheckCheck />本地检索缓存命中率</span
             ><strong>{{ percent(data.cache_rate) }}</strong>
           </div>
           <div class="row between">
@@ -247,12 +246,14 @@ const providers = computed(() =>
                   ? '有实例不可用'
                   : data.models.length
                     ? data.models.length + ' 个可选'
-                    : '本地模式'
+                    : '未配置模型'
               }}</span
               ><ChevronRight />
             </summary>
             <div class="models">
-              <p v-if="!data.models.length" class="hint">暂无可用模型，请先在 AstrBot 中配置模型提供商。</p>
+              <p v-if="!data.models.length" class="hint">
+                自动提取需要 AstrBot 聊天模型，手动记住和本地检索仍可用
+              </p>
               <dl class="kv">
                 <template v-for="m in providers" :key="m.key">
                   <dt>{{ m.label }}</dt>
@@ -263,6 +264,13 @@ const providers = computed(() =>
                 管理模型<ArrowRight />
               </button>
             </div>
+          </details>
+          <details>
+            <summary>
+              <span class="row grow"><Clock3 />待整理窗口</span>
+              <span>{{ numberText(data.window_counts.open) }} 条积累中</span><ChevronRight />
+            </summary>
+            <WindowList :counts="data.window_counts" :sources="data.window_sources" />
           </details>
           <details>
             <summary>

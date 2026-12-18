@@ -1,0 +1,383 @@
+"""Independent policy, bounded leases and WebChat source withdrawal."""
+
+import json
+import time
+from dataclasses import replace
+
+import pytest
+
+from yun import queue
+from yun.access import Access, Identity
+from yun.backup import Backups
+from yun.config import DEFAULTS, PRESETS, nested, validate
+from yun.ledger import revoke
+from yun.maintenance import prune_retained_data
+from yun.origin import HostTurn
+from yun.recall.schema import check_indexes
+from yun.records import remember, source
+from yun.write import Draft, Message, extract, local_extract
+from yun.write.extract import ReviewUnavailable
+
+ME = Identity(
+    "qq", "demo", "bot@profile", "cloud", "a", "A", "c", "demo:GroupMessage:A"
+)
+NOW = time.time() - 10
+
+
+def test_upgrade_and_preset_changes_do_not_replace_previous_access_or_expiry():
+    legacy = nested(
+        {
+            **DEFAULTS,
+            "allow_users": ["a"],
+            "deny_groups": ["B"],
+            "allow_groups": ["A", "B"],
+            "isolated_sessions": [ME.source_session_id],
+            "evidence_days": 3,
+        }
+    )
+    for field in (
+        "instant_llm",
+        "full_capture",
+        "capture_whitelist_enabled",
+        "capture_sessions",
+    ):
+        del legacy["capture"][field]
+    legacy["capture"].update(instant_capture=True, require_model_review=False)
+    legacy["prompts"]["prompt_extract"] = "仅保留已确定的约定和爱好"
+    upgraded = validate(legacy, native=True)
+    assert upgraded["prompt_extract"] == legacy["prompts"]["prompt_extract"]
+    assert not upgraded["instant_llm"] and upgraded["use_llm"]
+    private = replace(ME, group_id="", source_session_id="demo:FriendMessage:a")
+    for patch in PRESETS.values():
+        config = validate(
+            {**upgraded, "capture_sessions": [private.source_session_id], **patch}
+        )
+        assert config["full_capture"] and not config["capture_whitelist_enabled"]
+        assert not config["instant_llm"] and patch["instant_llm"] is False
+        assert config["evidence_days"] == 3 and config["isolated_sessions"] == [
+            ME.source_session_id
+        ]
+        assert config["capture_sessions"] == [private.source_session_id]
+        assert ME.can_capture(config) and private.can_capture(config)
+        assert not any(
+            who.can_capture(config)
+            for who in (
+                replace(ME, group_id="B"),
+                replace(ME, group_id="C"),
+                replace(ME, user_id="b"),
+            )
+        )
+        config["capture_whitelist_enabled"] = True
+        assert private.can_capture(config) and not ME.can_capture(config)
+        assert Access(ME, config).valid
+        config["capture_sessions"] = []
+        assert not private.can_capture(config)
+        with pytest.raises(ValueError):
+            validate({**config, "capture_sessions": ["同名"]})
+
+
+async def test_immediate_uses_the_model_even_for_obvious_facts_and_empty_decisions():
+    calls = []
+
+    async def decide(prompt):
+        rows = json.loads(prompt.splitlines()[-1])
+        calls.append(rows)
+        return '{"facts":[]}'
+
+    for body in (
+        "我叫小禾",
+        "我是产品经理",
+        "我一直喜欢喝拿铁",
+        "我们约好下周去博物馆",
+        "更正，我现在改喝豆浆",
+        "我不再喝奶茶，改喝茶了",
+        "我的生日是5月12日",
+        "我可能想学法语",
+        "我叫小禾，也许今年毕业",
+        "你以前叫我小禾",
+        "如果我喜欢乌龙茶",
+        "她说我喜欢红茶",
+        "我喜欢喝茶，帮我猜猜",
+    ):
+        count = len(calls)
+        assert (
+            await extract(
+                [Message(11, body, NOW)], {**DEFAULTS, "instant_llm": True}, decide
+            )
+            == []
+        )
+        assert len(calls) == count + 1 and calls[-1][0]["text"] == body
+    count = len(calls)
+    assert not await extract([Message(12, "我叫小禾，不要记录", NOW)], DEFAULTS, decide)
+    [explicit] = await extract([Message(13, "请记住我叫松子", NOW)], DEFAULTS, decide)
+    assert explicit.pinned and len(calls) == count
+
+
+def _reviewed(messages):
+    return [Draft(m.text, "preference", (m.id,), model_reviewed=True) for m in messages]
+
+
+async def test_required_model_review_rechecks_pending_instant_jobs_and_retry(db):
+    quick = {**DEFAULTS, "instant_llm": True}
+    strict = {**quick, "instant_llm": False}
+
+    def switch(c):
+        assert queue.capture(c, ME, "a", "我喜欢喝红茶", NOW, quick)
+        instant = queue.claim(c, extraction=True, instant=True, now=NOW, config=quick)
+        result = _reviewed(instant["messages"])
+        assert result
+        assert queue.commit_batch(c, instant, result, strict) == 0
+        assert not c.execute("SELECT 1 FROM memories").fetchone()
+        assert queue.schedule(c, ME.thread, NOW, strict, force=True)
+        return queue.claim(c, extraction=True, instant=False, now=NOW, config=strict)
+
+    job = await db.write(switch)
+
+    async def unavailable(_):
+        raise TimeoutError
+
+    with pytest.raises(ReviewUnavailable):
+        await extract(job["messages"], strict, unavailable)
+    await db.write(lambda c: queue.finish(c, job, "ReviewUnavailable", config=strict))
+    retry = await db.write(
+        lambda c: queue.claim(c, extraction=True, now=NOW + 60, config=strict)
+    )
+    assert retry["ticket"] != job["ticket"]
+
+    async def confirm(_):
+        return '{"facts":[{"evidence":1,"quote":"我喜欢喝红茶","note":"喜欢喝红茶","kind":"preference","attribute":"preference.drink","value":"红茶","confidence":0.9,"importance":0.7}]}'
+
+    drafts = await extract(retry["messages"], strict, confirm)
+    assert await db.write(lambda c: queue.commit_batch(c, job, drafts, strict)) == 0
+    assert await db.write(lambda c: queue.commit_batch(c, retry, drafts, strict)) == 1
+
+    def admit_new(c):
+        assert queue.capture(c, ME, "b", "我喜欢喝豆浆", NOW, strict)
+        assert (
+            queue.claim(c, extraction=True, instant=True, now=NOW + 60, config=strict)
+            is None
+        )
+        assert list(map(tuple, c.execute("SELECT text,pinned FROM memories"))) == [
+            ("喜欢喝红茶", 0)
+        ]
+
+    await db.write(admit_new)
+
+
+async def test_failure_capacity_retry_tickets_and_retention(db):
+    config = {
+        **DEFAULTS,
+        "queue_limit": 1,
+        "instant_llm": True,
+        "pending_days": 3,
+        "evidence_days": 1,
+    }
+
+    def exercise(c):
+        assert queue.capture(c, ME, "one", "我喜欢喝茶", NOW, config)
+        for attempt in range(3):
+            job = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+            assert job["attempts"] == attempt + 1
+            queue.finish(c, job, "TimeoutError")
+        failed = job["id"]
+        assert not queue.claim(c, extraction=True, now=NOW + 300, config=config)
+        assert queue.capture(c, ME, "two", "我喜欢喝牛奶", NOW, config)
+        with pytest.raises(ValueError, match="已满"):
+            queue.retry(c, failed, config)
+        progress = queue.CaptureProgress()
+        assert not queue.capture(
+            c, ME, "three", "我喜欢喝果汁", NOW, config, progress=progress
+        )
+        assert progress.full
+        fresh = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+        assert queue.commit_batch(c, fresh, _reviewed(fresh["messages"]), config) == 1
+        queue.retry(c, failed, config)
+        retried = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+        assert retried["attempts"] == 1 and retried["ticket"] != job["ticket"]
+        assert queue.commit_batch(c, job, _reviewed(job["messages"]), config) == 0
+        queue.recover(c, NOW)
+        assert (
+            queue.commit_batch(c, retried, _reviewed(retried["messages"]), config) == 0
+        )
+        for _ in range(2):
+            job = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+            queue.recover(c, NOW)
+        assert not queue.claim(c, extraction=True, now=NOW + 300, config=config)
+        c.execute("INSERT INTO pauses VALUES (?,?)", (ME.owner, NOW))
+        with pytest.raises(ValueError):
+            queue.retry(c, failed, config)
+        c.execute("DELETE FROM pauses")
+        assert queue.capture(
+            c, ME, "four", "我喜欢喝豆浆", NOW, {**config, "instant_llm": False}
+        )
+        c.execute(
+            "INSERT INTO decisions VALUES ('confirm','other','session','清空','[]',?)",
+            (NOW + 86460,),
+        )
+        while prune_retained_data(c, NOW + 86401, config):
+            pass
+        assert not c.execute("SELECT 1 FROM evidence").fetchone()
+        assert not c.execute("SELECT 1 FROM jobs WHERE state='failed'").fetchone()
+        assert not c.execute("SELECT 1 FROM buffers").fetchone()
+        assert c.execute("SELECT sum(count) FROM activity_days").fetchone()[0] == 3
+        assert c.execute("SELECT token FROM decisions").fetchone()[0] == "confirm"
+        assert dict(c.execute("SELECT category,total FROM failure_counts")) == {
+            "TimeoutError": 1,
+            "Interrupted": 1,
+            "PendingExpired": 2,
+        }
+        assert not queue.capture(c, ME, "one", "我喜欢喝茶", NOW + 86402, config)
+        with pytest.raises(ValueError):
+            queue.retry(c, failed, config)
+        assert c.execute("SELECT count(*) FROM memories").fetchone()[0] == 1
+
+    await db.write(exercise)
+
+
+async def test_provider_change_unblocks_the_oldest_window_without_resetting_retries(db):
+    config = {**DEFAULTS, "instant_llm": True}
+
+    def exercise(c):
+        now = time.time()
+        assert queue.capture(c, ME, "a", "最近开始学画画", now, config)
+        assert queue.capture(c, ME, "b", "画了第一幅花鸟图", now, config)
+        job = queue.claim(c, extraction=True, now=now, config=config)
+        queue.finish(c, job, "ReviewUnavailable")
+        queue.prepare(c, config, now)
+        assert queue.claim(c, extraction=True, now=now, config=config) is None
+        updated = {**config, "extract_provider": "new"}
+        for expected in (2, 3):
+            queue.prepare(c, updated, now, provider_changed=True)
+            retry = queue.claim(c, extraction=True, now=now, config=updated)
+            assert retry["attempts"] == expected and retry["id"] == job["id"]
+            queue.finish(c, retry, "ReviewUnavailable")
+        queue.prepare(c, updated, now, provider_changed=True)
+        other = queue.claim(c, extraction=True, now=now, config=updated)
+        assert other["messages"][0].key == "b" and other["attempts"] == 1
+        assert (
+            c.execute("SELECT state FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
+            == "failed"
+        )
+
+    await db.write(exercise)
+
+
+async def test_failure_burst_is_bounded_before_periodic_cleanup(db):
+    config = {**DEFAULTS, "queue_limit": 2, "instant_llm": True}
+
+    def exercise(c):
+        for key in ("first", "second", "third", "fourth"):
+            assert queue.capture(c, ME, key, "我喜欢骑车", NOW, config)
+            for _ in range(3):
+                job = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+                queue.finish(c, job, "sensitive provider details", config=config)
+        assert [
+            tuple(r)
+            for r in c.execute(
+                "SELECT j.error,e.message_id FROM jobs j JOIN evidence e ON j.id=e.job_id ORDER BY j.id"
+            )
+        ] == [("OtherError", "third"), ("OtherError", "fourth")]
+        assert dict(c.execute("SELECT category,total FROM failure_counts")) == {
+            "OtherError": 4,
+            "PendingExpired": 2,
+        }
+        assert not queue.capture(c, ME, "first", "我喜欢骑车", NOW, config)
+        assert queue.capture(c, ME, "fresh", "我喜欢骑车", NOW, config)
+        job = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+        proposals = _reviewed(job["messages"])
+        c.execute("UPDATE evidence SET text='我喜欢跑步' WHERE job_id=?", (job["id"],))
+        assert not queue.commit_batch(c, job, proposals, config)
+        assert not c.execute("SELECT 1 FROM memories").fetchone()
+
+    await db.write(exercise)
+
+
+async def test_pending_inflight_withdrawal_cancels_lease_and_requeues_only_other_sources(
+    db,
+):
+    config = {**DEFAULTS, "batch_messages": 2}
+
+    def exercise(c):
+        for i, body in enumerate(("我喜欢喝绿茶", "我喜欢吃苹果")):
+            assert queue.capture(
+                c,
+                ME,
+                str(i),
+                body,
+                NOW,
+                config,
+                link=HostTurn(i + 1, f"turn-{i}", f"address-{i}"),
+            )
+        lease = queue.claim(c, extraction=True, now=NOW + 1, config=config)
+        stale = _reviewed(lease["messages"])
+        uid = c.execute("SELECT uid FROM evidence WHERE turn_id='turn-0'").fetchone()[0]
+        revoke(c, [uid])
+        assert queue.commit_batch(c, lease, stale, config) == 0
+        assert not c.execute("SELECT 1 FROM memories").fetchone()
+        assert not queue.capture(
+            c,
+            ME,
+            "replay",
+            "我喜欢喝绿茶",
+            NOW,
+            config,
+            link=HostTurn(1, "turn-0", "address-0"),
+        )
+        queue.tick(c, config, NOW + config["idle_seconds"] + 1)
+        lease = queue.claim(
+            c, extraction=True, now=NOW + config["idle_seconds"] + 1, config=config
+        )
+        assert [m.text for m in lease["messages"]] == ["我喜欢吃苹果"]
+        assert queue.commit_batch(c, lease, _reviewed(lease["messages"]), config) == 1
+
+    await db.write(exercise)
+
+
+async def test_committed_withdrawal_preserves_independent_support_after_raw_expiry_and_restore(
+    db,
+):
+    config = {**DEFAULTS, "evidence_days": 1}
+
+    def setup(c):
+        ids = []
+        for i in range(2):
+            fragment = source(
+                c,
+                ME,
+                str(i),
+                "我喜欢喝果汁",
+                NOW + i,
+                link=HostTurn(i + 1, str(i), f"address-{i}"),
+                processed=True,
+            )
+            ids.append(fragment.id)
+            [draft] = local_extract([fragment])
+            remember(c, ME, draft, config, source_kind="auto")
+        remember(
+            c,
+            ME,
+            Draft("我喜欢喝果汁；我喜欢喝果汁", "summary", tuple(ids), event_at=NOW),
+            config,
+            source_kind="summary",
+        )
+        assert c.execute("SELECT count(*) FROM memories").fetchone()[0] == 2
+        return tuple(
+            row[0] for row in c.execute("SELECT uid FROM evidence ORDER BY id")
+        )
+
+    first, second = await db.write(setup)
+    backups = Backups(db, config)
+    backup = await backups.create()
+    await db.write(lambda c: prune_retained_data(c, NOW + 86405, config))
+    assert not await db.read(lambda c: c.execute("SELECT 1 FROM evidence").fetchone())
+    assert await db.write(lambda c: revoke(c, [first])) == 1
+    assert await db.read(
+        lambda c: [r[0] for r in c.execute("SELECT kind FROM memories")]
+    ) == ["preference"]
+    await backups.restore(backup)
+    assert await db.read(
+        lambda c: [r[0] for r in c.execute("SELECT uid FROM memory_sources")]
+    ) == [second]
+    assert await db.write(lambda c: revoke(c, [second])) == 1
+    assert not await db.read(lambda c: c.execute("SELECT 1 FROM memories").fetchone())
+    assert not any((await check_indexes(db)).values())

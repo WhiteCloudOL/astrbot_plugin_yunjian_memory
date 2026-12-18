@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import Choice from './components/Choice.vue'
+
 import {
   computed,
   defineAsyncComponent,
@@ -165,7 +167,7 @@ function warnUnsaved(event: BeforeUnloadEvent) {
 }
 function onPreloadFailure(event: Event) {
   event.preventDefault()
-  rootError.value = '页面资源未能加载，请从 AstrBot 重新打开云笺记忆。'
+  rootError.value = '页面资源未能加载，请从 AstrBot 重新打开云笺记忆'
   overview.value = null
 }
 
@@ -221,11 +223,11 @@ onBeforeUnmount(() => {
       <div class="header-actions row">
         <label class="switch-theme icon-btn ghost" title="切换主题">
           <component :is="themeIcon" />
-          <select v-model="theme" aria-label="显示主题">
-            <option value="auto">跟随宿主</option>
-            <option value="light">浅色</option>
-            <option value="dark">深色</option>
-          </select>
+          <Choice
+            v-model="theme"
+            aria-label="显示主题"
+            :options="{ auto: '跟随宿主', light: '浅色', dark: '深色' }"
+          />
         </label>
         <button
           type="button"
