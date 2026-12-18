@@ -6,7 +6,7 @@
 
 | 项目 | 许可和版本依据 | 用途与分发方式 |
 | --- | --- | --- |
-| [AstrBot 4.30.0 起的 4.x，开发基线 4.30.5](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.5/pyproject.toml) | 宿主声明 AGPL-3.0-or-later | 事件、用户、配置、模型、视图和日志。由宿主提供，插件包不含宿主源码 |
+| [AstrBot `>=4.30.0`，开发基线 4.30.5](https://github.com/AstrBotDevs/AstrBot/blob/v4.30.5/pyproject.toml) | 宿主声明 AGPL-3.0-or-later | 事件、用户、配置、模型、视图和日志。由宿主提供，插件包不含宿主源码 |
 | [Python](https://docs.python.org/3/license.html) 3.12+、[SQLite](https://sqlite.org/copyright.html) | PSF 许可及所附声明，SQLite 核心为公有领域 | 使用标准库 sqlite3，FTS5 可选。无独立数据库服务 |
 | [NumPy](https://github.com/numpy/numpy/blob/main/LICENSE.txt) ≥1.26 | BSD-3-Clause，具体轮子可能附带 BLAS 等其他许可 | 向量校验、归一化和分块相似度。通过宿主依赖管理安装 |
 | [Pydantic](https://github.com/pydantic/pydantic/blob/main/LICENSE) ≥2.12.5 | MIT | 表单和模型输出验证。沿用宿主 Python 环境 |
@@ -19,4 +19,4 @@
 
 可选工具不随运行包分发。Python 测试用 [pytest](https://github.com/pytest-dev/pytest) 与 [pytest-asyncio](https://github.com/pytest-dev/pytest-asyncio)（MIT），静态检查用 [Ruff](https://github.com/astral-sh/ruff) 和 [Pyright](https://github.com/microsoft/pyright)（MIT），资源测量用 [psutil](https://github.com/giampaolo/psutil)（BSD-3-Clause）。隔离环境可用 [uv](https://github.com/astral-sh/uv)（MIT 或 Apache-2.0）。前端由 pnpm 锁定，使用 Vite、TypeScript 和 vue-tsc 构建，使用 Playwright、Chromium 和 axe-core 做浏览器及可访问性检查。开发依赖完整版本见 [锁文件](../frontend/pnpm-lock.yaml)。更新构建时应重新核对已打包模块和声明。
 
-研究参考与使用范围见 [调研](RESEARCH.md)。原创云朵信笺图标使用 Image Gen 生成，安装包保留 [256 像素 PNG](../logo.png)。
+研究参考与使用范围见 [调研](RESEARCH.md)。抱着信笺与羽毛笔的少女图标使用 Image Gen 生成，插件和管理页使用同一张 [256 × 256 PNG](../logo.png)

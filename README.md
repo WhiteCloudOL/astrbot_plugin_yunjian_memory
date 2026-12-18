@@ -1,8 +1,8 @@
 <div align="center">
   <img src="logo.png" alt="云笺记忆" width="112" height="112">
-  <h1>云笺记忆 · YunJian Memory</h1>
+  <h1>云笺记忆 YunJian Memory</h1>
   <p>记住值得留下的细节，在合适的时候想起</p>
-  <p>AstrBot 4.30.0 至 5.0 之前 · Python 3.12+ · AGPL-3.0-only</p>
+  <p>AstrBot >=4.30.0 · Python 3.12+ · AGPL-3.0-only</p>
 </div>
 
 「上次聊的课表项目，后来选了哪种数据库？」
@@ -20,6 +20,8 @@
 截图使用虚构数据，更多页面见[操作指南](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/WEBUI.md)
 
 ## 安装与试用
+
+支持 QQ、WebChat、Telegram、Discord 等[适配器](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/metadata.yaml)转交的标准私聊和群聊消息。仅处理能确认发言者和来源会话的消息。QQ 昵称和头像适用于 aiocqhttp，编辑与重试对账依赖 WebChat 提供的活动轮次信息
 
 1. 在 AstrBot 插件管理中上传插件 ZIP，或通过 [GitHub 仓库](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory) 安装，Docker 部署请持久化 `data` 目录
 2. 打开 **扩展功能 → 云笺记忆 → 设置 → 记忆采集**，先确认采集对象和「候选文本去向」
@@ -108,4 +110,4 @@
 
 [排障](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/TROUBLESHOOTING.md) · [实测与局限](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/BENCHMARKS.md) · [架构](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/ARCHITECTURE.md) · [研究依据](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/RESEARCH.md) · [开发与复现](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/DEVELOPMENT.md)
 
-清蒸云鸭 · [GNU AGPL 第 3 版，仅此版本](LICENSE) · [对应源码](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory) · [第三方许可](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/DEPENDENCIES.md)
+[GNU AGPL 第 3 版](LICENSE) · [对应源码](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory) · [第三方许可](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/DEPENDENCIES.md)

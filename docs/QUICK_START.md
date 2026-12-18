@@ -2,7 +2,7 @@
 
 ## 安装
 
-在 AstrBot 4.30.0 及以上的 4.x 管理面板中，通过 Git 仓库地址安装 [云笺记忆](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory)。手动安装时上传文件名以 `-1.4.0.zip` 结尾的安装包。离线环境先在与 AstrBot 相同的 Python 环境安装 [requirements.txt](../requirements.txt) 中的依赖。确认插件已启用，刷新控制台，在侧栏 **扩展功能** 中打开 **云笺记忆**。
+需要 AstrBot `>=4.30.0`。在管理面板中通过 [GitHub 仓库](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory) 安装云笺记忆，或上传 [Release](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/releases/latest) 中的 `astrbot_plugin_yunjian_memory-版本号.zip` 安装包。离线环境先在与 AstrBot 相同的 Python 环境安装 [requirements.txt](../requirements.txt) 中的依赖。确认插件已启用，刷新控制台，在侧栏 **扩展功能** 中打开 **云笺记忆**
 
 Python 最低 3.12。插件已内置前端和图标，运行时不需要 Node.js。数据库跟随 AstrBot 的数据根目录。Docker 应把宿主 `data` 目录挂载到可写的持久卷。升级时先备份，保留插件数据目录与宿主配置。
 

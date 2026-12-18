@@ -125,16 +125,17 @@ watch(changed, () => {
           <button class="btn" type="button" title="清除搜索与过滤" @click="reset" :disabled="graph.busy">
             全部
           </button>
-          <label class="locate">
-            <LocateFixed />
+          <div class="locate">
             <Choice
               aria-label="定位节点"
               :model-value="selected"
               @change="choose($event, true)"
               searchable
               :options="locations('', '定位节点')"
-            />
-          </label>
+            >
+              <template #prefix><LocateFixed class="soft" aria-hidden="true" /></template>
+            </Choice>
+          </div>
         </div>
         <div v-if="filters" class="input-line inset">
           <label class="field">人格 ID<Choice v-model="persona" free :options="personaOptions()" /></label>
@@ -279,18 +280,7 @@ watch(changed, () => {
 .locate {
   max-width: 265px;
   width: 25%;
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-.locate .choice {
-  padding-left: 36px !important;
-}
-.locate .lucide {
-  position: absolute;
-  left: 11px;
-  pointer-events: none;
-  color: var(--soft);
+  min-width: 0;
 }
 .input-line .btn {
   align-self: end;

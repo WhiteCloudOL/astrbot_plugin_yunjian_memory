@@ -1,13 +1,46 @@
 name: astrbot_plugin_yunjian_memory
-display_name: 云笺记忆
 author: 清蒸云鸭
 version: "1.4.0"
+desc: >-
+  将一段对话整理成可追溯的长期记忆，在相关话题出现时按权限跨会话回忆。
+  支持向量与全文检索、人格绑定、自然遗忘和可视化管理。
+  记忆保存在本地，默认开启全量采集，未唤醒的群消息也可能交给已配置的模型整理
+display_name: 云笺记忆
+short_desc: 自动整理对话，跨会话回忆偏好、约定和共同经历，可随时追溯原文
 repo: https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory
-desc: 面向长期陪伴的本地记忆。按人格和用户隔离，支持跨会话回忆、原文溯源、自然遗忘与可视化管理
-short_desc: 记住值得留下的细节，在合适的时候想起
 category: ai_context
-tags: [长期记忆, 个性化, 本地检索]
-astrbot_version: ">=4.30.0,<5"
+tags: [长期记忆, 跨会话, 对话总结, 向量检索, 自然遗忘]
+social_link: https://github.com/WhiteCloudOL
+astrbot_version: ">=4.30.0"
+support_platforms:
+  - aiocqhttp
+  - qq_official
+  - qq_official_webhook
+  - telegram
+  - wecom
+  - wecom_ai_bot
+  - lark
+  - dingtalk
+  - discord
+  - slack
+  - kook
+  - vocechat
+  - weixin_official_account
+  - weixin_oc
+  - satori
+  - misskey
+  - line
+  - matrix
+  - mattermost
+  - webchat
+contributors:
+  - name: 清蒸云鸭
+    contact:
+      homepage: https://github.com/WhiteCloudOL
+links:
+  homepage: https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory
+  issues: https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/issues
+  documentation: https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/docs/QUICK_START.md
 views:
   - name: dashboard
     target: plugin_page

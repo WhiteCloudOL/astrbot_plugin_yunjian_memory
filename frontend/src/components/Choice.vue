@@ -220,6 +220,7 @@ function onInput(e: Event) {
       :group="selected.group"
       photo-only
     />
+    <slot v-else name="prefix" />
     <span class="ellipsis grow">{{ display }}</span><ChevronDown class="choice-arrow" />
   </button>
   <Teleport v-if="open && target" :to="target">
