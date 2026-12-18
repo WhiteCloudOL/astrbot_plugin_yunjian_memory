@@ -117,6 +117,14 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         return "没有价格依据"
     if row["confidence"] < 0.35:
         return "来源置信度不足"
+    if q.attribute == "episode.address" and row["attribute"] != q.attribute:
+        return "缺少过去使用此称呼的记录"
+    if row["attribute"] == "episode.address" and not (
+        q.attribute == "episode.address"
+        or q.historical
+        or (row["value"] and normalize(row["value"]) in normalize(q.original))
+    ):
+        return "过去的称呼不代表当前身份"
     if row["state"] == "dormant" and not q.archive and coverage < 0.65:
         return "休眠记录缺少精确匹配"
     if row["kind"] == "summary" and not (q.historical or q.complex or q.raw):
@@ -160,6 +168,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     if (
         "plan" in q.kinds
         and row["kind"] != "plan"
+        and not (row["kind"] == "status" and "status" in q.kinds and topic)
         and not _PLAN_WORDS.search(c.body)
         and not (
             q.historical
@@ -313,7 +322,11 @@ def fuse(
             query.attribute
             and (
                 attr == query.attribute
-                or (not attr and re.search(_SLOT[query.attribute], content))
+                or (
+                    not attr
+                    and query.attribute in _SLOT
+                    and re.search(_SLOT[query.attribute], content)
+                )
             )
         )
         similarity = routes["语义"][1] if "语义" in routes else None
@@ -332,7 +345,11 @@ def fuse(
         )
         state = row["state"]
         version = (
-            0.14 if state in _PAST and query.historical and not query.compare else 0.0
+            0.14
+            if state in _PAST
+            and query.historical
+            and not (query.compare or query.mention)
+            else 0.0
         )
         score = (
             0.23 * rrf
@@ -419,6 +436,16 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         tags.append(_PLAN.get(row["plan_status"], "进度未知"))
     if row["polarity"] < 0:
         tags.append("否定")
+    if row["subject"] == "interaction":
+        tags.append(
+            "用户提及的旧称，仅作历史参考"
+            if row["attribute"] == "episode.address"
+            else "用户提及的互动"
+        )
+    elif row["subject"] == "context":
+        tags.append("用户提及，主体未明确")
+    elif row["kind"] in {"status", "emotion"}:
+        tags.append("当时的状态" if row["kind"] == "status" else "当时的感受")
     if row["source"] == "image":
         tags.append("图片描述")
     elif c.evidence:
@@ -629,7 +656,12 @@ def select(
                 + (0.18 if paired else 0)
                 - 0.55 * overlap
                 - 0.1 * cost / max(1, query.budget)
-                - (0.06 if query.complex else 0.13) * len(selected)
+                - (
+                    0.06
+                    if query.complex or (query.mention and not query.words)
+                    else 0.13
+                )
+                * len(selected)
                 - 0.32
             )
             if gain > best_value:
@@ -647,7 +679,9 @@ def select(
     if not selected:
         return [], ""
     order = (
-        sorted(selected, key=lambda c: c.row["event_at"])
+        sorted(
+            selected, key=lambda c: c.row["valid_from" if query.mention else "event_at"]
+        )
         if query.historical
         else selected
     )

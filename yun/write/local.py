@@ -4,7 +4,14 @@ import re
 from dataclasses import replace
 
 from .dates import event_time
-from .quality import clean, collectible, direct_statement, explicit_body
+from .quality import (
+    clean,
+    collectible,
+    conversation_detail,
+    direct_statement,
+    explicit_body,
+    statement_text,
+)
 from .types import Draft, Message
 
 _SENTENCE = re.compile(r"[。；;！!\n]+|(?<!\d)\.(?=\s|$)")
@@ -36,12 +43,16 @@ _NOT_A_NAME = re.compile(
     r"起床|帮我|过来|送来|去买|去接|去看|回来|接我|到场|不要|取件|打电话|发消息|吃饭|回家"
 )
 _PREFERENCE = re.compile(
-    r"^(?:从今天起|从现在起|以后)?(?:我|本人)?(?:以前|过去|现在|目前|一直|平时|平常|日常|原来|曾经|从前|"
+    r"^(?:从今天起|从现在起|以后|最近|近来|这阵子)?(?:我|本人)?(?:最近|近来|这阵子|以前|过去|现在|目前|一直|平时|平常|日常|原来|曾经|从前|"
     r"通常|更|最|也|还|只|都|很|非常|特别|比较|真的|已经|以后|从今以后|又|重新|其实|并|从来){0,6}"
     r"(?P<stance>不再喜欢|不怎么喜欢|不喜欢|不爱|不再|不想再|不|讨厌|反感|"
-    r"很爱|喜欢|爱好是|爱|偏爱|偏好|习惯|倾向于|经常|常|首选|"
+    r"很爱|喜欢上了?|喜欢|爱好是|爱上了?|爱|迷上了?|开始喜欢|中意|偏爱|偏好|习惯|倾向于|经常|常|首选|"
     r"改为喜欢|改成喜欢|改喜欢|改回|改为|改成|改|换成|换|只)"
     r"(?P<verb>喝|吃|使用|用|穿|看|听|玩|读)?(?P<value>.+)$"
+)
+_INTEREST = re.compile(
+    r"^(?:最近|近来|这阵子)?(?:我|本人)?(?:最近|近来|这阵子)?对(?P<value>.{1,48}?)"
+    r"(?P<stance>(?:越来越|特别|很|挺|非常|比较|不太|不|没)?(?:感兴趣|有兴趣|着迷)|没兴趣)(?:了|啦|呀)?$"
 )
 _EN_PREF = re.compile(
     r"^i\s+(?P<stance>like|love|prefer|hate|dislike|no longer|don['’]t like|do not like|don['’]t|do not|"
@@ -139,10 +150,18 @@ _DENIED_EVENT = re.compile(
 _STATUS = re.compile(
     r"(?:我|现在|今天|最近).{0,10}(?:好累|有点累|困了|很忙|生病|发烧|感冒|不舒服|休假|在家|加班|饿了|要休息|睡不着)"
 )
+# An undated introduction of a named pet is a lasting fact. Never infer the
+# pet's identity from a display name or merge different phrasings by name.
+_PET = r"(?:一只|只)?(?>小?猫咪?|小?狗狗?|小?兔子?|鹦鹉|仓鼠|龙猫|宠物)"
+_PET_FACT = re.compile(
+    rf"^(?:我(?:们|家)?(?:(?:和|与|跟)[\w·]{{1,10}}一起|一起)?(?:收养|领养)了{_PET}"
+    rf"|我(?:家|养|家养)的?{_PET}(?:名叫|名字是|叫做?|取名为?))"
+    r"[\w·-]{1,16}$"
+)
 _SELF_FACT = re.compile(
     r"^(?:我(?:们|家)?(?:只|还|曾经)?(?:养|有|拥有)(?:的?是|[了过]|[0-9零一二三四五六七八九十两])|"
     r"我(?:们)?(?:负责|设计|开发|编写|制作|创建|维护|运营|研究|搭建|管理)的.{1,32}(?:是|有|叫|用|支持|名为)|"
-    r"我(?:的.{1,18}(?:是|在|叫|有)|养了?|有一|拥有|来自|出生在|会说|经常|每周|每天|总是|从事)|my .{1,24} is |i (?:have|live in|am) )",
+    r"我(?:的.{1,18}(?:是|在|叫|有)|养了?|有一|拥有|来自|出生在|擅长|精通|会[说弹唱讲画]|经常|每周|每天|总是|从事)|my .{1,24} is |i (?:have|live in|am) )",
     re.I,
 )
 _PROJECT = re.compile(
@@ -169,6 +188,13 @@ def fragments(text: str) -> list[str]:
     """Keep coordinated corrections intact while separating independent claims."""
     result: list[str] = []
     for sentence in _SENTENCE.split(text):
+        if (
+            _PART.search(sentence)
+            and (detail := conversation_detail(sentence.strip()))
+            and detail[0] in {"status", "address"}
+        ):
+            result.append(sentence.strip())
+            continue
         parts: list[str] = []
         for part in _PART.split(sentence):
             part = part.strip()
@@ -218,13 +244,14 @@ def fragments(text: str) -> list[str]:
 def _preference(text: str) -> tuple[str, str, int] | None:
     match = (
         _PREFERENCE.fullmatch(text)
+        or _INTEREST.fullmatch(text)
         or _EN_PREF.fullmatch(text)
         or _HABIT.fullmatch(text)
     )
     if not match:
         return None
     stance = match["stance"].lower()
-    verb = (match["verb"] or "").lower()
+    verb = (match.groupdict().get("verb") or "").lower()
     value = re.sub(r"(?:了|啦|哦|呀|的习惯|呢)$", "", match["value"]).strip(
         ' ：:《》“”"'
     )
@@ -254,7 +281,7 @@ def _preference(text: str) -> tuple[str, str, int] | None:
     else:
         category = "like"
     negative = stance.startswith(
-        ("不", "讨厌", "反感", "hate", "dislike", "no longer", "don", "do not")
+        ("不", "没", "讨厌", "反感", "hate", "dislike", "no longer", "don", "do not")
     )
     return f"preference.{category}", value, -1 if negative else 1
 
@@ -349,6 +376,27 @@ def atom(source: Message, text: str) -> Draft | None:
         event_at=event_time(text, source.at),
         valid_from=source.at,
     )
+    if detail := conversation_detail(value):
+        category, alias = detail
+        if category in {"emotion", "status"}:
+            return replace(
+                base,
+                kind=category,
+                confidence=0.85 if "我" in value else 0.72,
+                importance=0.54 if category == "emotion" else 0.3,
+            )
+        # A mention of a past nickname is evidence of an interaction. It
+        # never sets a user's name, changes a persona, or merges accounts.
+        return replace(
+            base,
+            kind="episode",
+            subject="interaction",
+            attribute="episode.address" if alias else "",
+            value=alias,
+            confidence=0.7,
+            importance=0.56,
+            entities=((alias, "topic", "旧称"),) if alias else entities(text),
+        )
     for attribute, pattern in _PROFILE_PATTERNS:
         if match := pattern.match(tail):
             name = re.sub(
@@ -429,6 +477,12 @@ def atom(source: Message, text: str) -> Draft | None:
         return replace(base, kind="emotion", importance=0.55, entities=tags)
     if _STATUS.search(value):
         return replace(base, kind="status", importance=0.3, entities=tags)
+    if (
+        _PET_FACT.fullmatch(value)
+        and base.event_at == source.at
+        and not _TIME_WORD.search(text)
+    ):
+        return replace(base, importance=0.7, entities=tags)
     if _WORK.search(value):
         if any(kind == "project" for _, kind, _ in tags) or re.search(
             r"应用|系统|产品|项目|插件|软件|网站|程序|相册|地图|课程表", value
@@ -497,7 +551,7 @@ def local_extract(messages: list[Message]) -> list[Draft]:
             if direct_statement(requested):
                 drafts.append(manual(message))
         else:
-            for fragment in fragments(text)[:16]:
+            for fragment in fragments(statement_text(text))[:16]:
                 if draft := atom(message, fragment):
                     drafts.append(draft)
     return drafts

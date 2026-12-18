@@ -12,6 +12,7 @@ from yun.access import Access, Identity
 from yun.backup import Backups
 from yun.config import DEFAULTS
 from yun.db import Database
+from yun.maintenance import inspect_storage
 from yun.records import checked, erase, remember, rescope, source
 from yun.schema import BASE
 from yun.write import local_extract, manual
@@ -38,6 +39,19 @@ def visible(conn, access):
     }
     assert sql == final
     return sql
+
+
+async def test_integrity_snapshots_follow_writes_and_still_report_missing_indexes(db):
+    assert await inspect_storage(db, None, repair=False) == "ok"
+    mid = await db.write(save)
+    assert await inspect_storage(db, None, repair=False) == "ok"
+    statement = (
+        "DELETE FROM recall_memory_fts WHERE rowid=?"
+        if db.fts
+        else "DELETE FROM recall_memory_terms WHERE doc=?"
+    )
+    await db.write(lambda conn: conn.execute(statement, (mid,)).rowcount)
+    assert await inspect_storage(db, None, repair=False) == "发现索引偏差"
 
 
 async def test_conversation_handoff_and_exact_identity_boundaries(db):

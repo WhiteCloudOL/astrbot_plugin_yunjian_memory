@@ -29,7 +29,10 @@ _DAY_OFFSETS = {
     "前天": -2,
     "昨天": -1,
     "昨日": -1,
+    "昨晚": -1,
+    "昨夜": -1,
     "今天": 0,
+    "今早": 0,
     "今日": 0,
     "今晚": 0,
     "明天": 1,
@@ -37,6 +40,8 @@ _DAY_OFFSETS = {
     "明晚": 1,
     "后天": 2,
     "yesterday": -1,
+    "last night": -1,
+    "this morning": 0,
     "today": 0,
     "tomorrow": 1,
 }
@@ -44,7 +49,7 @@ _DAY = re.compile("|".join(_DAY_OFFSETS), re.I)
 _SHIFT = {"上上": -2, "上": -1, "这": 0, "本": 0, "下": 1, "下下": 2}
 _YEAR_SHIFT = {"前年": -2, "去年": -1, "今年": 0, "明年": 1, "后年": 2}
 _TIME = re.compile(
-    rf"(凌晨|早上|上午|中午|下午|傍晚|晚上|今晚|明晚)?\s{{0,5}}"
+    rf"(凌晨|早上|上午|中午|下午|傍晚|晚上|今晚|明晚|昨晚|昨夜)?\s{{0,5}}"
     rf"({_NUMBER})(?:[点时](?:([0-5]?\d)分?|半)?|[:：]([0-5]\d))"
 )
 
@@ -161,7 +166,10 @@ def event_time(text: str, at: float, future: bool = False) -> float:
             return at
         if clock := _TIME.search(text):
             hour = _int(clock[2])
-            if clock[1] in ("下午", "傍晚", "晚上", "今晚", "明晚") and hour < 12:
+            if (
+                clock[1] in ("下午", "傍晚", "晚上", "今晚", "明晚", "昨晚", "昨夜")
+                and hour < 12
+            ):
                 hour += 12
             elif clock[1] == "中午" and 1 <= hour <= 3:
                 hour += 12

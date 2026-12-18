@@ -160,7 +160,7 @@ def _mine(conn: sqlite3.Connection, access: Access) -> str:
 
 async def command(memory: Memory, event: Any, line: str) -> str:
     """Dispatch a bilingual memory command using only verified event attributes."""
-    name, _, text = line.strip().partition(" ")
+    name, _, text = clean(line).partition(" ")
     name = _ALIASES.get(name.lower(), name)
     text = text.strip()
     if not name or name == "帮助":

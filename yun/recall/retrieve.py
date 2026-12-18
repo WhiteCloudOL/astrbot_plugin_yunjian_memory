@@ -245,6 +245,13 @@ def primary(
             hits = {
                 doc: Hit(doc, 0.84 if kind in kinds else 0.62) for doc, kind, _ in rows
             }
+            if query.mention and not query.words and not kinds:
+                # Recaps concern what was said most recently, even when the
+                # speaker described something that happened a long time ago.
+                hits = {
+                    doc: Hit(doc, 1.0 - index * 0.1)
+                    for index, (doc, _, _) in enumerate(rows[:4])
+                }
             if query.attribute:
                 for doc, _, _ in recent(24, attribute=query.attribute):
                     hits[doc] = Hit(doc, 1.0)

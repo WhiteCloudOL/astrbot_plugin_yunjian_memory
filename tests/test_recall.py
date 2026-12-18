@@ -236,6 +236,33 @@ async def test_event_and_mention_use_distinct_authoritative_times(db):
     assert not (await engine.search(OWN, "陶器", now=NOW, end=NOW - 3 * DAY))["text"]
 
 
+async def test_interaction_history_is_not_an_identity_or_a_standing_schedule(db):
+    def populate(c):
+        save(c, "event", "昨天给你修好了收音机", kind="episode", subject="interaction")
+        save(
+            c,
+            "address",
+            "我记得你原来叫小竹",
+            kind="episode",
+            subject="interaction",
+            attribute="episode.address",
+            value="小竹",
+        )
+        save(c, "schedule", "今天没课，也不用加班", kind="status", at=NOW - 3600)
+        save(c, "health", "今天感冒了", kind="status", at=NOW - 1800)
+
+    await db.write(populate)
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    old = await engine.search(OWN, "你以前叫啥？", now=NOW)
+    assert "小竹" in old["text"] and "旧称" in old["text"] and len(old["selected"]) == 1
+    for question in ("我叫什么？", "你还记得你现在叫什么吗？", "我明天有什么安排？"):
+        assert not (await engine.search(OWN, question, now=NOW))["text"]
+    recap = await engine.search(OWN, "我们上次聊了什么？", now=NOW)
+    assert "收音机" in recap["text"]
+    today = await engine.search(OWN, "我今天有什么安排？", now=NOW)
+    assert "没课" in today["text"] and "感冒" not in today["text"]
+
+
 async def test_prompt_budget_covers_markup_and_rejects_tool_instructions(db):
     engine = RecallEngine(db, Review(), DEFAULTS)
     await db.write(lambda c: save(c, "a", "石桥作品名是 <云&月> 🎨。"))

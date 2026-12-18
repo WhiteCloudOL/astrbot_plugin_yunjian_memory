@@ -11,6 +11,13 @@ _CONTROL = re.compile(
     r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u00ad\u061c\u200b-\u200f"
     r"\u202a-\u202e\u2060-\u206f\ufeff\ud800-\udfff]"
 )
+# Other plugins may append a Plain component to every line in a merged event.
+# Never treat this display label as an authentic message or account identifier.
+_DELIVERY_SUFFIX = re.compile(
+    r"(?:[ \t]{0,8}[\[［【][ \t]{0,4}(?:msg|message|消息)[ _-]?id[ \t]{0,4}[:：=]"
+    r"[ \t]{0,4}[\w.+-]{1,128}[ \t]{0,4}[\]］】]){1,32}[ \t]{0,24}$",
+    re.IGNORECASE | re.MULTILINE,
+)
 _SECRET = re.compile(
     r"api[_-]?(?:key|secret|token)|access[_-]?(?:token|key|secret)|"
     r"refresh[_-]?token|auth(?:orization|[_-]?token)|private[_-]?key|"
@@ -62,18 +69,21 @@ _PRIVATE = re.compile(
 _UNCERTAIN = re.compile(
     r"假(?:如|设|使|装|扮)|如果|倘若|要是我|万一我|开(?:个)?玩笑|"
     r"(?:没(?:有)?|尚未|从未|未曾)\s*(?:计划|打算|准备|答应|承诺)|"
+    r"(?:没有|没|从没|未曾|从未|不会|不曾)(?:再|做过|做|作|做了)?(?:噩梦|恶梦)|"
     r"逗(?:你|大家)(?:玩|的|呢)|骗你的|我瞎编|随口编|并非真的|"
     r"角色扮演|演戏|人设|虚构|扮演|台词|剧本(?!《)|小说里|梦(?:见|到)|"
     r"(?:朋友|同事|家人|同学|妈妈|爸爸|别人|对方|[他她它你您哥姐弟妹爸妈])(?:跟我|告诉我|曾经)?说(?!错)|"
     r"(?:^|\n)(?!(?:请记住|记住|更正|纠正|补充|提醒|声明|注意|日期|[0-9]+月[0-9]+日)[:：])"
     r"[\w·]{1,16}\s*[:：]\s*[“‘\"]?(?:我|咱们)|"
     r"(?:^|[，。；\s])[^我，。；\s]{1,10}(?:说(?:他|她|自己|我)|告诉我|表示自己)|"
-    r"(?:^|[，。；\s])(?:他|她|他们|她们|群友|群里|(?:我的?)?"
+    r"(?:^|[，。；\s])(?:(?:今天|昨天|昨晚|今早|早上|上午|中午|下午|晚上|刚刚?|刚才|最近)\s*){0,2}"
+    r"(?:他|她|他们|她们|群友|群里|(?:我的?)?"
     r"(?:好友|朋友|同事|同学|家人|室友|队友|哥哥?|姐姐?|弟弟?|妹妹?|爸爸?|妈妈?|"
     r"父亲|母亲|爱人|男友|女友|伴侣|丈夫|妻子|男朋友|女朋友|老婆|老公)"
     r"(?!是|叫)(?!们?和我))"
     r".{0,24}(?:喜欢|讨厌|喝|吃|在|去了|参加|计划|毕业|结婚|工作|考试|生病|住|手机|地址|生日|"
-    r"难过|开心|高兴|伤心|失眠|焦虑|压力|紧张|难受|激动|离婚|入职|辞职|获奖|得奖|去世)|"
+    r"难过|开心|高兴|伤心|失眠|焦虑|压力|紧张|难受|激动|离婚|入职|辞职|获奖|得奖|去世|"
+    r"噩梦|恶梦|没课|[上下值加]班|上课|下课|休息|调休|休假|到家|低落|失落|委屈|害怕)|"
     r"有人说|据说|听说|听人说|据传|转述|网传|引用|转发|回复\s*[@【\[]|"
     r"(?:^|[，。；\s])[^，。；\s]{1,10}(?:说|表示|声称|告诉我)\s*[:：][“「『\"]?|"
     r"可能是|也许|大概是|我猜|推测|不确定是不是|好像是|随便说说|随口说说|"
@@ -82,10 +92,24 @@ _UNCERTAIN = re.compile(
     re.I,
 )
 _QUESTION = re.compile(
-    r"[?？]|(?:什么|哪(?:儿|里|个|年|天|月|次|款|种|些|位)|谁|是否|几(?:岁|年|月|点|号)|"
+    r"[?？]|(?:什么|叫啥|记得啥|干嘛|咋样|要不要|哪(?:儿|里|个|年|天|月|次|款|种|些|位)|谁|是否|几(?:岁|年|月|点|号)|"
     r"怎么|如何|为什么|为啥|多少|是不是|有没有|还记得|记不记得)|"
     r"(?:吗|嘛|呢|么)[。！!\s]*$|^(?:帮我(?:查|看|翻|找|分析)|请问|请你(?:查|看|翻|找)|"
     r"回忆|想想|总结|搜索|could you|do you|where |who |what |how |when |why )",
+    re.I,
+)
+# Split only clearly independent questions addressed to the listener. A
+# request for confirmation ("对吗？") makes the preceding claim uncertain.
+_INVITATION = re.compile(
+    r"[，,。；;！!\n.][ \t]{0,8}(?:(?:那|那么)?你(?=呢|哪|怎么样|在干嘛|(?:喜欢|爱|想).{0,6}(?:什么|啥)|最近怎么样)"
+    r"|(?:你|请你)?(?:能不能|可以|能|愿意|要不要|麻烦|帮我|陪我|给我|和我|跟我)"
+    r"|(?:how about you|what about you|do you|can you|could you|would you)\b)"
+    r"[^。；;！!\n]{0,120}[?？呢吧呀啊嘛吗~～!！。]\s*$",
+    re.I,
+)
+_LEADING_QUESTION = re.compile(
+    r"^(?:你(?:今天|最近|现在)?(?:怎么样|还好|在干嘛|忙|有空|开心)|你呢|在吗|how are you)"
+    r"(?:吗|呢|呀|啊)?[?？]+\s*(?=我|本人|刚|昨天|今天|昨晚|最近|i\b|my\b)",
     re.I,
 )
 _POLITE = re.compile(
@@ -115,7 +139,7 @@ def casual(compact: str) -> bool:
 _PERSONAL = re.compile(
     r"我|咱|叫我|记住|改(?:喝|吃|用|叫|为)|以后|计划|打算|约定|约好|答应|承诺|"
     r"重要|生日|纪念日|毕业|搬家|开始|完成|取消|改期|通过|录取|项目|"
-    r"今天|昨天|明天|上周|下周|上个月|下个月|上次|最近|喜欢|不再|别忘了|"
+    r"今天|昨天|明天|上周|下周|上个月|下个月|上次|最近|喜欢|迷上|爱上|着迷|兴趣|中意|偏爱|不再|别忘了|"
     r"\b(?:i|my|we|our|i['’]m|remember|yesterday|tomorrow)\b",
     re.I,
 )
@@ -134,6 +158,7 @@ _URGENT = re.compile(
     r"不再|不[喝吃用].{1,24}了|不喜欢|别叫我|改(?:为|成|喝|用|叫|吃)|"
     r"更正|纠正|说错|重要|纪念日|生日|毕业|结婚|离婚|录取|升职|搬家|"
     r"答应|承诺|约定|取消|改期|已经完成|我叫|叫我|记住|别忘了|"
+    r"最(?:爱|喜欢|讨厌)|特别喜欢|迷上|爱上了|我住在|现居|我是一名|收养了|领养了|"
     r"\b(?:remember|correction|no longer|my name is)\b",
     re.I,
 )
@@ -142,6 +167,100 @@ _TOPIC = re.compile(
     r"还有一件事|by the way\b|on another note\b)",
     re.I,
 )
+
+# Short conversational answers often omit "I". Require a complete utterance
+# with a bounded subject and time prefix before accepting the implied speaker.
+_WHEN = (
+    r"(?:(?:我|本人|今天|昨晚|昨天|昨夜|前天|今晚|今早|早上|上午|中午|下午|晚上|"
+    r"刚刚?|刚才|刚刚才|现在|这两天|最近|这几天|又|还|也|这周|这次|又一次|这会儿|"
+    r"终于|已经|一直|有点儿?|真的)\s*){0,5}"
+)
+_END = r"[了啦呀啊呢诶哦哎唉哇哟]{0,3}[。！!~～…]*"
+_REACTION = re.compile(r"[\s\ufe0f\u2600-\u27bf\U0001F300-\U0001FAFF]{1,20}$")
+_FEELING = re.compile(
+    _WHEN + r"(?:(?:做|作)(?:了|过)?(?:一?个|一?场)?(?:噩梦|恶梦)|被(?:噩梦|恶梦)?吓醒|"
+    r"失眠|睡不着|没睡(?:好|着)|整夜没睡|醒了好几次|压力(?:真的|有点|好|很|太)?大|"
+    r"心情(?:很|特别|有点|好|不太|不)?(?:好|差|糟糕?|糟透|低落)|"
+    r"(?:心情|感觉|觉得|心里)?(?:真的|好|有点儿?|很|挺|特别|太|超级|非常|有些|不太){0,2}"
+    r"(?:低落|失落|委屈|害怕|难过|难受|伤心|沮丧|焦虑|紧张|孤独|孤单|想哭|崩溃|不?开心|不?高兴|兴奋|"
+    r"烦躁|难熬|不安|幸福|生气|感动|激动|惊喜|烦恼|emo))" + _END,
+    re.I,
+)
+_SCHEDULE = (
+    r"(?:(?:不(?:用|必|需要)?|需要|得|要|正在)?(?:上[早晚夜白]?班|上课|加班|值班|出差|去学校|去公司)|"
+    r"没(?:有)?(?:课|排班|上班|上课)|有课|休息|放假|请假|休假|调休|"
+    r"下[早晚夜白]?班|下课|放学|到家|回到家|到学校|到公司|起床|感冒|发烧|生病|身体不舒服|"
+    r"(?:感觉|觉得)?(?:有点儿?|真的|好|很|非常|特别|太|挺)?(?:累(?:死|坏)?|困|饿|忙|疲惫|不舒服))"
+)
+_CURRENT = re.compile(
+    _WHEN
+    + _SCHEDULE
+    + r"(?:(?:[，,、 ]{1,5}|(?:也|还|又|但|而且))"
+    + _WHEN
+    + _SCHEDULE
+    + r")?"
+    + _END
+)
+_EN_STATE = re.compile(
+    r"(?:(?:last night|yesterday|this morning|today|lately)\s+)?"
+    r"i(?:['’]m| am| was| feel| felt| have| had| just| got)?\s+(?:really |so |very |a bit |a little |just )?"
+    r"(?:(?P<mood>(?:a )?(?:nightmare|bad dream)|couldn['’]t sleep|didn['’]t sleep well|"
+    r"sad|lonely|happy|excited|nervous|anxious|scared|upset|stressed(?: out)?|depressed)"
+    r"|tired|exhausted|sick|a fever|a cold|got home|got off work|off work|no classes)"
+    r"(?: last night| yesterday| today| this morning| right now)?[.!]*",
+    re.I,
+)
+_IMPLICIT = re.compile(
+    r"^(?:刚刚?|刚才|终于|早上|上午|中午|下午|晚上|今天|今早|昨天|昨晚|前天|最近|这几天|这周|上周|上个月)"
+    r"(?!.*(?:[我你您他她它@]|朋友|室友|同事|同学|老师|别人|大家|据说|好像|应该|也许|可能|帮忙|请问))"
+    r".{1,36}(?:了|过|完|正在|开始|拿到|持续|坚持|迷上|通过|学会)"
+)
+_SHARED_EVENT = re.compile(
+    r"^(?:因为|刚才|昨天|之前|最近|上次|今天|刚刚?)?(?:我|我们|咱们)?"
+    r"(?:刚刚?|昨天|今天|上次|一起|之前|最近)?(?:给你|帮你|和你一起|跟你一起|咱俩一起)"
+    r"(?:重新|又|刚|终于|一起)?(?:换|更新|修好|升级|重装|安装|修改|调整|修复|做好|完成|搭建|搭好|"
+    r"配置|制作|设计|挑选|选好|准备|写|画|录|拍|买|做)(?:了|过|成了|好了).{2,100}$"
+)
+_OLD_ADDRESS = re.compile(
+    r"(?:(?:我(?:还)?记得|(?:这|那|截图|记录).{0,10}(?:证明|说明|看出|看出来))[,， ]*)?"
+    r"(?:你(?:以前|之前|原来|当时|曾经|最早|最初|过去)(?:确实|就|是)?(?:叫作?|名叫|的名字是)|"
+    r"(?:以前|之前|原来|当时|曾经|最早|最初|过去)你(?:叫作?|名叫|的名字是)|"
+    r"我(?:以前|之前|原来|当时|曾经|过去)(?:管你叫|叫你|称呼你为))"
+    r"\s*[「“]?([\w·・-]{1,20}?)[」”]?(?:来着)?[。！!]*"
+)
+
+
+def implicit_experience(value: str) -> bool:
+    """Identify a time-anchored fragment eligible for model review, without inferring its subject."""
+    return 6 <= len(value) <= 120 and bool(_IMPLICIT.match(value))
+
+
+def conversation_detail(value: str) -> tuple[str, str] | None:
+    """Recognize a dated, self-contained statement, without assigning an identity.
+
+    Args:
+        value: An unquoted user statement.
+
+    Returns:
+        The contextual category and optional old form of address, or no match.
+    """
+    if len(value) > 160:
+        return None
+    if _FEELING.fullmatch(value):
+        return "emotion", ""
+    if _CURRENT.fullmatch(value):
+        return "status", ""
+    if en := _EN_STATE.fullmatch(value):
+        return ("emotion" if en["mood"] else "status"), ""
+    if _SHARED_EVENT.fullmatch(value):
+        return "interaction", ""
+    match = _OLD_ADDRESS.fullmatch(value)
+    if match and not re.search(
+        r"^(?:我|他|她|你|您|大家|起床|吃饭|过来|出去|帮|去|来|做|什么|啥|谁|哪个|怎么|别|不要)",
+        match[1],
+    ):
+        return "address", match[1]
+    return None
 
 
 def clean(text: str) -> str:
@@ -153,6 +272,8 @@ def clean(text: str) -> str:
     if not isinstance(text, str) or len(text) > 32768:
         return ""
     value = _CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n")).strip()
+    if any(mark in value for mark in ("]", "］", "】")):
+        value = _DELIVERY_SUFFIX.sub("", value).strip()
     inspected = unicodedata.normalize("NFKC", value)
     compact = "".join(inspected.split())
     if (
@@ -189,20 +310,59 @@ def explicit_body(value: str) -> str | None:
     return None
 
 
+def statement_text(value: str) -> str:
+    """Retain only an asserted source span when a social question accompanies it.
+
+    Args:
+        value: The complete sanitized user message.
+
+    Returns:
+        A literal span of the message, or an empty string when uncertain.
+    """
+    original = value
+    if explicit_body(value) is None:
+        value = _LEADING_QUESTION.sub("", value)
+        if invitation := _INVITATION.search(value):
+            value = value[: invitation.start()].strip()
+        if original != value and (
+            _PRIVATE.search(original) or _UNCERTAIN.search(original)
+        ):
+            return ""
+        if (reaction := _REACTION.search(value)) and conversation_detail(
+            value[: reaction.start()]
+        ):
+            value = value[: reaction.start()]
+        if value.endswith("呢") and conversation_detail(value):
+            value = value[:-1]
+    return value if direct_statement(value) else ""
+
+
 def collectible(text: str, role: str = "user") -> bool:
     """Accept a useful user assertion or caption for this writer's batch."""
     if role not in {"user", "image"} or not (value := clean(text)):
         return False
-    if not direct_statement(value):
+    if role == "user":
+        value = statement_text(value)
+    if not value or (role == "image" and not direct_statement(value)):
         return False
     letters = "".join(ch for ch in value if ch.isalnum())
-    if len(letters) < 3 or len(set(letters)) < 2 or casual(letters):
+    if not letters or casual(letters):
+        return False
+    if (
+        role == "user"
+        and (len(letters) >= 3 or letters in {"失眠", "没课", "调休", "生病", "发烧"})
+        and conversation_detail(value)
+    ):
+        return True
+    if len(letters) < 3 or len(set(letters)) < 2:
         return False
     if role == "image":
         return len(letters) >= 6 and not re.fullmatch(
             r"(?:一张|一个|这是|图片|照片|截图|表情包|无法识别|看不清|模糊)+", letters
         )
-    return bool(_PERSONAL.search(value) or len(letters) >= 18)
+    return bool(
+        _PERSONAL.search(value) or len(letters) >= 18 or implicit_experience(value)
+    )
 
 
 def batch_size(messages: list[Message], config: Settings) -> int:
@@ -258,6 +418,12 @@ def trigger(messages: list[Message], now: float, config: Settings) -> bool:
         or now - valid[-1].at >= idle
         or batch_size(valid, config) < len(valid)
         or any(
-            _URGENT.search(m.text) or explicit_body(m.text) is not None for m in valid
+            _URGENT.search(m.text)
+            or explicit_body(m.text) is not None
+            or (
+                m.role == "user"
+                and conversation_detail(statement_text(clean(m.text))) is not None
+            )
+            for m in valid
         )
     )

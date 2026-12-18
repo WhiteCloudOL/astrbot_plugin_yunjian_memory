@@ -21,7 +21,7 @@
 
 | 字段 | 选择建议 |
 | --- | --- |
-| `extract_provider` | 提取模型。留空时尝试使用消息所属对话模型。`use_llm` 默认开，短单条通常走本地规则。关闭后不会发起提取 LLM 调用 |
+| `extract_provider` | 提取模型。留空时尝试使用消息所属对话模型。`use_llm` 默认开。已识别的单条短句通常只用规则，未识别的个人陈述和部分有时间依据的省略句可在成批后送审。关闭后不会发起提取 LLM 调用 |
 | `embedding_provider` | 支持文本的向量模型。空值启用离线检索。模型切换、前缀和修订号见 [向量索引](EMBEDDING.md) |
 | `rerank_provider` | 可选。还需开启 `rerank` 且候选需要区分 |
 | `deep_provider` | 开启 `deep_llm` 后用于证据筛选。留空时回退提取模型或当前聊天实例 |
@@ -73,7 +73,7 @@ YunJian recall source=chat hits=1 injected_est_tokens=85
 | `YunJian search` | 缓存命中与实际执行的阶段耗时。`no_visible_memory` 表示当前身份下没有可见记忆，无需向量检索 |
 | `YunJian recall skipped` | 本轮跳过，例如寒暄没有分配检索预算或禁用了注入 |
 
-提取日志中，`model_status=ok model_facts=0` 表示模型返回了合法的空事实列表。`invalid_response` 表示结果未通过格式或证据校验，`provider_error` 表示适配器未能返回结果。这两种情况仍保留本地提取结果。`disabled` 表示已关闭模型提取，`insufficient_evidence` 表示只有一条短证据或没有可送入模型的片段。同一条本地事实可以被模型补充，候选数不能直接相加。
+提取日志中，`model_status=ok model_facts=0` 表示模型返回了合法的空事实列表。`invalid_response` 表示结果未通过格式或证据校验，`provider_error` 表示适配器未能返回结果。这两种情况仍保留本地提取结果。`disabled` 表示已关闭模型提取，`insufficient_evidence` 表示本批没有需要模型处理的片段，例如单条短句已由规则识别。此时 `applied` 仍可能大于零。同一条本地事实可以被模型补充，候选数不能直接相加。
 
 模型任务包括提取（`extract`）、向量化（`embedding`）、重排（`rerank`）和深度校验（`deep`）。`lab=true` 标记实验室请求。普通聊天回复由 AstrBot 发起。云笺可以完全在本地完成一次召回，命中次数和远程调用次数分别统计。日志不打印发言、原文或账号。
 

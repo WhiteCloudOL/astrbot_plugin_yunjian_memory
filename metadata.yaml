@@ -1,7 +1,7 @@
 name: astrbot_plugin_yunjian_memory
 display_name: 云笺记忆
 author: 清蒸云鸭
-version: "1.0.1"
+version: "1.0.2"
 repo: https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory
 desc: 面向长期陪伴的本地记忆。按人格和用户隔离，支持跨会话回忆、原文溯源、自然遗忘与可视化管理。
 short_desc: 记住值得留下的细节，在合适的时候想起。

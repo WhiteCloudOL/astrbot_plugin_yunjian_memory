@@ -1,5 +1,13 @@
 # 云笺记忆实测与复现
 
+## 1.0.2 本地回归
+
+Windows 上使用 Python 3.12，对 `light`、`balanced`、`deep` 三档分别运行原有中文主集和补充集。未接入远程模型，三档各通过 200/200 和 60/60。测试集与评分逻辑保持不变。此前遗漏第二份证据的具名宠物介绍保留了两次提及。补充集已用于定位问题，结果只能反映已知样例的回归表现。
+
+运行 `python benchmarks/evaluate.py --preset balanced` 和 `python benchmarks/evaluate.py --preset balanced --holdout`，替换预设名即可检查其他档位。下面保留开发期间各阶段的数据，以便对照。
+
+## 1.0.0 测量环境
+
 以下是 1.0.0 开发期间的分阶段测量。环境为 Windows AMD64、Python 3.12.16、SQLite 3.53.1，开启 FTS5，宿主为 AstrBot 4.30.5。机器和规模参数见 [规模基准](BENCHMARK_SCALE.md)。测量全部使用虚构资料。代码、问题、原始分项结果和评分局限一并保留。
 
 ## 普通消息会多花多少

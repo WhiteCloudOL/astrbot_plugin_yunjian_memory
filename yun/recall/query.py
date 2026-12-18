@@ -27,6 +27,11 @@ _FOLLOW = re.compile(
     r"那之后|之后|接下来|再然后|再后来|上面那个|这件事|它|他|她)(?:呢|吗|怎么样|如何)?"
     r"|(?:继续|接着说|说下去|说详细点|再详细点|andthen|whataboutthat)"
 )
+_RECAP = re.compile(
+    r"(?:还记得|你还记得)?(?:我们|咱们|我俩|我|你)?(?:上次|上回|之前|前一次|最近一次|最近|刚才)"
+    r"(?:我们|咱们|我俩|我|你)?(?:都|一起)?(?:聊|谈|说|讲|讨论)(?:过|了|的|到|些){0,3}"
+    r"(?:什么|啥|哪些)(?:事|话题|内容)?(?:来着|吗|呢|呀|啊)?"
+)
 _SHORT = re.compile(
     r"(?:还记得|记得|知道)?(?:上次|那次|后来|那|这个|那个|他|她|它|这件事|那件事|之后){0,3}"
     r"(?:的|是)?(?:叫(?:什么|啥)(?:名字)?|名字|结果|后来|结局|细节|进度|"
@@ -81,13 +86,23 @@ _PLAN = re.compile(
 )
 _PREF = re.compile(
     r"喜欢|偏爱|偏好|爱(?:喝|吃|用|看|听)|最爱|讨厌|口味|忌口|习惯|常用|常喝|"
-    r"常吃|喝什么|吃什么|还喝|还吃|感兴趣|爱好|爱烤|喝哪|吃哪|"
+    r"常吃|喝什么|吃什么|还喝|还吃|兴趣|迷上|中意|着迷|爱好|爱烤|喝哪|吃哪|"
     r"prefer|favorite|favourite|do i like"
 )
 _PERSON = re.compile(
     r"我(?:叫|的名|的生|的住|住|是谁|来自|几岁|的昵称|的别名)|怎么称呼我|"
     r"叫我|称呼|生日|我的家乡|姓名|真名|本名|定居|常住地|住址|住处|"
     r"住的城市|居住地|家在哪|我的职业|我的工作(?!室|站|日)|做什么工作|改回.{0,6}名字|my name|my birthday"
+)
+_OLD_ADDRESS = re.compile(
+    r"你(?:以前|之前|原来|当时|曾经|最早|最初|过去)(?:的)?(?:叫(?:啥|什么)|名字|昵称|旧称)|"
+    r"(?:以前|之前|原来|当时|曾经|最早|最初|过去)(?:你(?:叫(?:什么|啥)|的名字)|"
+    r"(?:我)?(?:怎么称呼你|管你叫|叫你什么))"
+)
+_BOT_IDENTITY = re.compile(
+    r"(?:请问|告诉我|还记得|记不记得)?你(?:还记得|记不记得|还知道|知道|能告诉我|可以告诉我)?"
+    r"你?(?:自己|现在|目前|如今|新的){0,2}(?:叫(?:什么|啥)(?:名字)?|"
+    r"(?:的)?(?:名字|姓名|昵称)(?:是(?:什么|啥))?|是谁)(?:来着|吗|呢|呀|啊)?"
 )
 _RELATION = re.compile(
     r"关系|家人|亲戚|搭档|伙伴|同事|同学|朋友|兄弟|姐妹|爸|妈|老婆|老公|"
@@ -108,6 +123,31 @@ _ATTRIBUTE = (
 # Each candidate must still match a compatible wording or exact query terms.
 _TOPICS = (
     (
+        r"兴趣|爱好|迷上|着迷",
+        r"兴趣|爱好|迷上|着迷|爱上了|喜欢|偏爱|中意",
+        ("preference",),
+    ),
+    (
+        r"技能|擅长|拿手|特长|会什么",
+        r"擅长|拿手|精通|会[说弹唱讲画]|特长|技能",
+        ("fact", "profile"),
+    ),
+    (
+        r"噩梦|恶梦|nightmare|bad dream",
+        r"噩梦|恶梦|nightmare|bad dream",
+        ("emotion", "episode"),
+    ),
+    (
+        r"睡眠|睡得|睡的怎么样|睡着|做(?:了)?什么梦|梦到什么|sleep|dream",
+        r"梦|睡|失眠|吓醒|nightmare|sleep|dream",
+        ("emotion", "status", "episode"),
+    ),
+    (
+        r"心情|情绪|感受如何|感受怎么样|mood|how (?:did i feel|was i feeling)",
+        r"情绪|心情|焦虑|不安|低落|失落|委屈|开心|难过|兴奋|害怕|噩梦|恶梦|吓醒|紧张|孤独|沮丧|想哭|崩溃|高兴|烦躁|压力|emo|sad|anxious|lonely|happy|excited|scared|upset|stressed|depressed",
+        ("emotion",),
+    ),
+    (
         r"母校|毕业院校|毕业学校|哪所(?:学校|大学|学院)",
         r"毕业|就读|读书|上学",
         ("important", "profile"),
@@ -126,7 +166,11 @@ _TOPICS = (
         ("important", "episode"),
     ),
     (r"上线|发布|推出", r"上线|发布|推出|发行|上架", ("episode", "important")),
-    (r"课程|什么课|上课|哪门课", r"课|学科|培训|授课", ("episode", "working")),
+    (
+        r"课程|什么课|上课|哪门课|有课",
+        r"课|学科|培训|授课",
+        ("episode", "working", "status"),
+    ),
     (r"活动|志愿|义工", r"活动|参加|志愿|义工|参与", ("episode", "important")),
 )
 _NUM = r"[零〇一二两三四五六七八九十\d]{1,3}"
@@ -162,8 +206,8 @@ _CALENDAR = re.compile(
     rf"|(?:上上|上|这|本|下下|下)个?月(?:\s*{_NUM}[日号]|{_MONTH_END})?"
     rf"|(?<!\d)(?:\d{{1,5}}|{_NUM})个?(?:天|日|周|月|年)[前后]"
     rf"|(?<!\d)(?:{_YEAR})?{_MONTH}(?:{_MONTH_END})?"
-    rf"|{_YEAR}|大前天|前天|昨天|昨日|今天|今日|"
-    r"今晚|明天|明日|明晚|后天|yesterday|today|tomorrow"
+    rf"|{_YEAR}|大前天|前天|昨天|昨日|昨晚|昨夜|今天|今日|今早|"
+    r"今晚|明天|明日|明晚|后天|yesterday|today|tomorrow|last night|this morning"
 )
 _FILLER = re.compile(
     r"我之前说过什么|记不记得|能不能|可不可以|还记得|记得|想不起来|记忆里|帮我|请问|"
@@ -171,7 +215,7 @@ _FILLER = re.compile(
     r"当时|那天|那时|原来|先前|从前|后来|曾经|先后|上次|上回|那次|当初|"
     r"当年|原先|最初|目前|最近|现在|刚才|当前|过去|如今|最新|那个|这个|那件事|那件|"
     r"这件事|这件|那段|那种|事情|内容|信息|提到过|提过|提到|聊过|说过|谈过|说的|"
-    r"讲过|讨论过|讨论|聊到|描述|什么时候|为什么|什么|哪里|哪儿|哪种|哪天|哪次|哪件|哪位|"
+    r"讲过|讨论过|讨论|聊到|聊了|谈了|描述|什么时候|为什么|什么|哪里|哪儿|哪种|哪天|哪次|哪件|哪位|"
     r"哪个|哪款|哪些|怎么样|怎么|如何|应该|还有|然后|有没有|是不是|"
     r"多少|几次|何时|具体|详细|深入|原话|原文|证据|回顾|翻翻|历史|记录|"
     r"总结|经过|发生|咱们|自己|喜欢|最爱|偏好|偏爱|爱喝|爱吃|常喝|常吃|一直|常用|习惯|"
@@ -318,6 +362,7 @@ def analyze(
         not compact
         or compact in _SMALL
         or casual(compact)
+        or bool(_BOT_IDENTITY.fullmatch(compact))
         or bool(_ACK.fullmatch(compact))
         or bool(re.fullmatch(r"[好嗯啊哦哎哈嘿呵哇嚯诶啦噢呃唔呀哒]+|[6]+", compact))
     )
@@ -330,7 +375,8 @@ def analyze(
             and (_FOLLOW.fullmatch(short) or _SHORT.fullmatch(short))
         )
     )
-    broad = compact in {"我之前说过什么", "我说过什么", "之前说了什么", "上次聊了什么"}
+    recap = bool(_RECAP.fullmatch(compact))
+    broad = not recap and compact in {"我说过什么", "之前说了什么"}
     enhanced = original
     if follow or broad:
         for previous in reversed(recent[-4:]):
@@ -374,7 +420,7 @@ def analyze(
     ):
         literal_time = True
     window = None if literal_time else _interval(value, now)
-    mention = bool(
+    mention = recap or bool(
         window
         and date_match
         and start is None
@@ -389,9 +435,13 @@ def analyze(
     timed = start is not None or end is not None
     untimed = _CALENDAR.sub(" ", value)
     compare = bool(_COMPARE.search(untimed))
-    history = compare or bool(
-        (_PAST.search(untimed) or (timed and end is not None and end <= now))
-        and not _NOW.search(untimed)
+    history = (
+        compare
+        or recap
+        or bool(
+            (_PAST.search(untimed) or (timed and end is not None and end <= now))
+            and not _NOW.search(untimed)
+        )
     )
     explicit = explicit or bool(_HINT.search(value))
     raw = bool(_RAW.search(value))
@@ -420,8 +470,20 @@ def analyze(
     attribute = next(
         (key for pattern, key in _ATTRIBUTE if re.search(pattern, value)), ""
     )
-    if _PLAN.search(value):
+    if _OLD_ADDRESS.search(value):
+        intent, cap, kinds, attribute = (
+            "对话中的旧称",
+            380,
+            ("episode",),
+            "episode.address",
+        )
+    elif _PLAN.search(value):
         intent, cap, kinds = "约定与计划", 500, ("plan",)
+        if timed and re.fullmatch(
+            r"(?:我|我们)?(?:都|还)?(?:有)?(?:什么|啥|哪些)?安排(?:吗|呢)?", short
+        ):
+            kinds = ("plan", "status")
+            topic = r"上[早晚夜白]?班|去公司|去学校|上课|加班|排班|值班|出差|没(?:有)?课|休息|调休|[放请休]假"
     elif (
         _PREF.search(value)
         or (compare and attribute.startswith("preference."))
@@ -439,7 +501,7 @@ def analyze(
         intent, cap, kinds = "人物关系", 400, ("relation",)
     elif history or timed or raw:
         intent, cap = "历史事件" if not timed else "时间查询", 680
-    elif len(compact) < 5 and not personal:
+    elif len(compact) < 5 and not personal and not topic:
         intent, cap = "简短交流", 100
     else:
         intent, cap = "普通交流", 280
@@ -466,7 +528,11 @@ def analyze(
     if follow:
         intent, cap = "短句追问", max(cap, 500)
     scrubbed = _FILLER.sub(" ", value if literal_time else _CALENDAR.sub(" ", value))
-    words = tuple(token for token in terms(scrubbed) if token not in _SKIP)[:18]
+    words = (
+        ()
+        if recap
+        else tuple(token for token in terms(scrubbed) if token not in _SKIP)[:18]
+    )
     specific = frozenset(words) - _GENERIC
     anchors = tuple(
         dict.fromkeys(m.strip() for m in _QUOTED.findall(value) if terms(m))

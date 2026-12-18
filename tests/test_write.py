@@ -36,6 +36,93 @@ def _stored(draft: Draft) -> dict:
     return {**asdict(draft), "state": "active", "dedup_key": dedup_key(draft)}
 
 
+async def test_delivery_suffixes_do_not_count_as_words_or_reach_extraction():
+    marker = " [MSG_ID:-1234567890]"
+    assert not collectible("你在吗" + marker)
+    assert not collectible("晚安" + marker)
+    assert clean("我在读《原野》 [MSG_ID:abc_123] [MSG_ID:42]\n下一章" + marker) == (
+        "我在读《原野》\n下一章"
+    )
+    assert clean("用 [MSG_ID:42] 作为示例") == "用 [MSG_ID:42] 作为示例"
+    assert clean("正文［message-id = e1.2］【消息ID：432】") == "正文"
+    assert _proposal("我叫小竹" + marker).value == "小竹"
+    calls = []
+
+    async def model(prompt):
+        calls.append(prompt)
+        return '{"facts":[]}'
+
+    drafts = await extract(
+        [
+            Message(1, "我爱吃芋圆，你喜欢吃什么？" + marker, AT),
+            Message(2, "我养了两只猫" + marker, AT),
+        ],
+        {},
+        model,
+    )
+    assert len(calls) == 1 and "MSG_ID" not in calls[0]
+    assert "你喜欢吃什么" not in calls[0]
+    assert drafts[0].value == "芋圆" and all("MSG_ID" not in d.text for d in drafts)
+
+
+def test_conversational_fragments_keep_the_speaker_time_and_polarity():
+    mood = _proposal("昨晚又做了个噩梦")
+    assert mood.kind == "emotion" and not mood.pinned
+    schedule = _proposal("今天没课，也不用加班")
+    assert schedule.kind == "status" and schedule.text == "今天没课，也不用加班"
+    event = _proposal("刚才给你升级了语音模块")
+    assert event.kind == "episode" and event.subject == "interaction"
+    name = _proposal("我记得你原来叫小竹")
+    assert name.kind == "episode" and name.subject == "interaction"
+    assert name.attribute == "episode.address" and name.value == "小竹"
+    assert _proposal("你以前叫小竹来着").value == "小竹"
+    assert _proposal("我叫小竹，你呢").value == "小竹"
+    assert _proposal("你今天开心吗？我很难过，能陪我聊会吗？").text == "我很难过"
+    assert _proposal("I had a nightmare last night.").event_at == mood.event_at
+    assert _proposal("上午没课，下午要值班").kind == "status"
+    assert _proposal("刚下班🥲").text == "刚下班"
+    assert _proposal("最近迷上了陶艺").value == "陶艺"
+    assert _proposal("我对陶艺没兴趣").polarity == -1
+    for draft in (mood, schedule, event, name):
+        assert trigger([Message(1, draft.text, AT)], AT, {})
+    for phrase in (
+        "你以前叫啥",
+        "你以前叫我起床",
+        "明天不上班吗",
+        "我同事做了噩梦",
+        "今天我室友刚下夜班",
+        "我叫小竹，对吗？",
+        "我今天没课，你能不能别记录？",
+        "我昨晚没有做噩梦",
+        "要不要给你升级语音模块",
+        "只是开玩笑，我今天没课",
+    ):
+        assert not local_extract([Message(1, phrase, AT)]), phrase
+
+
+async def test_model_can_rescue_an_unparsed_experience_after_idle_only():
+    calls = []
+
+    async def model(prompt):
+        calls.append(prompt)
+        return '{"facts":[{"evidence":1,"kind":"episode","importance":0.6,"confidence":0.9}]}'
+
+    message = Message(7, "我为学校的广播剧配过三个角色", AT)
+    assert not trigger([message], AT, {})
+    assert trigger([message], AT + 901, {})
+    assert await extract([message], {}, None) == []
+    [experience] = await extract([message], {}, model)
+    assert experience.text == message.text and experience.evidence_ids == (7,)
+    assert experience.kind == "episode" and not experience.pinned
+    assert (
+        await extract([Message(8, "我想让你帮我查查昨天的天气", AT)], {}, model) == []
+    )
+    [mood] = await extract([Message(9, "我昨天真的有点难过", AT)], {}, model)
+    assert mood.kind == "emotion" and len(calls) == 1
+    [implicit] = await extract([Message(10, "上周给剧社配过两个角色", AT)], {}, model)
+    assert implicit.subject == "context" and implicit.evidence_ids == (10,)
+
+
 def test_admission_rejects_sensitive_data_before_queue_or_manual_pin():
     samples = (
         "这是我的密\u200b码：example-value",
@@ -329,6 +416,17 @@ def test_event_date_and_narration_time_are_distinct_during_reprocessing():
         _proposal("今天我去了南京", 3)
     )
     assert _proposal("我以前参加过数学考试").valid_to is None
+    pet = _proposal("我和小林一起收养了小狗栗子")
+    assert (
+        decide(_proposal("我和小林一起收养了小狗栗子！", 2), _stored(pet))
+        == "duplicate"
+    )
+    assert (
+        decide(_proposal("我和小林一起收养了小狗核桃", 2), _stored(pet))
+        == "independent"
+    )
+    assert _proposal("我昨天领养了小狗栗子").kind == "episode"
+    assert _proposal("我收养了猫咪").kind == "episode"
 
 
 def test_plans_keep_their_outcome_and_only_close_a_matching_commitment():

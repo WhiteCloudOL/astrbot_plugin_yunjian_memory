@@ -494,6 +494,39 @@ async def check(
             },
         )
         print("Explicit capture, tool deduplication, deletion and redelivery: OK")
+        # Simulate a second plugin appending transport metadata to a Plain chain.
+        incoming = event("昨晚又做了个噩梦")
+        incoming.message_obj.message.append(Plain(" [MSG_ID:-123456789]"))
+        await instance.before_chat(
+            incoming,
+            ProviderRequest(prompt=incoming.message_str, conversation=conversation),
+        )
+        for _ in range(200):
+            if found := (await post("memories", {"q": "噩梦"}))["items"]:
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("Automatic memory did not appear in the Dashboard")
+        assert len(found) == 1 and found[0]["text"] == "昨晚又做了个噩梦"
+        assert any(
+            entry["plugin_name"] == NAME
+            and entry["level"] == "INFO"
+            and entry["body"].startswith("YunJian write source=automatic applied=1")
+            for entry in broker.log_cache
+        )
+        question = event("我昨晚睡得怎么样？")
+        question.message_obj.message.append(Plain(" [MSG_ID:123456790]"))
+        followup = ProviderRequest(
+            prompt=question.message_str, conversation=conversation
+        )
+        await instance.before_chat(question, followup)
+        [context_part] = followup.extra_user_content_parts
+        assert "噩梦" in context_part.text and "MSG_ID" not in context_part.text
+        assert context_part._no_save
+        await post(
+            "batch", {"action": "delete", "confirm": True, "ids": [found[0]["id"]]}
+        )
+        print("Automatic short-message write, INFO notification and dated recall: OK")
         await post("maintenance", {"action": "backup"})
         for _ in range(200):
             if (await post("diagnostics"))["backups"]:

@@ -113,15 +113,20 @@ class Database:
                 self._open = True
                 self.version += 1
 
-    def _execute(self, fn: Op[T], read: bool, changed: bool) -> T:
-        local = self._local
-        if getattr(local, "generation", -1) != self._generation:
-            local.conn = connect(self.path, readonly=read)
-            self._connections.append(local.conn)
-            local.generation = self._generation
-        conn: sqlite3.Connection = local.conn
-        conn.execute("BEGIN" if read else "BEGIN IMMEDIATE")
+    def _execute(self, fn: Op[T], read: bool, changed: bool, snapshot: bool) -> T:
+        if snapshot:
+            # FTS5 can retain a stale checksum across integrity checks when
+            # another connection updates the index. Isolate maintenance reads.
+            conn = connect(self.path, readonly=True)
+        else:
+            local = self._local
+            if getattr(local, "generation", -1) != self._generation:
+                local.conn = connect(self.path, readonly=read)
+                self._connections.append(local.conn)
+                local.generation = self._generation
+            conn = local.conn
         try:
+            conn.execute("BEGIN" if read else "BEGIN IMMEDIATE")
             value = fn(conn)
             if isinstance(value, sqlite3.Cursor):
                 raise TypeError("Return materialized data, not a cursor")
@@ -129,6 +134,9 @@ class Database:
         except BaseException:
             conn.rollback()
             raise
+        finally:
+            if snapshot:
+                conn.close()
         if changed:
             self.version += 1
         return value
@@ -148,7 +156,7 @@ class Database:
                 if not self._open or self._closed:
                     raise RuntimeError("Database is not available")
                 future = asyncio.get_running_loop().run_in_executor(
-                    pool, self._execute, fn, read, changed
+                    pool, self._execute, fn, read, changed, pool is self._backup
                 )
                 self._pending.add(future)
                 future.add_done_callback(self._finish)
