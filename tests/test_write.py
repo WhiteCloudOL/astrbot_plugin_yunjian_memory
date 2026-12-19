@@ -1222,14 +1222,13 @@ async def test_prompt_examples_are_valid_evidence_bound_outputs():
                 return result
 
             drafts = await extract(messages, DEFAULTS, decide)
-            facts = json.loads(result)["facts"]
+            data = json.loads(result)
+            facts = data.get("events", []) + data["facts"]
             assert len(drafts) == len(facts)
             if facts:
                 assert drafts[0].evidence_ids == tuple(facts[0]["evidence"])
-            checked.add(result)
-    assert any("summary" in example for example in checked)
-    assert any("preference" in example for example in checked)
-    assert any("episode" in example for example in checked)
+            checked.update(d.kind for d in drafts)
+    assert {"summary", "preference", "episode"} <= checked
 
 
 async def test_equivalent_provider_shapes_only_accept_unambiguous_grounded_fields():

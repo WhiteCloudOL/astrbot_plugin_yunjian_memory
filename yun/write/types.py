@@ -4,6 +4,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from ..access import Identity
+
 type Settings = Mapping[str, Any]
 
 # Durations are measured in days. Permanent protection depends on the pin,
@@ -45,7 +47,7 @@ class ExtractionStats:
     limited: int = 0
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, repr=False)
 class Message:
     """A source fragment, identified by the local evidence row."""
 
@@ -57,6 +59,10 @@ class Message:
     provider: str = ""
     key: str = ""
     zone: str = ""
+    identity: Identity | None = None
+    label: str = ""
+    mention: str = ""
+    actor: str = ""
 
 
 @dataclass(slots=True, frozen=True)

@@ -548,7 +548,7 @@ async def test_smaller_windows_and_rate_limits_cannot_reorder_or_exhaust_waiting
     def cycle(c):
         for i in range(6):
             assert queue.capture(c, ME, str(i), f"发言{i}", now, old)
-        assert queue.schedule(c, ME.thread, now, old, force=True)
+        assert queue.schedule(c, ME.window, now, old, force=True)
         c.execute(
             "INSERT INTO quotas VALUES (?,1)", (date.fromtimestamp(now).isoformat(),)
         )

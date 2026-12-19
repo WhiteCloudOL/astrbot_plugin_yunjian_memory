@@ -206,7 +206,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         q.personal
         and q.kinds
         and not access.admin
-        and row["owner_id"] != access.identity.owner
+        and access.identity.owner not in (row["owner_id"], row.get("_participant"))
         and row["scope"]
         in {"default", "persona_user", "session", "persona", "bot", "group"}
         and re.search(r"我(?!们)", q.original)
@@ -373,7 +373,11 @@ def fuse(
             + min(0.09, (len(routes) - 1) * 0.045)
             + (0.16 if slot else 0.08 if row["kind"] in query.kinds else 0.0)
             + (0.06 if "实体" in routes else 0)
-            + (0.05 if row["owner_id"] == access.identity.owner else 0)
+            + (
+                0.05
+                if access.identity.owner in (row["owner_id"], row.get("_participant"))
+                else 0
+            )
             + (0.03 if row["pinned"] else 0)
             + (0.12 if query.topic and re.search(query.topic, content) else 0)
             - (0.06 if row["kind"] == "summary" else 0)
@@ -387,7 +391,8 @@ def fuse(
             matches,
             tuple(routes),
             similarity,
-            other_speaker=row["owner_id"] != access.identity.owner,
+            other_speaker=access.identity.owner
+            not in (row["owner_id"], row.get("_participant")),
             other_session=bool(
                 row["source_session_id"]
                 and row["source_session_id"] != access.identity.source_session_id

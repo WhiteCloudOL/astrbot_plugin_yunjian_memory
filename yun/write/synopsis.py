@@ -30,8 +30,9 @@ _QUALIFIER_IDIOMS = re.compile(
     r"([好可行是否愿要能想对去来])不\1|有没(?:有)?(?=\s*[？?]?$)|^没问题(?=[，,。！!])",
     re.M,
 )
+ACTOR = re.compile(r"群友[A-Z]{1,2}(?![A-Za-z])")
 _SPEAKER_LABEL = re.compile(
-    r"(?:^|[，,。;；【\[ ])(?:我回复|对方提到|自身回复|用户|助手|user|assistant|system)\s*[：:】\]]",
+    r"(?:^|[，,。;；【\[ ])(?:群友[A-Z]{1,2}|我回复|对方提到|自身回复|用户|助手|user|assistant|system)\s*[：:】\]]",
     re.I,
 )
 _SEPARATORS = re.compile(r"[\W_]+", re.UNICODE)
@@ -48,8 +49,10 @@ def synopsis(
     polarity: int = 1,
     required: Sequence[str] = (),
     narrative: bool = False,
+    actors: Sequence[str] = (),
+    event_date: str | None = None,
 ) -> str:
-    """Validate a model-selected compression against one side of an event.
+    """Check factual fields and the grounding of an event retold in new words.
 
     Args:
         note: Proposed short record, never interpreted as a command.
@@ -57,6 +60,8 @@ def synopsis(
         polarity: Signed model label, checked independently of the note.
         required: Literal values and names on which structured fields depend.
         narrative: Allow new wording in a non-structured account of an event.
+        actors: Temporary labels for speakers of the selected inputs.
+        event_date: Selected event time, or None to retain single-fact timing.
 
     Returns:
         Clean prose with any unambiguous missing time qualifier restored.
@@ -89,6 +94,25 @@ def synopsis(
     if not isinstance(note, str) or not 1 <= len(note) <= 200 or "\n" in note:
         raise UnboundCandidate("Expected a concise note")
     note = note.strip().rstrip("。！!；;.").strip()
+    if actors:
+        note = re.sub(
+            r"群友\s*([A-Za-z]{1,2})(?![A-Za-z])", lambda m: "群友" + m[1].upper(), note
+        )
+        named = set(ACTOR.findall(note))
+        if named - set(actors):
+            raise UnboundCandidate("Speaker outside selected sources")
+        # Providers sometimes abbreviate a repeated speaker at a clause
+        # boundary. Leave actual Latin terms in the source untouched.
+        if named:
+            note = re.sub(
+                r"(?<=[，。！？；,;])([A-Z]{1,2})(?=[\u4e00-\u9fff])",
+                lambda m: (
+                    "群友" + m[0]
+                    if "群友" + m[0] in named and m[0] not in original
+                    else m[0]
+                ),
+                note,
+            )
     if (
         not collectible(note, "assistant")
         or clean(note) != note
@@ -99,11 +123,13 @@ def synopsis(
     if not sources:
         # No quotation or personal field is authenticated by this path.
         return note
-    key = _key(note)
+    # Window-local aliases are metadata, never evidence for a topic.
+    prose = ACTOR.sub(" ", note) if actors else note
+    key = _key(prose)
     words = {w.casefold() for w in _WORD.findall(original)}
     if any(
         w.casefold() not in words and (not narrative or any(c.isdigit() for c in w))
-        for w in _WORD.findall(note)
+        for w in _WORD.findall(prose)
     ):
         raise UnboundCandidate("Unknown name or number")
     parts = [_key(s) for s in sources]
@@ -126,7 +152,7 @@ def synopsis(
     if set(grammatical) - letters - _JOINERS:
         # New wording is expected in an episode. A shared date by itself
         # does not establish that two accounts concern the same event.
-        content = note
+        content = prose
         for phrase in when:
             content = content.replace(phrase, " ")
         # Pronouns and auxiliaries alone do not identify the subject. A
@@ -146,17 +172,26 @@ def synopsis(
         key[i : i + 2] in p for p in parts for i in range(len(key) - 1)
     ):
         raise UnboundCandidate("No matching source phrase")
-    # A compressed note cannot turn a conditional, negative or tentative
-    # statement into a new affirmative. The model can narrow its selection
-    # to an independent clause instead of omitting a qualifier.
-    # A standalone acknowledgement is not a negation of the following
-    # clause. Keep every qualifier inside the actual statement.
+    # Negation in one turn need not apply to the whole exchange. Enforce
+    # polarity on personal statements and near-verbatim claims, without
+    # forcing every incidental negative from a window into the narrative.
     statement = _QUALIFIER_IDIOMS.sub("", original)
-    claim = _QUALIFIER_IDIOMS.sub("", note)
-    if (polarity < 0 or _NEGATIVE.search(statement)) and not _NEGATIVE.search(claim):
-        raise UnboundCandidate("Lost negative qualifier")
-    if _NEGATIVE.search(claim) and not _NEGATIVE.search(statement):
-        raise UnboundCandidate("Invented negative qualifier")
+    claim = _QUALIFIER_IDIOMS.sub("", prose)
+    if narrative and len(sources) > 1 and polarity > 0:
+        if bool(_NEGATIVE.search(statement)) != bool(_NEGATIVE.search(claim)):
+            stripped = _key(_NEGATIVE.sub("", claim))
+            if stripped and any(
+                stripped == _key(_NEGATIVE.sub("", _QUALIFIER_IDIOMS.sub("", source)))
+                for source in sources
+            ):
+                raise UnboundCandidate("Reversed statement")
+    else:
+        if (polarity < 0 or _NEGATIVE.search(statement)) and not _NEGATIVE.search(
+            claim
+        ):
+            raise UnboundCandidate("Lost negative qualifier")
+        if _NEGATIVE.search(claim) and not _NEGATIVE.search(statement):
+            raise UnboundCandidate("Invented negative qualifier")
     # Both forms express the same negation. Presence and polarity are
     # checked above, independently from longer conditions and intentions.
     guarded = set(_MARKERS.findall(statement.replace("没有", "没")))
@@ -167,6 +202,10 @@ def synopsis(
     # Adjacent answers may supply the calendar day and clock separately.
     if any(t not in original and t not in "".join(when) for t in time_phrases(note)):
         raise UnboundCandidate("Unverified calendar phrase")
+    # A conversation can mention a different day as background, e.g. the
+    # date of a file being compared. It does not date the whole encounter.
+    if event_date is not None:
+        when = (event_date,) if event_date else ()
     missing = [t for t in when if t not in note]
     if missing:
         # Only a single unambiguous qualifier can safely be reattached.

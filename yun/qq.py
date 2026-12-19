@@ -153,9 +153,12 @@ class QQDirectory:
                 row = conn.execute(
                     f"SELECT {fields} FROM memories WHERE {clause} "
                     f"UNION ALL SELECT {fields} FROM evidence WHERE {clause} "
+                    "UNION ALL SELECT m.platform_id,m.adapter_id,m.bot_id,m.persona_id,p.user_id,m.group_id "
+                    "FROM event_participants p JOIN memories m ON m.id=p.memory_id "
+                    "WHERE p.owner_id=? AND m.persona_id=? AND m.group_id=? "
                     "UNION ALL SELECT platform_id,adapter_id,bot_id,persona_id,user_id,'' FROM profiles "
                     "WHERE owner_id=? AND persona_id=? AND ?='' LIMIT 1",
-                    args * 3,
+                    args * 4,
                 ).fetchone()
                 if row and tuple(row) == who.principal:
                     allowed.add(who.principal)

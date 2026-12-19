@@ -7,7 +7,7 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
-from ..access import Access
+from ..access import Access, participant_sql
 from ..write import clean, lifecycle
 from .query import Query
 from .text import normalize, terms
@@ -332,8 +332,8 @@ def hydrate(
     # NOT INDEXED keeps rowid lookups available and prevents an audience
     # range scan for a large IN list of already bounded candidate IDs.
     rows = conn.execute(
-        f"SELECT m.* FROM memories m NOT INDEXED WHERE m.id IN ({marks}) AND {clause}",
-        (*docs, *args),
+        f"SELECT m.*,{participant_sql()} AS _participant FROM memories m NOT INDEXED WHERE m.id IN ({marks}) AND {clause}",
+        (access.identity.owner, *docs, *args),
     )
     records = {}
     for row in rows:

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from ..access import Access
+from ..access import Access, participant_sql
 from ..write import clean, event_time
 from ..write.dates import calendar_zone
 from ..write.quality import casual
@@ -298,19 +298,16 @@ class Query:
                 "m.persona_id=? AND m.source_session_id<>'' AND m.source_session_id<>?"
             )
             args.extend((who.persona_id, who.source_session_id))
-        if self.speaker:
-            clauses.append(
-                "m.owner_id=? AND m.subject NOT IN ('assistant','dialogue','reported')"
-            )
-            args.append(access.identity.owner)
-        elif re.search(
+        if self.speaker or re.search(
             r"(?<![帮替给让向])我(?!们|想知道|想听|想了解|想问|问一下|记得|想看看|要查)"
             r"|\b(?:my|mine)\b",
             self.original,
             re.I,
         ):
-            clauses.append("m.owner_id=?")
-            args.append(access.identity.owner)
+            clauses.append(f"(m.owner_id=? OR {participant_sql()} IS NOT NULL)")
+            args.extend((access.identity.owner, access.identity.owner))
+            if self.speaker:
+                clauses.append("m.subject NOT IN ('assistant','dialogue','reported')")
         if self.own_reply:
             clauses.append("m.subject IN ('assistant','dialogue')")
         elif not self.third_party and {"profile", "preference"}.intersection(

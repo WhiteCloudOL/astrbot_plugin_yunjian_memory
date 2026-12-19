@@ -137,7 +137,7 @@ async def _prepare(db: Database, rows: list[dict], config: dict) -> Counter:
                         counts["filtered"] += 1
                         return None
                     counts["accepted"] += 1
-                    queue.schedule(conn, who.thread, at, config, force=True)
+                    queue.schedule(conn, who.window, at, config, force=True)
                     job = queue.claim(
                         conn, extraction=True, instant=False, now=at, config=config
                     )

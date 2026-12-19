@@ -3,16 +3,18 @@
 import json
 import math
 import re
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from typing import Any, TypeGuard
 
+from ..access import digest
 from ..config import DEFAULTS
 from ..prompts import extraction_prompt
 from .dates import event_time, local_time, time_phrases
 from .local import manual
 from .quality import clean, collectible, explicit_body
-from .synopsis import UnboundCandidate, synopsis
+from .synopsis import ACTOR, UnboundCandidate, synopsis
 from .types import KINDS, Draft, ExtractionStats, Message, OutputTruncated, Settings
 
 
@@ -86,6 +88,9 @@ _ALIASES: dict[str, str] = {
     "text": "note",
     "content": "note",
     "summary": "note",
+    "event": "note",
+    "scene": "note",
+    "事件摘要": "note",
     "memory": "note",
     "摘要": "note",
     "内容": "note",
@@ -120,6 +125,7 @@ def _score(value: Any) -> float:
 
 def _decode(raw: str) -> dict[str, Any]:
     """Normalize a single provider decision, keeping identity outside this protocol."""
+    event_count = 0
     if not isinstance(raw, str) or len(raw) > 65536:
         raise ValueError("Invalid model envelope")
     raw = raw.strip().removeprefix("\ufeff").strip()
@@ -158,6 +164,17 @@ def _decode(raw: str) -> dict[str, Any]:
     if isinstance(data, list):
         data = {"facts": data}
     elif isinstance(data, dict):
+        if "events" in data:
+            events = data.pop("events")
+            facts = data.get("facts", [])
+            if isinstance(events, (dict, str)) and events:
+                events = [events]
+            if isinstance(facts, (dict, str)) and facts:
+                facts = [facts]
+            if not isinstance(events, list) or not isinstance(facts, list):
+                raise ValueError("Invalid event list")
+            event_count = len(events)
+            data["facts"] = [*events, *facts]
         if len(data) == 1 and isinstance(data.get("summary"), (list, dict)):
             data = {"facts": data["summary"]}
         if len(data) == 1 and (wrapper := next(iter(data))) in (
@@ -260,8 +277,7 @@ def _decode(raw: str) -> dict[str, Any]:
         normalized.append(row)
     if isinstance(data.get("skip"), list):
         data["skip"] = [_ordinal(n) for n in data["skip"]]
-    data["facts"] = normalized
-    return data
+    return {**data, "facts": normalized, "event_count": event_count}
 
 
 def _ordinal(value: Any) -> Any:
@@ -429,10 +445,13 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
     text = synopsis(
         item.get("note"),
         [text],
+        actors=(message.actor,) if message.actor else (),
         polarity=polarity,
         required=[value, *(name for name, _, _ in tags)],
-        narrative=kind in _EXPERIENCES | {"fact"}
-        and not attribute
+        narrative=(
+            (kind in _EXPERIENCES | {"fact"} and not attribute)
+            or (kind == "plan" and not value and status == "pending")
+        )
         and not tags
         and not ({"quote", "part", "whole"} & item.keys()),
     )
@@ -486,17 +505,18 @@ def _window_note(item: dict, evidence: dict[int, Message], config: Settings) -> 
     if not messages or (item.get("reply") and "assistant" not in roles):
         raise UnboundCandidate("No eligible text window")
     note, reply = item.get("note"), item.get("reply")
+    actors = tuple(m.actor for m in messages.values() if m.actor)
     if roles == {"assistant"}:
         if note and reply and note != reply:
             raise UnboundCandidate("Conflicting reply fields")
-        text = synopsis(reply or note, ())
+        text = synopsis(reply or note, (), actors=actors)
         subject = "assistant"
     elif roles == {"user"}:
-        text = synopsis(note, ())
+        text = synopsis(note, (), actors=actors)
         subject = "reported" if item.get("about") == "third_party" else "context"
     else:
         subject = "dialogue"
-        text = synopsis(note, ())
+        text = synopsis(note, (), actors=actors)
         if reply:
             raise UnboundCandidate("Expected a single synthesized account")
     latest = max(messages.values(), key=lambda msg: msg.at)
@@ -566,6 +586,14 @@ def _parse(
         n = item.get("evidence")
         kind = item.get("kind")
         refs = n if isinstance(n, list) else [n]
+        scene = rank < data["event_count"]
+        if scene and (
+            kind not in {"episode", "summary"}
+            or set(item)
+            - {"kind", "evidence", "note", "time", "importance", "confidence", "about"}
+        ):
+            stats.summary_rejected = True
+            continue
         if not refs or (
             len(refs) <= 128
             and all(type(ref) is int and ref >= 0 for ref in refs)
@@ -577,6 +605,11 @@ def _parse(
             if any(ref in skip for ref in refs):
                 raise ValueError("Rejected source")
             unlinked.append((rank, item))
+            continue
+        if scene and config.get("auto_summary", True):
+            # Keep scenes independent from atomic fact spans. A duplicate
+            # plan or an invalid extra field must not erase a valid scene.
+            groups.append((rank, {**item, "evidence": refs}))
             continue
         single = n[0] if isinstance(n, list) and len(n) == 1 else n
         if (
@@ -660,7 +693,6 @@ def _parse(
         if _score(item.get("confidence")) < minimum:
             # A discarded candidate does not need another paid rendering.
             _score(item.get("importance"))
-            occupied.add(n)
             stats.model_filtered += 1
             continue
         used = spans.setdefault(n, [])
@@ -694,14 +726,22 @@ def _parse(
         else:
             unlinked.extend(unresolved)
     selected = [s for s in selected if s[1] not in invalid]
-    occupied.update(invalid)
-    for rank, item in groups:
+    # Whole-window accounts take precedence over their individual lines.
+    for rank, item in sorted(
+        groups,
+        key=lambda pair: (
+            isinstance(pair[1]["evidence"], list) and len(pair[1]["evidence"]) == 1
+        ),
+    ):
         refs = item.get("evidence")
-        if (
-            not references(refs, len(evidence))
-            or len(refs) < 2
-            or occupied.intersection(refs)
-        ):
+        scene = rank < data["event_count"]
+        if not references(refs, len(evidence)) or len(refs) < (1 if scene else 2):
+            stats.summary_rejected = True
+            continue
+        if scene and occupied.intersection(refs) and not set(skip).intersection(refs):
+            # A more precise fact or a complete event already covers this input.
+            continue
+        if (not scene and invalid.intersection(refs)) or occupied.intersection(refs):
             stats.summary_rejected = True
             continue
         parts = [evidence[n] for n in sorted(refs)]
@@ -725,7 +765,8 @@ def _parse(
         value = item.get("value", "")
         status = item.get("plan_status", "")
         if (
-            not isinstance(attribute, str)
+            (len({m.identity for m in parts}) > 1 and (attribute or value or status))
+            or not isinstance(attribute, str)
             or not isinstance(status, str)
             or not isinstance(value, str)
             or len(value) > 128
@@ -759,12 +800,23 @@ def _parse(
             if roles != {"user"}:
                 omitted_ids.update(m.id for m in parts)
                 continue
+        note = item.get("note")
+        if scene and isinstance(note, str) and re.match(r"^\d{4}-\d\d-\d\d", note):
+            # Some providers copy the delivery date into a scene. It is
+            # already stored separately and is not an asserted event date.
+            for m in parts:
+                stamp = local_time(m.at, m.zone).date().isoformat()
+                if note.startswith(stamp) and not any(stamp in p.text for p in parts):
+                    note = note[len(stamp) :].lstrip(" ，,：:")
+                    break
         try:
             text = synopsis(
-                item.get("note"),
+                note,
                 [m.text for m in parts],
+                actors=tuple(m.actor for m in parts if m.actor),
                 required=[value],
                 narrative=not attribute and not value and not status,
+                event_date=when if not (attribute or value or status) else None,
             )
         except UnboundCandidate:
             stats.summary_rejected = True
@@ -781,22 +833,18 @@ def _parse(
         )
         occupied.update(refs)
         selected = [s for s in selected if s[1] not in refs]
+        dates = time_phrases(text)
         timed = next(
-            (m for m in parts if (when in m.text if when else time_phrases(m.text))),
+            (
+                m
+                for m in parts
+                if any(t in date for t in time_phrases(m.text) for date in dates)
+            ),
             None,
         )
         moment = parts[-1].at
         if timed:
-            # Resolve the referenced day against the actual speaker's time.
-            # Include an adjacent clock in the model note for split scheduling.
-            basis = timed.text
-            if (
-                len(roles) == 1
-                and len(time_phrases(timed.text)) == 1
-                and all(p in text for p in time_phrases(timed.text))
-            ):
-                basis = text
-            moment = event_time(basis, timed.at, status == "pending", zone=timed.zone)
+            moment = event_time(text, timed.at, status == "pending", zone=timed.zone)
         source_ids = tuple(dict.fromkeys(m.id for m in parts))
         selected.append(
             (
@@ -843,6 +891,33 @@ def _parse(
     stats.limited = max(0, len(selected) - limit)
     ranked = sorted(selected, key=lambda s: s[0])[:limit]
     drafts = [s[3] for s in sorted(ranked, key=lambda s: s[1:3])]
+    # Only the authenticated sender of an input can supply a display name.
+    # Equal nicknames stay distinguishable. Never send the mapping to the LLM.
+    labels: dict[str, str] = {}
+    for msg in evidence.values():
+        if msg.actor and msg.actor != "我":
+            labels[msg.actor] = msg.label or labels.get(msg.actor, "")
+    if labels:
+        repeated = Counter(labels.values())
+        names = {
+            actor: label
+            for actor, label in labels.items()
+            if label and repeated[label] == 1
+        }
+        for index, draft in enumerate(drafts):
+            rendered = ACTOR.sub(lambda m: names.get(m[0], m[0]), draft.text)
+            if (
+                rendered != draft.text
+                and len(rendered) <= 200
+                and clean(rendered) == rendered
+            ):
+                drafts[index] = replace(
+                    draft,
+                    text=rendered,
+                    value=rendered[:128]
+                    if draft.kind == "plan" and draft.value == draft.text[:128]
+                    else draft.value,
+                )
     stats.selected = len({ref for draft in drafts for ref in draft.evidence_ids})
     return drafts
 
@@ -850,8 +925,17 @@ def _parse(
 def _window(messages: list[Message]) -> tuple[list[dict[str, Any]], dict[int, Message]]:
     """Assign prompt-local numbers while retaining a single durable source per message."""
     evidence: dict[int, Message] = {}
-    user_refs: dict[str, int] = {}
+    refs: dict[str, int] = {}
     rows: list[dict[str, Any]] = []
+    aliases: dict[str, str] = {}
+    for m in messages:
+        if m.identity and m.identity.group_id and m.role == "user":
+            key = digest("mention", m.identity.user_id)
+            if key not in aliases:
+                prefix, suffix = divmod(len(aliases), 26)
+                aliases[key] = (
+                    "群友" + (chr(64 + prefix) if prefix else "") + chr(65 + suffix)
+                )
     # Bound the extra input space independently of the length of pasted text.
     # Excerpts share the real timestamp, sender, authorization and storage ID.
     remaining = 128 - len(messages)
@@ -863,6 +947,17 @@ def _window(messages: list[Message]) -> tuple[list[dict[str, Any]], dict[int, Me
             "date": sent.isoformat(timespec="seconds"),
             "weekday": "星期" + "一二三四五六日"[sent.weekday()],
         }
+        if msg.identity and msg.identity.group_id:
+            actor = (
+                "我"
+                if msg.role == "assistant"
+                else aliases.get(digest("mention", msg.identity.user_id), "")
+            )
+            if actor:
+                row["speaker"] = actor
+                msg = replace(msg, actor=actor)
+            if msg.mention == "我" or msg.mention in aliases:
+                row["to"] = aliases.get(msg.mention, "我")
         sections: list[str] = []
         if remaining > 0 and len(msg.text) > 200 and msg.role == "user":
             lines = msg.text.splitlines()
@@ -885,10 +980,10 @@ def _window(messages: list[Message]) -> tuple[list[dict[str, Any]], dict[int, Me
                 continue
             if len(sections) == 1:
                 msg = replace(msg, text=sections[0])
-        if msg.role == "user" and msg.key:
-            user_refs[msg.key] = first
-        if msg.role == "assistant" and msg.reply_to in user_refs:
-            row["reply_to"] = user_refs[msg.reply_to]
+        if msg.reply_to and refs.get(msg.reply_to):
+            row["reply_to"] = refs[msg.reply_to]
+        if msg.role != "image" and msg.key:
+            refs[msg.key] = 0 if msg.key in refs else first
         if len(sections) > 1:
             step = max(1, math.ceil(len(sections) / (remaining + 1)))
             row["passages"] = []
@@ -939,16 +1034,7 @@ async def extract(
             not original.reply_to or not config.get("capture_replies", True)
         ):
             continue
-        msg = Message(
-            original.id,
-            clean(original.text),
-            original.at,
-            original.role,
-            original.reply_to,
-            original.provider,
-            original.key,
-            original.zone,
-        )
+        msg = replace(original, text=clean(original.text))
         if msg.role == "user" and explicit_body(msg.text) is not None:
             explicit.append(manual(msg))
         else:

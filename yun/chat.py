@@ -239,6 +239,7 @@ async def sent(memory: Memory, event: Any) -> None:
         text,
         provider=turn.provider,
         reply_to=turn.reply_to,
+        label=arrival.sender_label,
         link=link,
         own_reply=True,
         at=sent_at,

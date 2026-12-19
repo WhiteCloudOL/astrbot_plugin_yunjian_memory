@@ -9,8 +9,8 @@ defineProps<{ counts: Diagnostics['window_counts']; sources?: Identity[] }>()
 <template>
   <div class="pending-windows stack">
     <p class="hint">
-      按发言者和会话分窗，满 {{ counts.messages }} 条或
-      {{ numberText(counts.chars) }} 字就整理，每窗最多写入 {{ counts.max_writes }} 条记忆
+      满 {{ counts.messages }} 条或 {{ numberText(counts.chars) }} 字就整理，每窗最多写入
+      {{ counts.max_writes }} 条记忆
     </p>
     <p v-if="!counts.windows.length" class="hint">
       {{ counts.paused ? '提取已暂停' : counts.open ? '正在划分窗口' : '暂无积累中的消息' }}
@@ -18,6 +18,7 @@ defineProps<{ counts: Diagnostics['window_counts']; sources?: Identity[] }>()
     <div class="pending-window" v-for="(w, i) in counts.windows" :key="i">
       <div class="row wrap">
         <strong class="grow">{{ w.size }} / {{ counts.messages }} 条</strong>
+        <span v-if="w.speakers" class="muted">{{ w.speakers }} 位发言者</span>
         <span class="muted">{{ numberText(w.chars) }} 字</span>
       </div>
       <progress
@@ -26,7 +27,7 @@ defineProps<{ counts: Diagnostics['window_counts']; sources?: Identity[] }>()
         :aria-label="'窗口 ' + (i + 1) + ' 的积累进度'"
       />
       <div v-if="sources?.[i]" class="row wrap sources">
-        <QQBadge :identity="sources[i]" />
+        <QQBadge v-if="!sources[i].group_id || (w.speakers ?? 1) === 1" :identity="sources[i]" />
         <QQBadge v-if="sources[i].group_id" :identity="sources[i]" group />
         <span v-else class="muted">私聊</span>
         <span class="muted ellipsis">{{ personaName(sources[i].persona_id) }}</span>

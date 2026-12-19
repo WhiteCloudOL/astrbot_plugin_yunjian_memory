@@ -119,7 +119,9 @@ def diagnostics(conn: sqlite3.Connection, config: Config) -> Row:
                 dict(row)
                 for row in conn.execute(
                     "SELECT count(*) AS size,sum(length(e.text)) AS chars,min(e.at) AS first_at,"
-                    "max(e.at) AS last_at,b.ready_at FROM buffers b JOIN evidence e ON e.thread=b.thread "
+                    "count(DISTINCT CASE WHEN e.role='assistant' THEN 'self' ELSE e.owner_id END) AS speakers,"
+                    "max(e.at) AS last_at,b.ready_at "
+                    "FROM buffers b JOIN pending_window e ON e.bucket=b.thread "
                     "WHERE e.processed=0 AND e.job_id IS NULL AND e.summary_id IS NULL "
                     "GROUP BY b.thread ORDER BY b.ready_at,b.thread LIMIT 8"
                 )
@@ -227,7 +229,7 @@ def overview(conn: sqlite3.Connection, access: Access, config: Config) -> Row:
             dict(r)
             for r in conn.execute(
                 f"SELECT {','.join('e.' + key for key in IDENTITY)} FROM buffers b "
-                "JOIN evidence e ON e.thread=b.thread WHERE e.processed=0 AND e.job_id IS NULL "
+                "JOIN pending_window e ON e.bucket=b.thread WHERE e.job_id IS NULL "
                 "AND e.summary_id IS NULL GROUP BY b.thread ORDER BY b.ready_at,b.thread LIMIT 8"
             )
         ],

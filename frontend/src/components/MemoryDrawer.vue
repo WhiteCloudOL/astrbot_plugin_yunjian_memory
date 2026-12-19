@@ -143,7 +143,14 @@ async function apply(action: BatchAction) {
             <h3>
               {{ types[memory.kind] }} <Pin v-if="memory.pinned" class="accent" aria-label="已固定" />
             </h3>
-            <span v-if="isQQ(memory)" class="row tight wrap hint"
+            <span v-if="detail.value.participants?.length" class="row tight wrap hint">
+              <QQBadge :identity="memory" group />
+              <span
+                >· {{ personaName(memory.persona_id) }} ·
+                {{ detail.value.participants.length }} 位关联成员</span
+              >
+            </span>
+            <span v-else-if="isQQ(memory)" class="row tight wrap hint"
               ><QQBadge :identity="memory" /><span>· {{ personaName(memory.persona_id) }}</span
               ><QQBadge v-if="memory.group_id" :identity="memory" group
             /></span>
@@ -252,9 +259,16 @@ async function apply(action: BatchAction) {
       <details class="fold" open>
         <summary><MessageSquareText /> 来源与会话</summary>
         <div class="stack">
+          <div v-if="detail.value.participants?.length" class="row wrap">
+            <span class="muted">{{ memory.source === 'window' ? '窗口关联成员' : '事件关联成员' }}</span>
+            <template v-for="user_id in detail.value.participants" :key="user_id">
+              <QQBadge v-if="isQQ(memory)" :identity="{ ...memory, user_id }" show-id />
+              <span v-else class="badge">{{ user_id }}</span>
+            </template>
+          </div>
           <dl class="kv">
             <template v-for="(name, k) in identityFields" :key="k"
-              ><dt>{{ name }}</dt>
+              ><dt>{{ k === 'user_id' && detail.value.participants?.length ? '首位来源用户' : name }}</dt>
               <dd v-if="isQQ(memory) && (k === 'user_id' || (k === 'group_id' && memory.group_id))">
                 <QQBadge :identity="memory" :group="k === 'group_id'" show-id />
               </dd>

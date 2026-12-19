@@ -164,6 +164,7 @@ export interface Entity {
 }
 export interface Detail {
   memory: Memory
+  participants?: string[]
   entities: Entity[]
   versions: Memory[]
   related: Memory[]
@@ -424,6 +425,7 @@ export interface Diagnostics {
     max_writes: number
     windows: {
       size: number
+      speakers?: number
       chars: number
       first_at: number
       last_at: number

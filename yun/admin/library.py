@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 import uuid
+from collections.abc import Iterator
 from dataclasses import replace
 
 from ..access import IDENTITY, Access, Identity
@@ -41,6 +42,13 @@ def listing(
     conditions = [clause]
     for key in (*IDENTITY, "kind", "state", "scope", "visibility"):
         if value := getattr(request, key):
+            if key == "user_id":
+                conditions.append(
+                    "(m.user_id=? OR EXISTS (SELECT 1 FROM event_participants p "
+                    "WHERE p.memory_id=m.id AND p.user_id=?))"
+                )
+                args.extend((value, value))
+                continue
             conditions.append(f"m.{key}=?")
             args.append(value)
     for value, expr in (
@@ -124,6 +132,15 @@ def detail(conn: sqlite3.Connection, access: Access, mid: int, config: Config) -
     ]
     return {
         "memory": present(record, config),
+        "participants": [
+            r[0]
+            for r in conn.execute(
+                "SELECT user_id FROM event_participants WHERE memory_id=? ORDER BY user_id",
+                (mid,),
+            )
+        ]
+        if access.admin
+        else [],
         "versions": versions,
         "related": related,
         "reason": record["reason"],
@@ -191,7 +208,12 @@ def save(
     )
     # Human edits and portable imports must retain the original attribution.
     subject = old["subject"] if old else imported_subject if importing else base.subject
-    if subject in {"assistant", "reported", "dialogue"}:
+    if subject in {"assistant", "reported", "dialogue"} or (
+        old
+        and conn.execute(
+            "SELECT 1 FROM event_participants WHERE memory_id=?", (old["id"],)
+        ).fetchone()
+    ):
         if item.kind in {"profile", "preference", "relation", "plan"}:
             raise ValueError(
                 "自身回复、他人转述和对话经过不能改为用户资料、偏好、关系或计划"
@@ -272,8 +294,15 @@ def _merge(
     counts: WriteCounts | None,
 ) -> None:
     first = rows[0]
+    memberships: dict[int, set[str]] = {}
+    for mid, owner in conn.execute(
+        f"SELECT memory_id,owner_id FROM event_participants WHERE memory_id IN ({','.join('?' for _ in rows)})",
+        [r["id"] for r in rows],
+    ):
+        memberships.setdefault(mid, set()).add(owner)
     if len(rows) < 2 or any(
         row["subject"] != first["subject"]
+        or memberships.get(row["id"]) != memberships.get(first["id"])
         or row["audience"] != first["audience"]
         or row["owner_id"] != first["owner_id"]
         or Identity.from_row(row).principal != Identity.from_row(first).principal
@@ -409,7 +438,7 @@ def purge_options(
     where = " AND ".join(clauses)
     selects = []
     parameters = []
-    for order, table in enumerate(("memories", "evidence", "profiles")):
+    for order, table in enumerate(("memories", "evidence", "profiles", "participants")):
         if table == "profiles" and (
             "source_session_id" in filters or key == "source_session_id"
         ):
@@ -421,6 +450,11 @@ def purge_options(
             else k
             for k in IDENTITY
         )
+        if table == "participants":
+            columns = ",".join(
+                "p.user_id" if k == "user_id" else f"m.{k}" for k in IDENTITY
+            )
+            table = f"(SELECT {columns} FROM event_participants p JOIN memories m ON m.id=p.memory_id)"
         # Each table only needs its own first page for the merge.
         selects.append(
             f"SELECT * FROM (SELECT {fields},{order} AS priority FROM {table} WHERE {where} GROUP BY {key} ORDER BY {key} LIMIT 61)"
@@ -452,10 +486,25 @@ def purge(conn: sqlite3.Connection, access: Access, data: f.Purge) -> Row:
     keys = [k for k in IDENTITY if getattr(data, k)]
     clause = " AND ".join(k + "=?" for k in keys)
     args = [getattr(data, k) for k in keys]
+    memory_clause = " AND ".join(
+        "(user_id=:user_id OR id IN (SELECT memory_id FROM event_participants WHERE user_id=:user_id))"
+        if k == "user_id"
+        else f"{k}=:{k}"
+        for k in keys
+    )
+
+    def matching(sql: str, parameters: list[str] | dict[str, str]) -> Iterator[int]:
+        # Start each cursor after stage_erasure creates the temporary tables.
+        for row in conn.execute(sql, parameters):
+            yield row[0]
+
     stage_erasure(
         conn,
-        (r[0] for r in conn.execute(f"SELECT id FROM memories WHERE {clause}", args)),
-        (r[0] for r in conn.execute(f"SELECT id FROM evidence WHERE {clause}", args)),
+        matching(
+            f"SELECT id FROM memories WHERE {memory_clause}",
+            dict(zip(keys, args, strict=True)),
+        ),
+        matching(f"SELECT id FROM evidence WHERE {clause}", args),
     )
     if not any((data.group_id, data.conversation_id, data.source_session_id)):
         conn.execute(

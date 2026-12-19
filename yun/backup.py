@@ -13,7 +13,7 @@ from .db import Database, connect, initialize
 from .ledger import revoke
 from .maintenance import prune_retained_data
 from .records import Config, erase_staged, stage_erasure
-from .schema import VERSION
+from .schema import VERSION, install_windows
 
 _NAME = re.compile(r"yj-(\d{18,20})-([0-9a-f]{24})\.sqlite3")
 _MIB = 1024 * 1024
@@ -161,6 +161,7 @@ class Backups:
                 db.execute("PRAGMA journal_mode=DELETE")
                 db.execute("ATTACH DATABASE ? AS live", (str(path),))
                 db.execute("BEGIN IMMEDIATE")
+                install_windows(db)
                 db.execute(
                     "INSERT OR REPLACE INTO main.erasures SELECT * FROM live.erasures"
                 )

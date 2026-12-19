@@ -769,6 +769,29 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
                 evt.unified_msg_origin
             ).get("timezone", "")
         print("OneBot clock binding with mismatched-envelope fallback: OK")
+        question = incoming("能帮我看看相册打不开的原因吗", group="A", user="visitor")
+        reply = incoming("看了日志，建议先检查网关", group="A", user="helper")
+        reply.message_obj.message.insert(
+            0,
+            Reply(
+                id=question.message_obj.message_id,
+                sender_id="visitor",
+                chain=[Plain("quoted")],
+            ),
+        )
+        await dispatch(question)
+        await dispatch(reply)
+        grouped = await read(
+            "SELECT bucket,thread,reply_to,text FROM pending_window "
+            "WHERE message_id IN (?,?) ORDER BY id",
+            question.message_obj.message_id,
+            reply.message_obj.message_id,
+        )
+        assert len(grouped) == 2 and grouped[0]["bucket"] == grouped[1]["bucket"]
+        assert grouped[0]["thread"] != grouped[1]["thread"]
+        assert grouped[1]["reply_to"] == question.message_obj.message_id
+        assert grouped[1]["text"] == reply.message_str
+        print("Passive group window, separate actors and reply attribution: OK")
         print(
             "RespondStage delivery, failure, deduplication, attribution and summary command: OK"
         )

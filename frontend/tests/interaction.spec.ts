@@ -974,6 +974,28 @@ test('only one settings navigator is reachable across the responsive breakpoint'
   )
 })
 
+test('one group window shows its speaker count and the members of an event', async ({ host }) => {
+  host.participants = ['river', 'stone']
+  host.rows = [
+    {
+      ...sample(0),
+      group_id: 'garden',
+      user_id: 'river',
+      kind: 'summary',
+      source: 'summary',
+      text: '小禾在群里帮忙看了相册上传失败的日志',
+    },
+  ]
+  const f = await host.open()
+  await f.locator('summary').filter({ hasText: '待整理窗口' }).click()
+  await expect(f.locator('.pending-window')).toContainText('2 位发言者')
+  await navigate(f, '记忆管理', '.entries')
+  await f.locator('article.entry').first().getByRole('button').first().click()
+  const members = f.locator('dialog .row').filter({ hasText: '事件关联成员' }).last()
+  await expect(members).toContainText('river')
+  await expect(members).toContainText('stone')
+})
+
 test('delivered replies stay separate from personal facts and organizing shows actual writes', async ({
   host,
 }) => {

@@ -9,7 +9,7 @@ from datetime import date
 from typing import Any
 from urllib.parse import unquote
 
-from .access import Access, Identity, digest, visibility
+from .access import Access, Identity, digest, participant_sql, visibility
 from .origin import HostTurn
 from .recall.schema import index_memory
 from .write import (
@@ -150,6 +150,7 @@ def present(row: Mapping[str, Any], config: Config, now: float | None = None) ->
         "family",
         "audience",
         "owner_id",
+        "_participant",
         "last_round",
         "dedup_key",
         "manual_archive",
@@ -166,7 +167,8 @@ def checked(conn: sqlite3.Connection, access: Access, memory_id: int) -> Row:
     """Reauthorize a memory by ID immediately before exposing or changing it."""
     where, args = access.sql()
     found = conn.execute(
-        f"SELECT m.* FROM memories m WHERE m.id=? AND {where}", [memory_id, *args]
+        f"SELECT m.*,{participant_sql()} AS _participant FROM memories m WHERE m.id=? AND {where}",
+        [access.identity.owner, memory_id, *args],
     ).fetchone()
     if found is None or not access.allows(found):
         raise ValueError("记录不存在或不可访问")
@@ -254,6 +256,7 @@ def remember(
     *,
     scope: str | None = None,
     source_kind: str = "auto",
+    joint_window: str = "",
     now: float | None = None,
     turn: str = "",
     previous: Row | None = None,
@@ -268,6 +271,7 @@ def remember(
         config: Current policy snapshot.
         scope: Explicit scope for a manual record.
         source_kind: A trusted service label.
+        joint_window: Verified queue partition, for group events only.
         now: Processing time. Effective time is independent of processing time.
         turn: Digest of the original turn for reinforcement deduplication.
         previous: Current verified row when a user edits an existing record.
@@ -307,11 +311,58 @@ def remember(
     if not origin or (source_kind == "window") != bool(draft.window_ids):
         raise ValueError("缺少来源证据")
     refs = conn.execute(
-        f"SELECT id,uid,thread,at,role,timezone FROM evidence WHERE id IN ({','.join('?' for _ in origin)})",
+        f"SELECT * FROM evidence WHERE id IN ({','.join('?' for _ in origin)})",
         origin,
     ).fetchall()
-    if len(refs) != len(set(origin)) or any(r["thread"] != who.thread for r in refs):
+    if len(refs) != len(set(origin)):
         raise ValueError("来源证据已失效")
+    members: set[tuple[str, str]] = set()
+    if joint_window:
+        if (
+            not who.group_id
+            or not who.conversation_id
+            or not who.source_session_id
+            or joint_window != who.window
+            or not config["auto_summary"]
+            or source_kind not in {"summary", "window"}
+            or previous
+            or draft.kind != "summary"
+            or not draft.model_reviewed
+            or draft.pinned
+            or draft.attribute
+            or draft.value
+            or draft.plan_status
+            or draft.entities
+            or draft.subject
+            not in {"interaction", "dialogue", "context", "reported", "assistant"}
+            or len({r["job_id"] for r in refs}) != 1
+            or any(
+                r["processed"] or r["job_id"] is None or r["role"] == "image"
+                for r in refs
+            )
+        ):
+            raise ValueError("多人事件仅限同一群聊窗口的摘要")
+        for row in refs:
+            actor = Identity.from_row(row)
+            if (
+                actor.window != joint_window
+                or actor.thread != row["thread"]
+                or actor.owner != row["owner_id"]
+            ):
+                raise ValueError("来源不属于该窗口")
+            members.add((actor.owner, actor.user_id))
+        if (who.owner, who.user_id) not in members:
+            raise ValueError("来源不属于该窗口")
+    elif any(r["thread"] != who.thread for r in refs):
+        raise ValueError("来源证据已失效")
+    if previous:
+        members.update(
+            (r[0], r[1])
+            for r in conn.execute(
+                "SELECT owner_id,user_id FROM event_participants WHERE memory_id=?",
+                (previous["id"],),
+            )
+        )
     zones = {r["timezone"] for r in refs}
     if len(zones) != 1:
         raise ValueError("同一条记忆的来源时区不一致")
@@ -322,6 +373,8 @@ def remember(
     event_at = draft.event_at if draft.event_at is not None else effective
     draft = replace(draft, text=text, valid_from=effective, event_at=event_at)
     key = dedup_key(draft, zone=zone)
+    if members:
+        key = digest(key, sorted(members))
     turn = turn or digest(who.thread, sorted(origin))
     obsolete, duplicate, related = [], None, []
     end = draft.valid_to
@@ -431,6 +484,11 @@ def remember(
             },
         )
         index_memory(conn, mid, text)
+    if members:
+        conn.executemany(
+            "INSERT OR IGNORE INTO event_participants(memory_id,owner_id,user_id) VALUES (?,?,?)",
+            ((mid, owner, user) for owner, user in members),
+        )
     conn.executemany(
         "INSERT OR IGNORE INTO memory_evidence(memory_id,evidence_id) VALUES (?,?)",
         ((mid, eid) for eid in draft.evidence_ids),
@@ -611,7 +669,7 @@ def discard_fragments(
     # Invalidate any lease containing a revoked message. Requeue surviving
     # unprocessed messages in that batch so a partial wipe cannot strand them.
     conn.execute(
-        "INSERT OR REPLACE INTO buffers SELECT DISTINCT thread,? FROM evidence "
+        "INSERT OR REPLACE INTO buffers SELECT DISTINCT bucket,? FROM pending_window "
         "WHERE job_id IN (SELECT job_id FROM evidence WHERE id IN fragments) "
         "AND processed=0 AND id NOT IN fragments",
         (now,),
@@ -621,8 +679,8 @@ def discard_fragments(
         "AND state IN ('running','pending','failed')"
     )
     conn.execute(
-        "DELETE FROM buffers WHERE thread IN (SELECT thread FROM evidence WHERE id IN fragments) "
-        "AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.thread=buffers.thread "
+        "DELETE FROM buffers WHERE thread IN (SELECT bucket FROM pending_window WHERE id IN fragments) "
+        "AND NOT EXISTS (SELECT 1 FROM pending_window e WHERE e.bucket=buffers.thread "
         "AND e.processed=0 AND e.job_id IS NULL AND e.id NOT IN fragments)"
     )
     conn.execute(

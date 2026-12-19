@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 
-from .access import Identity, digest
+from .access import IDENTITY, Identity, digest
 from .config import DEFAULTS
 from .origin import HostTurn
 from .records import (
@@ -21,7 +21,7 @@ from .records import (
     source,
 )
 from .write import Draft, Message, batch_size, collectible, trigger
-from .write.quality import explicit_body
+from .write.quality import explicit_body, speaker_label
 from .write.types import ExtractionStats
 
 REVIEW_ERRORS = (
@@ -47,7 +47,41 @@ def _message(row: sqlite3.Row) -> Message:
         row["provider"],
         row["message_id"],
         row["timezone"],
+        Identity.from_row(row),
+        row["label"],
+        row["mention"],
     )
+
+
+def _bucket(who: Identity, config: Config) -> str:
+    if config["auto_summary"] and not config["instant_llm"]:
+        return who.window
+    return who.thread
+
+
+def _denied(
+    conn: sqlite3.Connection, rows: Sequence[sqlite3.Row], config: Config | None
+) -> list[int]:
+    owners = {row["owner_id"] for row in rows}
+    paused = {
+        r[0]
+        for r in conn.execute(
+            f"SELECT owner_id FROM pauses WHERE owner_id IN ({','.join('?' for _ in owners)})",
+            tuple(owners),
+        )
+    }
+    denied = []
+    for row in rows:
+        who = Identity.from_row(row)
+        if (
+            who.owner != row["owner_id"]
+            or who.thread != row["thread"]
+            or row["bucket"] not in (who.thread, who.window)
+            or who.owner in paused
+            or (config and not who.can_capture(config))
+        ):
+            denied.append(row["id"])
+    return denied
 
 
 def pending_count(conn: sqlite3.Connection) -> int:
@@ -89,9 +123,27 @@ def prepare(
         conn.execute(
             "UPDATE jobs SET kind='extract' WHERE kind='instant' AND state='pending'"
         )
+    # Keep sealed jobs and their retry budgets intact. Only open inputs
+    # follow a change in grouping mode.
     conn.execute(
-        "INSERT OR REPLACE INTO buffers(thread,ready_at) SELECT DISTINCT thread,? "
-        "FROM evidence WHERE processed=0 AND job_id IS NULL",
+        "INSERT OR IGNORE INTO window_inputs(evidence_id,bucket) "
+        "SELECT id,thread FROM evidence WHERE processed=0"
+    )
+    opened = conn.execute(
+        f"SELECT id,bucket,{','.join(IDENTITY)} FROM pending_window WHERE job_id IS NULL"
+    ).fetchall()
+    conn.executemany(
+        "UPDATE window_inputs SET bucket=? WHERE evidence_id=?",
+        (
+            (bucket, r["id"])
+            for r in opened
+            if (bucket := _bucket(Identity.from_row(r), config)) != r["bucket"]
+        ),
+    )
+    conn.execute("DELETE FROM buffers")
+    conn.execute(
+        "INSERT INTO buffers(thread,ready_at) SELECT DISTINCT bucket,? "
+        "FROM pending_window WHERE job_id IS NULL",
         (now,),
     )
 
@@ -352,7 +404,7 @@ def schedule(
     # Read one extra source to detect a tail even for a full 100-message window.
     page = config["batch_messages"] + 1
     rows = conn.execute(
-        "SELECT * FROM evidence WHERE thread=? AND processed=0 AND job_id IS NULL "
+        "SELECT * FROM pending_window WHERE bucket=? AND job_id IS NULL "
         "ORDER BY summary_id IS NULL,summary_id,at,id LIMIT ?",
         (thread, page),
     ).fetchall()
@@ -414,6 +466,8 @@ def capture(
     link: HostTurn | None = None,
     role: str = "user",
     reply_to: str = "",
+    label: str = "",
+    mention: str = "",
     progress: CaptureProgress | None = None,
 ) -> bool:
     """Admit an informative user fragment, enforcing opt-out even on a queued write."""
@@ -457,6 +511,16 @@ def capture(
     )
     if message is None:
         return False
+    bucket = _bucket(who, config)
+    conn.execute(
+        "INSERT INTO window_inputs(evidence_id,bucket,label,mention) VALUES (?,?,?,?)",
+        (
+            message.id,
+            bucket,
+            speaker_label(label, who.user_id) if who.group_id else "",
+            mention,
+        ),
+    )
     if config["instant_llm"]:
         # Text and an existing caption from the same event enter one request.
         existing = conn.execute(
@@ -483,7 +547,7 @@ def capture(
             progress.instant = True
             progress.queued += 1
     else:
-        schedule(conn, who.thread, at, config, progress=progress)
+        schedule(conn, bucket, at, config, progress=progress)
     return True
 
 
@@ -549,8 +613,8 @@ def claim(
         # terminal failures and never overtaking a pending retry.
         which += (
             " AND NOT EXISTS (SELECT 1 FROM jobs prior WHERE prior.thread=jobs.thread AND prior.state='running') "
-            "AND jobs.id=(SELECT e.job_id FROM evidence e LEFT JOIN jobs j ON e.job_id=j.id "
-            "WHERE e.thread=jobs.thread AND e.processed=0 AND (e.job_id IS NULL OR j.state!='failed') "
+            "AND jobs.id=(SELECT e.job_id FROM pending_window e LEFT JOIN jobs j ON e.job_id=j.id "
+            "WHERE e.bucket=jobs.thread AND (e.job_id IS NULL OR j.state!='failed') "
             "ORDER BY e.id LIMIT 1)"
         )
     row = conn.execute(
@@ -569,10 +633,10 @@ def claim(
     )
     if extraction:
         rows = conn.execute(
-            "SELECT * FROM evidence WHERE job_id=? AND processed=0 ORDER BY at,id",
+            "SELECT * FROM pending_window WHERE job_id=? ORDER BY at,id",
             (job["id"],),
         ).fetchall()
-        if not rows or any(r["thread"] != job["thread"] for r in rows):
+        if not rows or any(r["bucket"] != job["thread"] for r in rows):
             conn.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
             return None
         if config and job["kind"] == "extract" and len(rows) > 1:
@@ -593,14 +657,8 @@ def claim(
         job["messages"] = [_message(row) for row in rows]
         job["provider"] = rows[0]["provider"]
         job["linked"] = any(r["turn_id"] for r in rows)
-        if (
-            conn.execute(
-                "SELECT 1 FROM pauses WHERE owner_id=?", (job["identity"].owner,)
-            ).fetchone()
-            or config
-            and not job["identity"].can_capture(config)
-        ):
-            discard_fragments(conn, (r["id"] for r in rows))
+        if denied := _denied(conn, rows, config):
+            discard_fragments(conn, denied)
             return None
         if config:
             expired = [r["id"] for r in rows if r["at"] < cutoff(config, now)]
@@ -695,15 +753,15 @@ def dispatchable(conn: sqlite3.Connection, job: Row, config: Config) -> bool:
     ):
         return False
     rows = conn.execute(
-        "SELECT e.id,e.text,e.at,e.role,e.reply_to,e.provider,e.message_id,e.timezone FROM jobs j "
-        "JOIN evidence e ON e.job_id=j.id AND e.thread=j.thread "
-        "WHERE j.id=? AND j.ticket=? AND j.state='running' AND j.thread=? AND e.processed=0 "
-        "AND NOT EXISTS(SELECT 1 FROM pauses WHERE owner_id=?) ORDER BY e.at,e.id",
-        (job["id"], job["ticket"], who.thread, who.owner),
+        "SELECT e.* FROM jobs j JOIN pending_window e ON e.job_id=j.id AND e.bucket=j.thread "
+        "WHERE j.id=? AND j.ticket=? AND j.state='running' AND j.thread=? ORDER BY e.at,e.id",
+        (job["id"], job["ticket"], job["thread"]),
+    ).fetchall()
+    return (
+        not _denied(conn, rows, config)
+        and [_message(r) for r in rows] == job["messages"]
+        and job["messages"][0].at >= cutoff(config, time.time())
     )
-    return [_message(r) for r in rows] == job["messages"] and job["messages"][
-        0
-    ].at >= cutoff(config, time.time())
 
 
 def commit_batch(
@@ -722,24 +780,18 @@ def commit_batch(
         (job["id"], job["ticket"]),
     ).fetchone():
         return 0
-    who: Identity = job["identity"]
     messages: list[Message] = job["messages"]
     expected = {m.id: m for m in messages}
-    snapshot = {
-        r["id"]: _message(r)
-        for r in conn.execute(
-            "SELECT id,text,at,role,reply_to,provider,message_id,timezone FROM evidence WHERE job_id=? AND thread=? AND processed=0",
-            (job["id"], who.thread),
-        )
-    }
+    rows = conn.execute(
+        "SELECT * FROM pending_window WHERE job_id=? AND bucket=?",
+        (job["id"], job["thread"]),
+    ).fetchall()
+    snapshot = {r["id"]: _message(r) for r in rows}
     current = set(snapshot)
-    if (
-        snapshot != expected
-        or not who.can_capture(config)
-        or conn.execute(
-            "SELECT 1 FROM pauses WHERE owner_id=?", (who.owner,)
-        ).fetchone()
-    ):
+    if denied := _denied(conn, rows, config):
+        discard_fragments(conn, denied)
+        return 0
+    if snapshot != expected:
         if current:
             discard_fragments(conn, current)
         finish(conn, job)
@@ -754,7 +806,7 @@ def commit_batch(
         job["kind"] == "instant" and not config["instant_llm"]
     ):
         conn.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
-        schedule(conn, who.thread, timestamp, config)
+        schedule(conn, job["thread"], timestamp, config)
         return 0
     if not config["capture_replies"] and (
         replies := [m.id for m in messages if m.role == "assistant"]
@@ -801,7 +853,26 @@ def commit_batch(
             or draft.plan_status
         ):
             continue
-        ref = expected[origin[0]]
+        # Source order, never model output order, determines attribution.
+        parts = [m for m in messages if m.id in origin]
+        ref = next((m for m in parts if m.role == "user"), parts[0])
+        who = ref.identity
+        if who is None:
+            continue
+        joint = any(m.identity != who for m in parts)
+        if joint and (
+            not config["auto_summary"]
+            or job["thread"] != who.window
+            or draft.kind != "summary"
+            or draft.subject
+            not in {"interaction", "context", "dialogue", "reported", "assistant"}
+            or draft.attribute
+            or draft.value
+            or draft.plan_status
+            or draft.entities
+            or draft.pinned
+        ):
+            continue
         if (ref.id, draft.text) in applied or (
             draft.pinned
             and (ref.role != "user" or explicit_body(ref.text) != draft.text)
@@ -869,6 +940,7 @@ def commit_batch(
             draft,
             config,
             source_kind=source_kind,
+            joint_window=job["thread"] if joint else "",
             counts=counts,
             turn=digest(who.thread, ref.id),
             now=now,
@@ -907,6 +979,10 @@ def commit_batch(
         ),
     )
     conn.execute(
+        "DELETE FROM window_inputs WHERE evidence_id IN (SELECT id FROM evidence WHERE job_id=?)",
+        (job["id"],),
+    )
+    conn.execute(
         "UPDATE evidence SET processed=1,text='',summary_id=NULL WHERE job_id=?",
         (job["id"],),
     )
@@ -923,17 +999,14 @@ def retry(conn: sqlite3.Connection, job_id: int, config: Config) -> None:
         raise ValueError("该任务不可重试")
     if job[0] in ("extract", "instant"):
         rows = conn.execute(
-            "SELECT * FROM evidence WHERE job_id=? AND processed=0", (job_id,)
+            "SELECT * FROM pending_window WHERE job_id=?", (job_id,)
         ).fetchall()
         if pending_count(conn) + len(rows) > config["queue_limit"]:
             raise ValueError("活跃队列已满")
-        if not rows or any(
-            not Identity.from_row(row).can_capture(config)
-            or row["at"] < cutoff(config, time.time())
-            or conn.execute(
-                "SELECT 1 FROM pauses WHERE owner_id=?", (row["owner_id"],)
-            ).fetchone()
-            for row in rows
+        if (
+            not rows
+            or _denied(conn, rows, config)
+            or min(row["at"] for row in rows) < cutoff(config, time.time())
         ):
             raise ValueError("来源已过期、暂停或不再允许采集")
     if job[0] == "instant" and not config["instant_llm"]:

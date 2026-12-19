@@ -194,7 +194,7 @@ class Scheduler:
                 }:
                     prefix, sep, rows = prompt.rpartition("\n")
                     if job["error"] == "ReviewEvidence":
-                        hint = "上次提炼的内容无法从原话核实。这次只写确定的结论，把相关进展合成一条 note。编号不确定时用 evidence=[]。"
+                        hint = "上次提炼的内容无法从原话核实。通读全窗，将同一件事中各方的行动和进展合写为一条。编号不确定时用 evidence=[]。"
                     elif job["error"] == "ReviewTruncated":
                         hint = "上次输出被截断。先保留证据最充分的几件事，只写必要字段，省略解释、空字段与跳过清单，确保 JSON 完整。"
                     else:
@@ -311,7 +311,7 @@ class Scheduler:
                     # A pending maintenance job from a pre-report database.
                     queue.attach_summary(conn, job["id"])
                 threads = conn.execute(
-                    "SELECT DISTINCT thread FROM evidence WHERE summary_id=? AND job_id IS NULL AND processed=0 LIMIT 32",
+                    "SELECT DISTINCT bucket FROM pending_window WHERE summary_id=? AND job_id IS NULL LIMIT 32",
                     (job["id"],),
                 ).fetchall()
                 if not threads:

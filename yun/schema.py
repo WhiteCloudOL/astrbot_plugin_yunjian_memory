@@ -150,6 +150,31 @@ CREATE INDEX evidence_persona ON evidence(persona_id, processed);
 """
 
 
+def install_windows(conn: sqlite3.Connection) -> None:
+    """Keep transient speaker hints separate from durable, ID-only dependencies."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS window_inputs("
+        "evidence_id INTEGER PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE,"
+        "bucket TEXT NOT NULL,label TEXT NOT NULL DEFAULT '',mention TEXT NOT NULL DEFAULT '')"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS window_order ON window_inputs(bucket,evidence_id)"
+    )
+    conn.execute(
+        "CREATE VIEW IF NOT EXISTS pending_window AS "
+        "SELECT e.*,w.bucket,w.label,w.mention FROM window_inputs w "
+        "JOIN evidence e ON e.id=w.evidence_id WHERE e.processed=0"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS event_participants("
+        "memory_id INTEGER NOT NULL REFERENCES memories(id) ON DELETE CASCADE,"
+        "owner_id TEXT NOT NULL,user_id TEXT NOT NULL,PRIMARY KEY(memory_id,owner_id))"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS event_owner ON event_participants(owner_id,memory_id)"
+    )
+
+
 def create(conn: sqlite3.Connection) -> None:
     """Install an empty store within the caller's transaction."""
     for statement in SCHEMA.split(";"):

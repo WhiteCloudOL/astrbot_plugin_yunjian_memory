@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, fields, replace
 from typing import Any
@@ -81,7 +82,7 @@ class Identity:
             raise ValueError("当前会话没有有效人格")
 
     @classmethod
-    def from_row(cls, row: Mapping[str, Any]) -> "Identity":
+    def from_row(cls, row: Mapping[str, Any] | sqlite3.Row) -> "Identity":
         """Read only the eight identity fields from a trusted row."""
         return cls(**{k: row[k] for k in IDENTITY})
 
@@ -92,8 +93,21 @@ class Identity:
 
     @property
     def thread(self) -> str:
-        """Key a capture buffer to one actor in one conversation."""
+        """Identify one actor in one conversation for deduplication and ownership."""
         return digest(*asdict(self).values())
+
+    @property
+    def window(self) -> str:
+        """Share a timeline only inside a fully resolved group conversation."""
+        if not (self.group_id and self.source_session_id and self.conversation_id):
+            return self.thread
+        return digest(
+            "group-window",
+            *self.principal[:4],
+            self.group_id,
+            self.source_session_id,
+            self.conversation_id,
+        )
 
     @property
     def principal(self) -> tuple[str, ...]:
@@ -153,6 +167,16 @@ def visibility(scope: str, group_id: str = "") -> str:
         "bot": "public",
         "persona": "public",
     }.get(scope, "private")
+
+
+def participant_sql(alias: str = "m") -> str:
+    """Return the caller's authenticated membership on an attributed group event."""
+    if not alias.isidentifier():
+        raise ValueError("Invalid alias")
+    return (
+        f"(SELECT ep.owner_id FROM event_participants ep WHERE ep.memory_id={alias}.id "
+        f"AND {alias}.source='summary' AND ep.owner_id=?)"
+    )
 
 
 class Access:
@@ -304,8 +328,10 @@ class Access:
             )
             args.extend((self._general, me.source_session_id, me.group_id, me.owner))
         elif self._mode == "user":
-            clauses.append(f"({a}scope='default' AND {a}owner_id=?)")
-            args.append(me.owner)
+            clauses.append(
+                f"({a}scope='default' AND ({a}owner_id=? OR {participant_sql(alias)} IS NOT NULL))"
+            )
+            args.extend((me.owner, me.owner))
         # Cross-instance links authorize only the bound account in private chat.
         if self._linked:
             clauses.append(
@@ -333,6 +359,18 @@ class Access:
             f"NOT EXISTS (SELECT 1 FROM pauses WHERE owner_id={a}owner_id)",
         ]
         args.extend((me.owner, me.group_id))
+        blocked = ["EXISTS (SELECT 1 FROM pauses x WHERE x.owner_id=p.owner_id)"]
+        for key, operator in (("deny_users", "IN"), ("allow_users", "NOT IN")):
+            values = self._config[key]
+            if values:
+                blocked.append(
+                    f"p.user_id {operator} ({','.join('?' for _ in values)})"
+                )
+                args.extend(values)
+        conditions.append(
+            f"NOT EXISTS (SELECT 1 FROM event_participants p WHERE p.memory_id={a}id "
+            f"AND ({' OR '.join(blocked)}))"
+        )
         for key, column, negate in (
             ("isolated_sessions", "source_session_id", True),
             ("deny_users", "user_id", True),
@@ -383,7 +421,14 @@ class Access:
                     and src.source_session_id
                     and src.audience("session") == me.audience("session")
                 )
-            if self._mode == "user" and src.owner == me.owner:
+            if self._mode == "user" and (
+                src.owner == me.owner
+                or (
+                    row["source"] == "summary"
+                    and "_participant" in row.keys()
+                    and row["_participant"] == me.owner
+                )
+            ):
                 return True
         if not src.group_id and (row["audience"], src.owner) in self._linked:
             return True

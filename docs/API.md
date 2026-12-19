@@ -22,7 +22,7 @@
 - `personas` {} → {items:[{slot,name,active,version,memories,evidence,pending,profiles,linked}]}。slot 为稳定标识，name 为最近的宿主名称。只有 active 为真的记录可作目标。version 用于绑定时核对预览
 - `rebind_persona` {source,target,source_version,target_version,keep_separate,confirm:true} → {message}。source 和 target 使用不同的 slot。目标已有数据时需 keep_separate=true，目标旧数据保留为未绑定。权限、记忆和来源仍按原标识保存。预览失效需重新查询，确认只生效一次
 - `memories` Filters → {items:Memory[],total,page,size,degraded:string[]}。
-- `detail` {id} → {memory:Memory, entities:[{name,kind,relation}], versions:Memory[], related:Memory[], reason:string}。来源会话、用户和群聊位于 memory 的身份字段
+- `detail` {id} → {memory:Memory, participants:string[], entities:[{name,kind,relation}], versions:Memory[], related:Memory[], reason:string}。来源会话、首位来源用户和群聊位于 memory 的身份字段。participants 为关联成员 ID 数组，省略编号的多人概述关联整个窗口
 - `save` {identity:Identity,text,kind,scope?,importance,pinned,event_at?,plan_status?,entities?:[{name,kind,relation}],confirm?} 新建，编辑时再传 id、revision，禁止修改来源身份。省略 scope 时新建采用当前默认值，编辑保留原记录的范围。跨人格或共享及更改旧范围需要 confirm，强制隔离来源只能选 session。返回 {memory:Memory}
 - `batch` {ids:number[], action: pin|unpin|archive|restore|delete|merge|scope|importance, confirm?, scope?, importance?, text?} → {count}。每批最多 100 条。delete/merge/scope 需确认，merge 限同归属同范围，首个 id 作为目标，需提供合并后的 text。restore 用于归档恢复，彻底删除不可撤回。
 - `purge_options` 接受 `{field,filters?,q?,after?}`。字段限定为 platform_id、adapter_id、bot_id、persona_id、user_id、source_session_id。其他字段按精确 ID 联动，返回 `{items:[{value,identity?}],more}`，每页最多 60 条。前端可搜索已加载的名称，后端仅查 ID
@@ -49,12 +49,12 @@
 
 - 设置接口中的 `commands_enabled` 是布尔值，默认 `true`。仅 AstrBot 管理员可以使用聊天命令及别名，关闭后云笺对命令保持静默。切换预设时保留当前值
 - `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围
-- `auto_capture` 控制两条自动路径。`full_capture`、`capture_whitelist_enabled`、`capture_sessions`、`capture_replies`、`instant_llm` 分别控制全量采集、白名单启用、会话标识、已送达回复与即时提取。`extract_detail` 和 `extract_limit` 控制提取侧重和每窗写入上限。`default_scope` 仅用于新消息和新建记忆，已入库记录与待处理窗口保留原范围
+- `auto_capture` 控制两条自动路径。`full_capture`、`capture_whitelist_enabled`、`capture_sessions`、`capture_replies`、`instant_llm` 分别控制全量采集、白名单启用、会话标识、已送达回复与即时提取。`extract_detail` 和 `extract_limit` 控制提取侧重和每窗写入上限。`default_scope` 决定普通记忆的当前检索范围，切换后对已入库的普通记忆生效
 - `preview_prompt` {field,values} → {text,estimated_tokens,counter}。仅管理员可用。接受提示词及提取相关的 `auto_summary`、`capture_replies`、`extract_detail`、`extract_limit`、`model_min_confidence`。使用虚构示例，优先用 AstrBot 估算。不读取真实聊天、不保存、不调用模型
 - `configure` {values,version,confirm:true} → 同 settings。版本不一致需刷新。`use_llm` 控制自动提取，`instant_llm` 控制新消息是否独立处理，`model_min_confidence` 控制最低分。八项 `prompt_*` 为纯文本，留空使用默认值。导入导出经过本地草稿及预览，保存前仍由服务端复核
 - `maintenance` {action: backup|restore|remove_backup|reindex|maintain|summarize|check|retry, name?:string,id?:number,confirm?} → {message:string}。restore/remove_backup/reindex 需确认，备份名只能取下面的列表，retry 需失败任务 id。恢复会先备份现状并执行删除保护。 retry 在活跃容量、来源、现行策略及保留期均允许时开启新一轮有限尝试。`instant` 和 `extract` 分别表示即时和批量任务。
 - `diagnostics` {} → {index:Index,jobs:Job[],backups:[{name,bytes,created_at}],db_bytes,queue,fts:boolean,schema_version:number,integrity:string,warnings:string[],pending_evidence:number,activity:[{at,state}],failure_counts:[{category,total,last_at}]}。`activity` 按时间倒序最多 32 个状态，包含 collected、waiting、instant、automatic、filtered、full、failed、miss、online_wait、online_timeout、local_fallback 等，不含正文。`pending_evidence` 含仍可重试的消息。
-  `window_counts` 包括 open、pending、running、failed、active、limit、paused、quota_exhausted、messages、chars、max_writes 和 `windows`。窗口抽样最多 8 个，每个仅有 size、chars、first_at、last_at、ready_at。`counter` 返回进程内计数器的 source、hits、checks。`unselected` 表示模型没有选中，`provider_wait` 表示等待限流恢复
+  `window_counts` 包括 open、pending、running、failed、active、limit、paused、quota_exhausted、messages、chars、max_writes 和 `windows`。窗口抽样最多 8 个，每个包含 size、speakers、chars、first_at、last_at、ready_at。speakers 为不同发言者数量，自身回复按一位计算。`counter` 返回进程内计数器的 source、hits、checks。`unselected` 表示模型没有选中，`provider_wait` 表示等待限流恢复
 
 ## 输入边界
 

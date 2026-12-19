@@ -249,6 +249,13 @@ class Dashboard:
                         {
                             "n": i,
                             "role": "assistant" if i == 4 else "user",
+                            "speaker": "我"
+                            if i == 4
+                            else "群友B"
+                            if i == 2
+                            else "群友A",
+                            **({"to": "群友B"} if i == 1 else {}),
+                            **({"reply_to": 1} if i == 2 else {}),
                             **({"reply_to": 2} if i == 4 else {}),
                             "date": f"2026-05-18T10:0{i}:00+08:00",
                             "weekday": "星期一",
@@ -256,9 +263,9 @@ class Dashboard:
                         }
                         for i, s in enumerate(
                             (
-                                "我昨天参加了陶艺课",
-                                "我做完了第一只茶杯",
-                                "小羽帮我把杯沿修圆了",
+                                "我昨天在陶艺课上做了第一只茶杯，杯沿不平怎么办？",
+                                "我帮你把杯沿修圆了，再看看",
+                                "现在好多了，谢谢！",
                                 *(
                                     ["下次我陪你一起挑釉色"]
                                     if draft["capture_replies"]

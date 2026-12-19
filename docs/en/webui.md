@@ -12,11 +12,11 @@ The plugin includes the compiled interface. Opening the page through AstrBot req
 
 ## Overview · 概览
 
-The visible dashboard refreshes even while messages are waiting for a window to close. Local memory lists follow background writes without resetting selected rows or repeating a paid semantic search. Each speaker has a separate window per conversation.
+The visible dashboard refreshes even while messages are waiting for a window to close. Local memory lists follow background writes without resetting selected rows or repeating a paid semantic search. With event summaries enabled, messages in the same group conversation share one chronological window. Private chats and different conversation IDs remain separate.
 
 The trend panel shows new memories, successful retrievals, average injected tokens and retrieval latency for the current server day. Choose 7 or 14 days. Hover, tap or focus a chart and use the arrow keys to read individual points. Record details use the browser's local time zone.
 
-Expand **待整理窗口** to check message counts, character counts, timestamps and pending triggers by speaker and conversation. Task reports show selected messages and actual writes separately. A summary can cover several messages without citing individual numbers
+Expand **待整理窗口** to check speaker counts, message counts, character counts, timestamps and pending triggers. In the memory drawer, expand **来源与会话** to review the members associated with a group event. Task reports show selected messages and actual writes separately. A summary can cover several messages without citing individual numbers
 
 The status ring opens the full list. Select a state to filter the list. The “other” segment covers expired and superseded records. Expand **模型状态** to check which services are selected for extraction, embeddings, reranking and deep recall. A registered service may still fail because of connectivity or quota limits. The running task list and index progress refresh periodically while the page is visible and work is pending.
 
@@ -97,7 +97,7 @@ Review **候选文本去向** for each provider. Applying a preset turns off **�
 
 Under **记忆范围与隐私 → 默认检索范围**, **同人格跨会话** shares memories across users, groups and private chats with the same persona. **会话** follows the AstrBot unified message origin. Opening a new conversation in that session keeps earlier memories available. **用户** follows the current account across groups and personas. Saving the setting changes retrieval for all ordinary memories without rewriting them
 
-The extraction model combines the context, changes and outcome of an event into a short summary. Separate topics can produce separate memories. The queue clears message text when processing finishes. Adjust the window size, time limits, extraction detail, memory cap and inclusion of your own replies. Immediate extraction increases request volume
+The extraction model reads the full window and retells each event through the actions of its participants. It distinguishes a suggestion from a confirmed outcome. Separate topics can produce separate memories. The queue clears message text when processing finishes. Adjust the window size, time limits, extraction detail, memory cap and inclusion of your own replies. Immediate extraction increases request volume
 
 In **记忆提示词**, edit extraction, summary, recall review, conversation guidance or any of the three tool descriptions. **预览** renders the draft with fictional examples and makes no model call. Keep credentials out of prompts. A blank field uses the built-in guidance.
 

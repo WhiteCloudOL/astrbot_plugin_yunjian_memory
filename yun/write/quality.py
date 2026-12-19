@@ -359,6 +359,28 @@ def statement_text(value: str) -> str:
     return value if direct_statement(value) else ""
 
 
+def speaker_label(label: str, user_id: str) -> str:
+    """Accept a short display name only for local rendering of verified actors."""
+    value = clean(label)
+    if (
+        not value
+        or len(value) > 24
+        or value == user_id
+        or not any(c.isalpha() for c in value)
+    ):
+        return ""
+    if (
+        not value.isprintable()
+        or re.search(
+            r'[<>@{}\[\]【】"：:\\|]|\d{6,}|群友[A-Z]+|^([我他你她]们?|对方|用户|助手|系统)$',
+            value,
+        )
+        or _PRIVATE.search(value)
+    ):
+        return ""
+    return value
+
+
 def collectible(text: str, role: str = "user") -> bool:
     """Enforce source and opt-out policy without judging a message's meaning.
 
@@ -394,6 +416,10 @@ def batch_size(messages: list[Message], config: Settings) -> int:
                 or item.at - last.at >= idle
                 or item.at - messages[0].at >= window
                 or item.zone != last.zone
+                or (
+                    not config.get("auto_summary", True)
+                    and item.identity != last.identity
+                )
                 or local_time(last.at, last.zone).date()
                 != local_time(item.at, item.zone).date()
                 # A fixed extractor overrides both session fallbacks. Passive
@@ -417,7 +443,7 @@ def trigger(messages: list[Message], now: float, config: Settings) -> bool:
     """Decide if the oldest pending batch is ready, including idle tails.
 
     Args:
-        messages: Unprocessed fragments from one authorized owner in time order.
+        messages: Unprocessed fragments from one authorized conversation in time order.
         now: Unix time of the scheduling pass.
         config: Message, character and idle thresholds.
 

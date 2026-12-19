@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
 
-from astrbot.api.message_components import Forward, Node, Nodes, Plain, Reply
+from astrbot.api.message_components import At, Forward, Node, Nodes, Plain, Reply
 
 from . import PLUGIN
 from .access import Access, Identity, admitted, digest
@@ -151,6 +151,7 @@ class Arrival:
     web: WebOrigin | None
     sender_label: str
     group_label: str
+    mention: str = ""
 
     @classmethod
     def read(cls, memory: Memory, event: Any, cfg: Any = None) -> "Arrival":
@@ -222,6 +223,12 @@ class Arrival:
             raise ValueError("宿主会话未获准入")
         provider = event.get_extra("selected_provider")
         selected = context.conversation_manager.session_conversations.get(umo, "")
+        targets = {
+            str(c.qq)
+            for c in event.get_messages()
+            if isinstance(c, At) and c.qq and str(c.qq) != "all"
+        }
+        target = targets.pop() if group and len(targets) == 1 else ""
         source = stamp(event)
         if source.persona_key is None:
             source.persona_key = catalog(context).get(assigned, "")
@@ -242,10 +249,11 @@ class Arrival:
             next((str(c.id) for c in event.get_messages() if isinstance(c, Reply)), ""),
             provider if isinstance(provider, str) else "",
             WebOrigin.read(event),
-            getattr(sender, "nickname", "") if platform == "aiocqhttp" else "",
+            getattr(sender, "nickname", "") or "",
             getattr(getattr(event.message_obj, "group", None), "group_name", "")
             if platform == "aiocqhttp"
             else "",
+            "我" if target == bot else digest("mention", target) if target else "",
         )
 
     async def identify(
@@ -373,6 +381,8 @@ class Arrival:
             self.text,
             caption=caption,
             reply_to=self.reply,
+            label=self.sender_label,
+            mention=self.mention,
             provider=provider or self.provider,
             at=self.source.at,
             link=link,

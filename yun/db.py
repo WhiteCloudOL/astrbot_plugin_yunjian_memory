@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from .config import DEFAULTS
-from .schema import VERSION, create
+from .schema import VERSION, create, install_windows
 
 T = TypeVar("T")
 Op = Callable[[sqlite3.Connection], T]
@@ -59,6 +59,7 @@ def initialize(path: Path, extract_retries: int = DEFAULTS["extract_retries"]) -
         try:
             if not previous:
                 create(db)
+            install_windows(db)
             db.execute(
                 "INSERT OR IGNORE INTO maintenance(key,value) "
                 "VALUES('persona_origin', lower(hex(randomblob(16))))"

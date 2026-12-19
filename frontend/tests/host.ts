@@ -93,6 +93,7 @@ export class Sandbox {
   photoActive = 0
   photoPeak = 0
   mockQQ = false
+  participants: string[] = []
   rebound = false
   controlClock = false
   settings = demoSettings()
@@ -134,7 +135,8 @@ export class Sandbox {
         max_writes: 8,
         windows: [
           {
-            size: 1,
+            size: this.participants.length || 1,
+            speakers: this.participants.length || 1,
             chars: 36,
             first_at: 1797534000,
             last_at: 1797534000,
@@ -282,6 +284,7 @@ export class Sandbox {
         const m = this.rows.find((m) => m.id === request.body.id) ?? this.rows[0]
         return {
           memory: m,
+          participants: this.participants,
           entities: [{ name: '乌龙茶', kind: 'topic', relation: '喜欢' }],
           versions: [],
           related: this.rows.slice(1, 4),

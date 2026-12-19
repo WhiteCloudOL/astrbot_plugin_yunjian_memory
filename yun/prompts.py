@@ -26,38 +26,67 @@ def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> st
     passages = any("passages" in row for row in rows)
     grouping = (len(rows) > 1 or passages) and config.get("auto_summary", True)
     solo_reply = len(rows) == 1 and rows[0].get("role") == "assistant"
+    actors = {row["speaker"] for row in rows if row.get("speaker")}
+    group = bool(actors)
+    has_reply = any(row.get("role") == "assistant" for row in rows)
     minimum = config.get("model_min_confidence", DEFAULTS["model_min_confidence"])
     limit = config.get("extract_limit", DEFAULTS["extract_limit"])
     detail = config.get("extract_detail", DEFAULTS["extract_detail"])
     focus = {
-        "精简": "择要保留最有用的结论",
+        "精简": "只记有后续价值的事",
         "日常": "也记能自然接着聊的日常小事",
         "细致": "保留关键转折、尝试和反馈",
     }[detail]
+    if group:
+        scene = "群聊中用完整的 speaker 代号，reply_to 指回复的消息，to 指被提及的人"
+        if not has_reply:
+            scene += "。用第三人称叙述，省略身份未知的一方"
+        else:
+            scene += "。assistant 是我"
+    else:
+        scene = "私聊中 user 是对方，assistant 是我"
+    if not grouping:
+        example = (
+            '输入 1 assistant“好呀，明天我来帮你装书架，到时见”\n输出 {"facts":[{"evidence":[1],"kind":"episode","note":"我明天帮你装书架","importance":0.5,"confidence":0.95}]}'
+            if solo_reply
+            else '输入 1 user“我平时喜欢园艺和摄影，你呢”\n输出 {"facts":[{"kind":"preference","note":"喜欢园艺和摄影","attribute":"preference.like","value":"园艺和摄影","evidence":[1],"importance":0.6,"confidence":0.95}]}'
+        )
+    elif group and len(actors) == 1:
+        example = (
+            "输入 1 群友A“看完你发的洗衣机故障码了” 2 群友A“水路有堵塞，先清滤网” 3 群友A“之后检查排水管”\n"
+            '输出 {"events":[{"scene":"群友A在群里帮忙分析了洗衣机故障，给出了检修建议","evidence":[1,2,3],"confidence":0.96}],"facts":[]}'
+        ).replace("群友A", next(iter(actors)))
+    elif group:
+        example = (
+            "输入 1 群友A“相册传不了照片，帮忙看看？” 2 群友A“我去吃个饭” 3 群友A“这是上传日志” "
+            "4 群友B“看了，报错502，先检查代理设置吧”\n"
+            '输出 {"events":[{"scene":"群友A因相册上传失败在群里求助，群友B帮忙分析了日志，给出了排查建议","evidence":[1,3,4],"confidence":0.96}],"facts":[]}'
+        ).replace("群友B", "群友B" if len(actors - {"我"}) > 1 else "我")
+    elif has_reply:
+        example = (
+            "输入 1 user“我想给妈妈做生日礼物” 2 user“会做一点木工” 3 assistant“试试做个相框吧” 4 user“好呀，就做这个”\n"
+            '输出 {"events":[{"scene":"对方想亲手给妈妈做生日礼物，采纳了我做木相框的建议","evidence":[1,2,3,4],"confidence":0.98}],"facts":[]}'
+        )
+    else:
+        example = (
+            "输入 1 user“周六要加班” 2 user“和小夏说好了” 3 user“爬山挪到周日下午” 4 user“还是老地方见”\n"
+            '输出 {"events":[{"scene":"对方因周六加班，和小夏改约周日下午爬山，仍在老地方见","evidence":[1,2,3,4],"confidence":0.98}],"facts":[]}'
+        )
     sections = [
-        f"整理长期记忆，{focus}。assistant 是我，user 是对方。date 是发言时间，n 是消息编号",
-        "passages 是同条长消息的段落，共用角色和时间，可按段落 n 引用"
-        if passages
-        else "",
+        f"为日后聊天写相处回忆，{focus}。{scene}",
         guidance(config, "prompt_extract"),
         guidance(config, "prompt_summary") if grouping else "",
-        "保留关键时间、人物和否定，分清计划与结果。每件事用一两句话提炼变化和结论，省去逐句转述和发言标签",
+        "n 是消息编号，date 是发言时间，仅供理解上下文",
+        "passages 为同条消息的段落，可按段落 n 引用" if passages else "",
         "【固定约束】只输出 JSON。"
-        f'最多 {limit} 条，无内容用 {{"facts":[]}}。note 写摘要，evidence 可填编号数组或留空。importance 重要性、confidence 可信度取 0–1，采信阈值 {minimum:g}',
-        "同一事件合写用 summary。单条可用 episode 经历、working 进度、status 状态、emotion 感受"
+        f"最多 {limit} 条，无内容返回空数组。evidence 填相关各方的编号或留空。importance 重要性、confidence 可信度取 0–1，采信阈值 {minimum:g}",
+        "events 里每个 scene 约 30 字，合并同一件事的全部交流，跳过插话。facts 只写独立的个人事实与约定，用 kind 和 note"
         if grouping
-        else "单条可用 episode 经历、working 进度、status 状态、emotion 感受",
+        else "facts 中用 note 写内容，kind 标类型。单条可用 episode 经历、working 进度、status 状态、emotion 感受",
         "我的回复只写自身实际做过或答应的事"
         if solo_reply
         else "偏好 preference、资料 profile 用 attribute（preference.like 或 profile.name/city/job/birthday）和 value。安排 plan 用 plan_status=pending/completed/cancelled",
-        '输入 1 user“周六要加班” 2 user“和小夏说好了” 3 user“爬山挪到周日下午” 4 user“还是老地方见”\n输出 {"facts":[{"kind":"summary","note":"因周六加班，和小夏改约周日下午爬山，仍在老地方见","evidence":[1,2,3,4],"importance":0.65,"confidence":0.98}]}'
-        if grouping
-        else "",
-        '输入 1 assistant“好呀，明天我来帮你装书架，到时见”\n输出 {"facts":[{"evidence":[1],"kind":"episode","note":"我明天帮你装书架","importance":0.5,"confidence":0.95}]}'
-        if solo_reply
-        else '输入 1 user“我平时喜欢园艺和摄影，你呢”\n输出 {"facts":[{"kind":"preference","note":"喜欢园艺和摄影","attribute":"preference.like","value":"园艺和摄影","evidence":[1],"importance":0.6,"confidence":0.95}]}'
-        if not grouping
-        else "",
+        example,
         "本窗只有我实际发过的一条回复，最多一项" if solo_reply else "【本次消息】",
         json.dumps(rows, ensure_ascii=False, separators=(",", ":")),
     ]

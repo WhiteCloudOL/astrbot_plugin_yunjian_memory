@@ -139,7 +139,9 @@ def _confirm(conn: sqlite3.Connection, who: Identity, token: str, admin: bool) -
         ids = [
             r[0]
             for r in conn.execute(
-                "SELECT id FROM memories WHERE owner_id=?", (who.owner,)
+                "SELECT id FROM memories WHERE owner_id=? UNION SELECT memory_id "
+                "FROM event_participants WHERE owner_id=?",
+                (who.owner, who.owner),
             )
         ]
         refs = [
