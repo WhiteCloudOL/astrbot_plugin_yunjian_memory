@@ -562,6 +562,12 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             stranger, user_id="speaker", group_id="A", query="芒果"
         )
         assert await instance.query_memories(stranger, group_id="A", query="普洱茶")
+        denied = incoming("只查这个来源的普洱茶", user="other")
+        await chat(denied)
+        assert (
+            await instance.search_memory(denied, "普洱茶", group_id="A")
+            == "暂无可靠记忆"
+        )
         assert not await instance.query_memories(stranger, user_id="同名", query="芒果")
         await set_policy(default_scope="session")
         assert not await instance.query_memories(
@@ -570,6 +576,20 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         await set_policy(
             default_scope="persona_user", shared_recall_whitelist=["other"]
         )
+        scoped = incoming("帮忙查普洱茶", user="other")
+        await chat(scoped)
+        scoped_result = await instance.search_memory(scoped, "普洱茶", group_id="A")
+        assert (
+            scoped_result and "普洱茶" in scoped_result and "所问群聊" in scoped_result
+        )
+        assert (
+            await instance.search_memory(scoped, "普洱茶", group_id="B")
+            == "暂无可靠记忆"
+        )
+        own_group = await instance.search_memory(
+            scoped, group_id="A", current_speaker=True
+        )
+        assert own_group and "荔枝" in own_group and "普洱茶" not in own_group
         stranger = incoming("请查一下芒果", user="other")
         await chat(stranger)
         personal = await instance.search_memory(stranger, "你还记得我吗？")

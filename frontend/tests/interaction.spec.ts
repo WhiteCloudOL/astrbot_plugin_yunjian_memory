@@ -602,6 +602,9 @@ test('local lab stays offline, comparing model strategies needs approval, and a 
     conversation_id: '',
     source_session_id: '',
   })
+  await f.getByLabel('模拟消息').fill('我在未确定群里说了什么')
+  await button(f, '运行实验').click()
+  await expect(f.getByText(/无法唯一确定来源群/)).toBeVisible()
   expect([...new Set(host.calls.map((c) => c.endpoint))]).toEqual(['overview', 'lab'])
 })
 

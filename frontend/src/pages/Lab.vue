@@ -44,6 +44,13 @@ const trials = shallowRef<Trial[]>([])
 const active = ref(0)
 const current = computed(() => trials.value[active.value])
 const results = computed(() => current.value?.output)
+const missReasons: Record<string, string> = {
+  group_unresolved: '无法唯一确定来源群，请用群号重试，例如「我在 123456 群里说了什么」',
+  no_matching_source: '当前身份在所查群聊和时间范围内没有可用记录，请核对共享权限和整理进度',
+  no_visible_memory: '当前身份没有可读记忆，请核对人格、检索范围和共享权限',
+  no_candidates: '没有找到与问题匹配的候选，试试缩短话题或调整日期',
+  filtered: '候选均未入选，展开下方条目查看排除原因',
+}
 const selected = computed(() => new Set(results.value?.selected.map((c) => c.id)))
 const running = ref(false)
 const error = ref('')
@@ -229,6 +236,7 @@ async function run() {
           <section class="panel stack summary">
             <div class="row between wrap">
               <h2>{{ results.intent || '未知意图' }}</h2>
+              <span v-if="results.group_filter" class="badge">按来源群筛选</span>
               <span class="badge indigo">{{ modes[current.input.mode] }}</span>
             </div>
             <p class="muted">{{ compact(current.input.text, 160) }}</p>
@@ -259,7 +267,9 @@ async function run() {
             <div class="stack tight">
               <h3>注入预览</h3>
               <pre v-if="results.text" class="inset">{{ results.text }}</pre>
-              <p v-else class="inset muted">本次没有注入任何记忆</p>
+              <p v-else class="inset muted">
+                {{ missReasons[results.miss_reason ?? ''] ?? '本次没有注入任何记忆' }}
+              </p>
             </div>
             <div class="stack tight" v-if="results.selected.length">
               <h3>最终采用</h3>
@@ -286,7 +296,7 @@ async function run() {
             <div v-if="results.keywords.length" class="row wrap tight">
               <span class="badge indigo" v-for="k in results.keywords" :key="k">{{ compact(k, 30) }}</span>
             </div>
-            <p v-if="!Object.keys(results.paths).length" class="hint">本次没有执行检索路径</p>
+            <p v-if="!Object.keys(results.paths).length" class="hint">没有检索到候选记忆</p>
             <details v-for="(list, label) in results.paths" :key="label" class="fold">
               <summary>
                 {{ label }} <small>{{ list.length }} 条</small>

@@ -77,7 +77,7 @@ class ActivityLog:
         self.mark("recalled" if result.get("selected") else "miss")
         if self.level == "关闭":
             return
-        if not result or not result["budget"]:
+        if not result or (not result["budget"] and not result.get("miss_reason")):
             self.debug(
                 "recall skipped reason=%s", "invalidated" if not result else "no_budget"
             )
@@ -86,6 +86,10 @@ class ActivityLog:
         summary = f"YunJian recall source={source} hits={selected}"
         if source == "chat":
             summary += f" injected_est_tokens={injected}"
+        if result.get("group_filter"):
+            summary += " scope=group"
+        if not selected and result.get("miss_reason"):
+            summary += f" reason={result['miss_reason']}"
         if result["degraded"]:
             summary += " degraded=true"
         if self.level == "详细":
@@ -96,7 +100,10 @@ class ActivityLog:
         logger.info(summary)
         stages, cache = result["stages"], result["cache"]
         if len(stages) == 1 and not result["degraded"]:
-            self.debug("search stopped reason=no_visible_memory")
+            self.debug(
+                "search stopped reason=%s",
+                result.get("miss_reason", "no_visible_memory"),
+            )
             return
         self.debug(
             "search cache_hits=%d/%d stages_ms %s",

@@ -76,6 +76,34 @@ def test_invalid_batches_never_produce_partial_or_nonfinite_index_entries(
         normalize_batch(vectors, count)
 
 
+async def test_dense_group_search_and_cache_only_see_the_requested_authorized_group(db):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    cfg = {**DEFAULTS, "shared_recall_whitelist": [ME.user_id]}
+    access = Access(ME, cfg)
+    engine = RecallEngine(db, model, cfg)
+    ids = {}
+    for group in ("123456", "234567"):
+        author = replace(
+            ME, group_id=group, source_session_id=f"adapter:GroupMessage:{group}"
+        )
+        ids[group] = await db.write(
+            lambda c, who=author: add(c, who.group_id, "青竹书房", who)
+        )
+    await engine.index_batch()
+    for group in ("123456", "234567", "123456"):
+        found = await engine.search(
+            access, "青竹", mode="dense", group_id=group, speaker=True
+        )
+        assert [row["id"] for row in found["paths"]["语义"]] == [ids[group]]
+        assert [row["id"] for row in found["selected"]] == [ids[group]]
+    calls = len(model.calls)
+    denied = await engine.search(
+        OWN, "青竹", mode="dense", group_id="123456", speaker=True
+    )
+    assert not denied["selected"] and len(model.calls) == calls
+
+
 async def test_vectors_keep_batch_order_and_exclude_unauthorized_neighbors(db):
     pytest.importorskip("numpy")
     model = AxisModel()

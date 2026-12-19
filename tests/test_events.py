@@ -136,6 +136,19 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
         Access(HELP, own), "我帮谁排查过相册故障？", now=AT + 6, explicit=True
     )
     assert "小蕾" in result["text"]
+    sharing = {**CFG, "shared_recall_whitelist": [HELP.user_id]}
+    visitor = replace(HELP, group_id="", source_session_id="adapter:FriendMessage:u-2")
+    scoped = await engine.search(
+        Access(visitor, sharing),
+        "",
+        now=AT + 6,
+        group_id=ASK.group_id,
+        speaker=True,
+        other_sessions=True,
+        explicit=True,
+    )
+    assert [r["id"] for r in scoped["selected"]] == [mid]
+    assert "当前用户参与" in scoped["text"] and "乌龙茶" not in scoped["text"]
     for principal, policy in (
         (OTHER, own),
         (ASK, {**CFG, "deny_users": [HELP.user_id]}),

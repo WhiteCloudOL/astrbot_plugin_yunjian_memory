@@ -10,11 +10,13 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
-from ..access import Access, digest
+from ..access import Access, Identity, digest
 from ..config import recall_timeout
 from ..prompts import context_header, verification_prompt
+from ..write import clean
 from ..write.dates import local_time
 from .cache import Cache
+from .groups import group_query
 from .query import Query, analyze
 from .retrieve import Hit, Paths, hydrate, primary, secondary
 from .selection import Candidate, conflicts, fuse, select
@@ -39,9 +41,12 @@ class RecallEngine:
         provider: Models,
         config: Mapping[str, Any],
         ledger: Ledger | None = None,
+        *,
+        groups: Callable[[Identity], Mapping[str, str]] | None = None,
     ) -> None:
         self.db, self.provider, self.config = db, provider, config
         self.ledger = ledger
+        self._groups = groups
         self._network: set[asyncio.Task[Any]] = set()
         self._index = VectorIndex(db, provider, config)
         size = int(config.get("cache_size", 256))
@@ -118,6 +123,8 @@ class RecallEngine:
         deadline: float | None = None,
         speaker: bool = False,
         other_sessions: bool = False,
+        group_id: str = "",
+        question: str = "",
         excluded: tuple[int, ...] = (),
         summaries_only: bool = False,
         omit_echo: bool = False,
@@ -141,6 +148,8 @@ class RecallEngine:
             deadline: Absolute monotonic cutoff shared with the calling hook or tool.
             speaker: Restrict results to the authenticated actor.
             other_sessions: Search authorized sources outside this AstrBot session.
+            group_id: Exact group filter for a normal, authorized search.
+            question: Originating user question for a tool invocation.
             excluded: IDs shown earlier during this same event.
             summaries_only: Interpret explicit tool date bounds as event time.
             omit_echo: Remove repeated assertions individually during chat.
@@ -166,25 +175,47 @@ class RecallEngine:
             else retrieval_ms
         )
         when = time.time() if now is None else now
+        source = ("", text, "")
+        if (
+            access.valid
+            and not access.admin
+            and (group_id or "群" in text or "群" in question or other_sessions)
+        ):
+            source = group_query(
+                clean(text)[:768],
+                access.identity,
+                self._groups(access.identity) if self._groups else {},
+                recent=recent,
+                question=clean(question)[:768],
+                group_id=group_id,
+                other_sessions=other_sessions,
+            )
+        target, topic, user_question = source or ("", "", "")
         q = analyze(
-            text if access.valid else "",
+            topic if access.valid else "",
             recent=recent,
             now=when,
-            limit=effective,
-            explicit=explicit,
+            limit=effective if source is not None else 0,
+            explicit=explicit or bool(target),
             start=start,
             end=end,
             speaker=speaker,
             other_sessions=other_sessions,
+            group_id=target,
+            user_question=user_question,
             excluded=excluded,
             summaries_only=summaries_only,
             omit_echo=omit_echo,
             zone=access.zone,
         )
-        if (q.speaker or q.own_reply or q.other_sessions) and not q.words:
+        if (
+            (q.speaker or q.own_reply or q.other_sessions or q.mention or q.group_only)
+            and not q.words
+            and not q.kinds
+        ):
             mode = "keyword"
         result: dict[str, Any] = {
-            "intent": q.intent,
+            "intent": q.intent if source is not None else "待确认来源群",
             "query": q.text,
             "keywords": list(q.words),
             "budget": q.budget,
@@ -199,6 +230,10 @@ class RecallEngine:
             "stages": {"意图识别": round((time.perf_counter() - began) * 1000, 3)},
         }
         interactive = deadline is not None
+        if source is None:
+            result["miss_reason"] = "group_unresolved"
+        elif q.group_only:
+            result["group_filter"] = True
         if deadline is None:
             deadline = began + recall_timeout(
                 self.config, mode=mode, rerank=rerank, local_ms=timeout
@@ -267,6 +302,8 @@ class RecallEngine:
             q.named_subject,
             q.first_person,
             q.other_sessions,
+            q.group_id,
+            q.group_only,
             q.own_reply,
             q.excluded,
             q.summaries_only,
@@ -315,7 +352,7 @@ class RecallEngine:
                     task.cancel()
 
         def lexical(conn: sqlite3.Connection) -> Paths | None:
-            grant, params = access.sql()
+            grant, params = where if q.group_only else access.sql()
             if not conn.execute(
                 f"SELECT 1 FROM memories m WHERE {grant} LIMIT 1", params
             ).fetchone():
@@ -344,6 +381,9 @@ class RecallEngine:
                 local_key, lambda: self.db.read(lexical), cache, "本地候选"
             )
             if primary_paths is None:
+                result["miss_reason"] = (
+                    "no_matching_source" if q.group_only else "no_visible_memory"
+                )
                 return
             local_paths = dict(primary_paths)
             local_candidates = await self.db.read(lambda c: ranked(c, local_paths))
@@ -565,6 +605,10 @@ class RecallEngine:
             return
         stamp("联合选择")
         result.update(final)
+        if not final["selected"]:
+            result["miss_reason"] = (
+                "filtered" if final["candidates"] else "no_candidates"
+            )
 
     async def _rerank(
         self,

@@ -683,3 +683,74 @@ async def test_repeated_fact_removes_only_itself_and_keeps_deliberate_verificati
         OWN, "石桥照片的原话", now=NOW, explicit=True, summaries_only=True
     )
     assert "凌晨" not in repr(abstract)
+
+
+async def test_group_recap_binds_source_speaker_and_follow_up_without_topic_words(db):
+    me = replace(ME, platform_id="aiocqhttp")
+    park = replace(
+        me, group_id="123456", source_session_id="device:GroupMessage:123456"
+    )
+    lake = replace(
+        me, group_id="234567", source_session_id="device:GroupMessage:234567"
+    )
+    cfg = {**DEFAULTS, "shared_recall_whitelist": [me.user_id]}
+    names = {park.group_id: "公园摄影丨周末活动", lake.group_id: "湖畔小屋☁️"}
+    engine = RecallEngine(db, Review(), cfg, groups=lambda _: names)
+    access = Access(me, cfg)
+
+    def setup(c):
+        first = save(c, "park", "小夏提出修复相册，工单 5080", who=park)
+        second = save(c, "lake", "小夏发起徒步活动", who=lake)
+        save(c, "new", "同名访客路过", who=replace(lake, user_id="bob"))
+        save(c, "other", "小夏分享插件", who=me)
+        return first, second
+
+    first, second = await db.write(setup)
+    question = "知道我在公园摄影群里说了啥嘛"
+
+    async def ids(text, actor=access, **kwargs):
+        result = await engine.search(actor, text, now=NOW, **kwargs)
+        assert "向量检索" not in result["stages"] or result["keywords"]
+        return [row["id"] for row in result["selected"]]
+
+    assert await ids(question) == [first]
+    assert await ids("湖畔小屋群呢？", recent=[question]) == [second]
+    assert await ids("我在群号 123456 里说了啥") == [first]
+    assert await ids("我在 234567 群里说了什么") == [second]
+    assert set(await ids("我在群里发了什么")) == {first, second}
+    assert set(await ids("我说了什么")) >= {first, second}
+    assert await ids("我在公园摄影群里提过工单 5080 吗") == [first]
+    assert not await ids("我在公园摄影群里提过工单 5081 吗")
+    assert not await ids("我在公园摄影群里提过插件吗")
+    assert not await ids(question, excluded=(first,))
+    assert not await ids(question, start=NOW - 60)
+    assert not await ids(question, Access(me, DEFAULTS))
+    assert not await ids(question, Access(me, {**cfg, "deny_groups": [park.group_id]}))
+    assert not await ids(question, Access(me, {**cfg, "default_scope": "session"}))
+    assert not await ids(
+        question, Access(me, {**cfg, "isolated_sessions": [park.source_session_id]})
+    )
+    assert not await ids(question, group_id=lake.group_id)
+    assert not await ids("我在 123456 群和 234567 群说了什么")
+    assert not await ids("湖畔小屋群呢？", recent=["我在公园摄影群提过工单 5080 吗"])
+    assert await ids("", question="我说了什么", group_id=lake.group_id) == [second]
+    assert await ids("", speaker=True, group_id=lake.group_id) == [second]
+    assert not await ids("", Access(me, DEFAULTS), speaker=True, group_id=lake.group_id)
+    names["345678"] = "公园摄影丨棚拍"
+    assert not await ids(question)
+    assert await ids("我在公园摄影丨周末活动群里说了什么") == [first]
+    names.clear()
+    assert not await ids(question)
+    assert await ids(
+        "公园摄影 123456 用户 小夏",
+        question=question,
+        other_sessions=True,
+        explicit=True,
+    ) == [first]
+    assert await ids(
+        "湖畔小屋 234567 用户 小夏",
+        question="湖畔小屋群呢？",
+        recent=[question, "湖畔小屋群呢？"],
+        other_sessions=True,
+        explicit=True,
+    ) == [second]

@@ -94,6 +94,9 @@ _SCHEMA = (
     "DROP INDEX IF EXISTS recall_audience_mention",
     """CREATE INDEX IF NOT EXISTS recall_mentioned
         ON memories(audience,valid_from DESC)""",
+    """CREATE INDEX IF NOT EXISTS recall_group_mentioned
+        ON memories(group_id,platform_id,adapter_id,bot_id,valid_from DESC,id DESC)
+        WHERE group_id<>''""",
     """CREATE INDEX IF NOT EXISTS recall_kind_time
         ON memories(kind,event_at DESC,id DESC)""",
     """CREATE INDEX IF NOT EXISTS recall_time ON memories(event_at DESC,id DESC)""",

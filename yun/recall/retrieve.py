@@ -175,7 +175,9 @@ def primary(
         # A single ORDER BY across many scopes can scan a huge unrelated
         # audience. Bound work within each known partition before merging.
         scopes = access.audiences
-        partitions = scopes if scopes and len(scopes) <= 16 else (None,)
+        partitions = (
+            scopes if scopes and len(scopes) <= 16 and not query.group_id else (None,)
+        )
         clock = "valid_from" if query.mention else "event_at"
         ranked = []
         for partition in partitions:
@@ -237,7 +239,12 @@ def primary(
             if query.attribute:
                 for doc, _, _ in recent(24, attribute=query.attribute):
                     hits[doc] = Hit(doc, 1.0)
-            paths["事实"] = tuple(sorted(hits.values(), key=lambda h: -h.score)[:32])
+            route = (
+                "群聊"
+                if query.group_only and query.mention and not query.words
+                else "事实"
+            )
+            paths[route] = tuple(sorted(hits.values(), key=lambda h: -h.score)[:32])
     if query.words and (query.personal or query.complex or "relation" in query.kinds):
         names = dict.fromkeys(query.words)
         for segment in re.findall(r"[\u3400-\u9fff]{3,}", normalize(query.text)[:160]):

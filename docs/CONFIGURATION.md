@@ -139,6 +139,8 @@ YunJian recall source=chat hits=1 injected_est_tokens=85
 
 - `instant` 是即时 LLM，`automatic` 是窗口提取，`manual` 是明确记住或人工修订，`dashboard` 是管理页保存、合并或导入。`applied` 包含新增、修订和去重合并。仅入队、无合适事实、事务回滚均不记成功写入
 - `hits` 是最终入选数。只有聊天自动召回（`chat`）显示 `injected_est_tokens`，按实际追加到请求的临时文本保守估算。命令（`command`）与工具（`tool`）单独标记。降级显示 `degraded=true`。召回实验室不产生日常召回日志。
+- `scope=group` 表示按群聊筛选。未命中时可按 `reason` [排查原因](TROUBLESHOOTING.md#召回为零)，日志不包含群号、群名或查询内容
+
 ### 查看模型调用
 
 把 AstrBot 中云笺插件的日志级别设为 **DEBUG**，保持记忆日志为标准或详细。在 **数据与日志 → 日志** 勾选 DEBUG，然后筛选 `YunJian`。AstrBot 4.30.5 把 DEBUG 缩写为 `DBUG`。只调整插件级别时，终端和日志文件还受全局级别限制。日志不会补录启用前的活动。

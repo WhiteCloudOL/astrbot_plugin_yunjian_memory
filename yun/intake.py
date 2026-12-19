@@ -371,6 +371,8 @@ class Arrival:
             return False
         if self.platform == "aiocqhttp":
             memory.qq.observe(access.identity, self.sender_label, self.group_label)
+            if self.group or "群" in self.text:
+                memory.qq.warm(access.identity.adapter_id, access.identity.bot_id)
         link = await self.web.bind(memory.context) if self.web else None
         if (body := explicit_body(self.text)) is not None and collectible(self.text):
             await memory.note(

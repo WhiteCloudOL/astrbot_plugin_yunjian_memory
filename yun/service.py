@@ -61,7 +61,9 @@ class Memory:
         self.provider = Providers(self.context, self.db, self.config)
         self.activity = self.provider.activity
         self.backups = Backups(self.db, self.config)
-        self.engine = RecallEngine(self.db, self.provider, self.config, self.ledger)
+        self.engine = RecallEngine(
+            self.db, self.provider, self.config, self.ledger, groups=self.qq.group_names
+        )
         self.scheduler = Scheduler(
             self.db,
             self.provider,
@@ -87,11 +89,24 @@ class Memory:
                 await self.db.open(extract_retries=self.config["extract_retries"])
                 await self.ledger.load()
                 await self._load_personas()
+                accounts = await self.db.read(
+                    lambda c: [
+                        tuple(row)
+                        for row in c.execute(
+                            "SELECT DISTINCT adapter_id,bot_id FROM ("
+                            "SELECT platform_id,adapter_id,bot_id,group_id FROM memories ORDER BY id DESC LIMIT 128) "
+                            "WHERE platform_id='aiocqhttp' AND group_id<>'' "
+                            "LIMIT 2"
+                        )
+                    ]
+                )
             except BaseException:
                 await self.db.close()
                 raise
             self.ready = True
             await self.scheduler.start()
+            for adapter, bot in accounts:
+                self.qq.warm(adapter, bot)
             logger.info("YunJian storage ready (FTS5=%s)", self.db.fts)
             self.activity.debug(
                 "activity ready auto_capture=%s batch_messages=%d batch_chars=%d idle_s=%d model_timeout_s=%d",
@@ -190,6 +205,7 @@ class Memory:
         self.ready = False
         self.invalidate()
         self.provider.closed = True
+        await self.qq.stop()
         await self.scheduler.stop()
         await self.engine.stop()
 
@@ -619,6 +635,8 @@ class Memory:
         deadline: float | None = None,
         speaker: bool = False,
         other_sessions: bool = False,
+        group_id: str = "",
+        question: str = "",
         start: float | None = None,
         end: float | None = None,
         excluded: tuple[int, ...] = (),
@@ -626,6 +644,10 @@ class Memory:
         """Search once and record only confirmed active recall as reinforcement."""
         if not access.valid:
             return {}
+        if access.identity.platform_id == "aiocqhttp" and (
+            "群" in text or "群" in question
+        ):
+            self.qq.warm(access.identity.adapter_id, access.identity.bot_id)
         if deadline is None and not active_recall:
             deadline = time.perf_counter() + self.config["chat_recall_ms"] / 1000
         key = active_model.set(provider)
@@ -640,6 +662,8 @@ class Memory:
                 deadline=deadline,
                 speaker=speaker,
                 other_sessions=other_sessions,
+                group_id=group_id,
+                question=question,
                 excluded=excluded,
                 start=start,
                 end=end,

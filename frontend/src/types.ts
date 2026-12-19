@@ -310,6 +310,8 @@ export interface Candidate {
 }
 export interface LabResult {
   intent: string
+  group_filter?: boolean
+  miss_reason?: string
   query: string
   keywords: string[]
   paths: Record<string, { id: number; text: string; score: number }[]>

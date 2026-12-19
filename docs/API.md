@@ -58,6 +58,10 @@ if plugin and plugin.activated and plugin.star_cls:
 
 ## 人物、图谱与实验
 
+`lab` 可额外返回 `group_filter: true` 表示已限定来源群聊。未命中时可返回 `miss_reason`，取值与[召回日志](TROUBLESHOOTING.md#召回为零)一致。实验使用输入身份的实际读取权限
+
+聊天工具 `yunjian_search_memory` 的可选参数 `group_id` 只缩小可读来源，不使用插件间查询权限。可与 `current_speaker`、`other_sessions`、`start`、`end`、`exclude_seen` 同时使用。按群回顾时 `query` 可留空，有话题时只填写内容关键词
+
 - `people` {q?,page?,size?,persona_id?} → {items:Person[],total}。Person = Identity + {name,aliases:string[],count,last_at,familiarity,binding:string}。binding 为管理员指定的跨平台同人标识，默认空。
 - `person` {identity:Identity} → {person:Person,memories:Memory[],relations:[{name,kind,relation,memory_id}],history:[{day,count}]}。
 - `profile` {identity:Identity,name,aliases:string[],binding,confirm:true} → {person:Person}，绑定变更影响权限。

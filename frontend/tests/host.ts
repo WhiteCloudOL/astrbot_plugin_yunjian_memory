@@ -371,6 +371,8 @@ export class Sandbox {
       case 'lab': {
         const { identity, text, mode, budget } = request.body
         const result = labResult(identity, text, mode, budget)
+        if (text.includes('未确定群') && result.selected.length === 0)
+          result.miss_reason = 'group_unresolved'
         if (this.offline) result.degraded.push('向量模型不可用。')
         return result
       }

@@ -40,6 +40,7 @@ _WEIGHT = {
     "全文": 1.0,
     "语义": 0.94,
     "事实": 1.08,
+    "群聊": 1.08,
     "实体": 1.12,
     "时间": 0.96,
     "约定": 1.13,
@@ -145,7 +146,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     if (
         row["kind"] == "summary"
         and row["subject"] == "self"
-        and not (q.historical or q.complex or q.raw)
+        and not (q.historical or q.complex or q.raw or q.mention)
     ):
         return "当前状态优先使用原子事实"
     specific = q.specific.intersection(c.matches)
@@ -454,7 +455,9 @@ def conflicts(candidates: Sequence[Candidate]) -> set[int]:
 def _line(c: Candidate, q: Query, room: int) -> str:
     row = c.row
     tags: list[str] = []
-    if c.other_session:
+    if q.group_id:
+        tags.append("所问群聊")
+    elif c.other_session:
         tags.append("其他群聊" if row["group_id"] else "其他私聊")
     if c.other_speaker:
         tags.append("其他用户·" + row["owner_id"][:6])
@@ -462,20 +465,24 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         q.historical
         or q.start is not None
         or q.end is not None
+        or q.group_id
         or row["kind"]
         in {"episode", "emotion", "important", "plan", "working", "status", "summary"}
     ):
         moment = local_time(row["event_at"], q.zone)
         spoken = local_time(row["valid_from"], q.zone)
-        tags.append(
-            moment.strftime(
-                "%Y-%m-%d %H:%M"
-                if (moment.hour or moment.minute)
-                and row["event_at"] != row["valid_from"]
-                else "%Y-%m-%d"
+        if q.group_id and q.mention:
+            tags.append(spoken.strftime("发言于%Y-%m-%d %H:%M"))
+        else:
+            tags.append(
+                moment.strftime(
+                    "%Y-%m-%d %H:%M"
+                    if (moment.hour or moment.minute)
+                    and row["event_at"] != row["valid_from"]
+                    else "%Y-%m-%d"
+                )
             )
-        )
-        if moment.date() != spoken.date():
+        if not (q.group_id and q.mention) and moment.date() != spoken.date():
             tags.append(spoken.strftime("发言于%Y-%m-%d"))
     if row["state"] in _PAST:
         tags.append("已替代" if row["state"] == "superseded" else "已失效")
@@ -509,6 +516,8 @@ def _line(c: Candidate, q: Query, room: int) -> str:
             if row["attribute"] == "episode.user_address"
             else "对方提到我的旧称，仅作历史参考"
             if row["attribute"] == "episode.address"
+            else "当前用户参与，按署名区分发言"
+            if row.get("_participant") and row["kind"] == "summary"
             else "对方提到的经过"
             if row["kind"] == "summary"
             else "用户提及的互动"

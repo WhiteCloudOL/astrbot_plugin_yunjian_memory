@@ -29,6 +29,7 @@ async def tool(
     end: str = "",
     exclude_seen: bool = False,
     other_sessions: bool = False,
+    group_id: str = "",
 ) -> str | None:
     """Serialize tools across all steps of one run and charge elapsed time on failure.
 
@@ -43,6 +44,7 @@ async def tool(
         end: Exclusive event time as an ISO date or timestamp.
         exclude_seen: Exclude previous results and injected records from this event.
         other_sessions: Restrict search to other authorized AstrBot sessions.
+        group_id: Only include this group within the existing read grant.
 
     Returns:
         A bounded result or None when the action or its evidence is unavailable.
@@ -91,6 +93,7 @@ async def tool(
                         end,
                         exclude_seen,
                         other_sessions,
+                        group_id,
                     )
             finally:
                 turn.elapsed += time.perf_counter() - began
@@ -115,13 +118,21 @@ async def _invoke(
     end: str,
     exclude_seen: bool,
     other_sessions: bool,
+    group_id: str,
 ) -> str | None:
     config = memory.config
+    if type(group_id) is int and 0 < group_id < 10**20:
+        group_id = str(group_id)
     if (
         not isinstance(argument, str)
         or type(current_speaker) is not bool
         or type(exclude_seen) is not bool
         or type(other_sessions) is not bool
+        or not isinstance(group_id, str)
+        or len(group_id) > 256
+        or group_id != group_id.strip()
+        or group_id in {"*", "%", "?"}
+        or not group_id.isprintable()
         or not all(isinstance(t, str) and len(t) <= 40 for t in (start, end))
     ):
         return None
@@ -135,6 +146,7 @@ async def _invoke(
         str(reference),
         current_speaker,
         other_sessions,
+        group_id,
         start,
         end,
         excluded,
@@ -154,7 +166,7 @@ async def _invoke(
     result = ""
     exposed: dict[int, int] = {}
     seen: set[int] = set()
-    if action == "search" and (value or current_speaker or other_sessions):
+    if action == "search" and (value or current_speaker or other_sessions or group_id):
         dates = [datetime.fromisoformat(v) if v else None for v in (start, end)]
         since, before = (
             v.replace(tzinfo=v.tzinfo or calendar_zone(access.zone)).timestamp()
@@ -169,12 +181,14 @@ async def _invoke(
             value[:400],
             explicit=True,
             provider=turn.provider,
-            recent=memory.recent.get(who.thread, ()) if value else (),
+            recent=memory.recent.get(who.thread, ()),
             budget=remaining,
             tool=True,
             deadline=deadline,
             speaker=current_speaker,
             other_sessions=other_sessions,
+            group_id=group_id,
+            question=literal,
             start=since,
             end=before,
             excluded=excluded,
@@ -193,6 +207,8 @@ async def _invoke(
                 if references:
                     exposed[row["id"]] = row["revision"]
         result = "\n".join(lines) if len(lines) > 1 else "暂无可靠记忆"
+        if matched.get("miss_reason") == "group_unresolved":
+            result = "无法唯一确定来源群，请核实群号后用 group_id 查询"
     elif (
         action == "remember"
         and value

@@ -99,6 +99,49 @@ async def test_scoped_names_singleflight_and_failed_lookups_do_not_rewrite_ids(d
     assert await qq.display(db, ADMIN, [QQ]) == [{"user": "改名后", "group": "春天"}]
 
 
+async def test_group_directory_is_bounded_out_of_band_and_bot_scoped():
+    requested, resume, returned = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def request(action, **params):
+        calls.append((action, params))
+        requested.set()
+        await resume.wait()
+        returned.set()
+        return [
+            {"group_id": int(QQ.group_id), "group_name": "旧名"},
+            {"group_id": 987654, "group_name": "美术馆"},
+            {"self_id": 999999, "group_id": 222222, "group_name": "其他账号"},
+        ]
+
+    platform = SimpleNamespace(
+        meta=lambda: SimpleNamespace(id=QQ.adapter_id, name="aiocqhttp"),
+        get_client=lambda: SimpleNamespace(call_action=request),
+    )
+    qq = QQDirectory(SimpleNamespace(get_platform_inst=lambda _: platform))
+    for _ in range(50):
+        qq.warm(QQ.adapter_id, QQ.bot_id)
+    await asyncio.wait_for(requested.wait(), 2)
+    assert not qq.group_names(QQ)
+    qq.observe(QQ, "", "天文社")
+    resume.set()
+    await asyncio.wait_for(returned.wait(), 2)
+    assert qq.group_names(QQ) == {QQ.group_id: "天文社", "987654": "美术馆"}
+    assert not qq.group_names(replace(QQ, bot_id="12345678@default"))
+    assert not qq.group_names(replace(QQ, adapter_id="another"))
+    await asyncio.sleep(0)
+    qq.warm(QQ.adapter_id, QQ.bot_id)
+    await asyncio.sleep(0)
+    assert calls == [("get_group_list", {"self_id": 87654321})]
+    qq.clear()
+    requested.clear()
+    resume.clear()
+    qq.warm(QQ.adapter_id, QQ.bot_id)
+    await asyncio.wait_for(requested.wait(), 2)
+    await qq.stop()
+    assert not qq.group_names(QQ)
+
+
 async def test_cleanup_options_cover_pending_rows_and_profiles_with_keyset_filters(db):
     def seed(conn):
         for i in range(65):

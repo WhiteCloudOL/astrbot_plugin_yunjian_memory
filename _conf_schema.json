@@ -683,7 +683,7 @@
       "prompt_search": {
         "description": "主动回忆工具",
         "type": "text",
-        "default": "按话题或日期找记忆。只查其他群聊或私聊用 other_sessions=true。只查当前发言者用 current_speaker=true，可留空主题。续查用 exclude_seen=true",
+        "default": "按话题或日期查记忆。问本人在某群说了什么，用 current_speaker=true 和已知的 group_id，query 留空。有具体话题时只填话题。只查其他会话用 other_sessions=true，续查用 exclude_seen=true",
         "hint": "让聊天模型判断何时查找记忆。仅在主动回忆工具可用时发送",
         "_max_chars": 360
       },

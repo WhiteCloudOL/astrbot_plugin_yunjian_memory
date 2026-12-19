@@ -33,6 +33,12 @@ _RECAP = re.compile(
     r"(?:我们|咱们|我俩|我|你)?(?:都|一起)?(?:聊|谈|说|讲|讨论)(?:过|了|的|到|些){0,3}"
     r"(?:什么|啥|哪些)(?:事|话题|内容)?(?:来着|吗|呢|呀|啊)?"
 )
+_OPEN_RECAP = re.compile(
+    r"(?:请问|你知道|知道|你还记得|还记得|记得|帮我查查|看看)?"
+    r"(?:我(?:自己)?|我们|大家|咱们|上次|最近|刚才|之前|都|又|曾经|在|群(?:聊)?(?:里|内|中)){0,7}"
+    r"(?:说|聊|发|讲|提|讨论|发生|做|干)(?:过|了|些|的|点){0,4}"
+    r"(?:什么|啥|哪些)(?:话题|事|消息|内容)?(?:来着|吗|嘛|呢|呀|啊){0,3}"
+)
 _REPLY = re.compile(
     r"(?:你(?:自己)?(?:上次|上回|之前|以前|刚才|当时|曾经|最近|那天|又|是|怎么|都|还|跟我|对我|给我){0,4}"
     r"(?:说过|说了|说的|说啥|说什么|回答|回复|回我|答应|承诺|告诉过|建议过|讲过|讲了)"
@@ -296,12 +302,23 @@ class Query:
     omit_echo: bool = False
     named_subject: str = ""
     first_person: bool = False
+    group_id: str = ""
+    group_only: bool = False
 
     def where(self, access: Access, now: float) -> tuple[str, list]:
         """Produce one parameterized visibility filter shared by all retrieval paths."""
         grant, args = access.sql()
         clauses = [grant, "m.valid_from<=?", "m.state<>'deleted'"]
         args.append(now)
+        if self.group_id:
+            # A source filter only intersects the normal grant, including the
+            # requester list. Never use the privileged plugin lookup for tools.
+            clauses.append(
+                "m.group_id<>'' AND m.group_id=? AND m.platform_id=? AND m.adapter_id=? AND m.bot_id=?"
+            )
+            args.extend((self.group_id, *access.identity.principal[:3]))
+        elif self.group_only:
+            clauses.append("m.group_id<>''")
         if self.other_sessions:
             who = access.identity
             if not who.source_session_id:
@@ -421,6 +438,8 @@ def analyze(
     end: float | None,
     speaker: bool = False,
     other_sessions: bool = False,
+    group_id: str = "",
+    user_question: str = "",
     excluded: tuple[int, ...] = (),
     summaries_only: bool = False,
     omit_echo: bool = False,
@@ -438,6 +457,8 @@ def analyze(
         end: Optional exclusive event timestamp.
         speaker: Require the current authenticated account, including for shared grants.
         other_sessions: Exclude the active AstrBot UMO from authorized sources.
+        group_id: Additional exact group filter, independent of topic keywords.
+        user_question: Source-stripped user question when the tool provided a topic.
         excluded: Previously displayed IDs in this event only.
         summaries_only: Use event time for explicit tool date bounds.
         zone: AstrBot timezone for this request.
@@ -476,11 +497,19 @@ def analyze(
             )
         )
     )
-    browse = myself or ((speaker or other_sessions) and not original)
+    browse = myself or ((speaker or other_sessions or bool(group_id)) and not original)
     if browse:
         explicit = True
         skip = False
     short = _CALENDAR.sub("", compact)
+    open_recap = bool(_OPEN_RECAP.fullmatch(short)) and (
+        bool(group_id)
+        or bool(_PERSONAL.search(compact))
+        or "群" in short
+        or short != compact
+    )
+    if open_recap:
+        explicit = True
     follow = bool(
         _FOLLOW.fullmatch(compact)
         or (
@@ -490,7 +519,7 @@ def analyze(
         )
     )
     recap = bool(_RECAP.fullmatch(compact))
-    broad = not recap and compact in {"我说过什么", "之前说了什么"}
+    broad = not (recap or open_recap) and compact in {"我说过什么", "之前说了什么"}
     enhanced = original
     if follow or broad:
         for previous in reversed(recent[-4:]):
@@ -564,13 +593,14 @@ def analyze(
     third_party = bool(_THIRD.search(value))
     named_subject = ""
     # A request such as "tell me about Lin" does not make the caller its subject.
-    question = _QUESTION_LEAD.sub("", normalize(original))
-    first_person = bool(
+    first_person = any(
         re.search(
             r"(?<![帮替给让向])我(?!们|想知道|想听|想了解|想问|问一下|记得|想看看|要查)"
             r"|\b(?:my|mine)\b",
-            question,
+            _QUESTION_LEAD.sub("", normalize(question)),
         )
+        for question in (original, user_question)
+        if question
     )
     if (
         not browse
@@ -730,6 +760,18 @@ def analyze(
             words, specific, anchors = (), frozenset(), ()
             if re.search(r"答应|承诺", compact):
                 topic = r"答应|承诺|约好|说好|我会|我来|我陪|我帮|我一定|我负责"
+    group_only = bool(group_id) or (open_recap and "群" in short)
+    if (open_recap or (group_id and not words)) and not (
+        kinds or anchors or topic or own_reply
+    ):
+        words, specific = (), frozenset()
+        intent, cap, mention = (
+            "群聊回顾" if group_only else "发言回顾",
+            max(680, cap),
+            True,
+        )
+        if first_person:
+            speaker = True
     if start is not None or end is not None:
         if summaries_only:
             mention = False
@@ -765,6 +807,8 @@ def analyze(
         mention=mention,
         speaker=speaker,
         other_sessions=other_sessions,
+        group_id=group_id,
+        group_only=group_only,
         own_reply=own_reply,
         zone=zone,
         excluded=excluded,

@@ -225,16 +225,18 @@ class YunJianMemory(Star):
         end: str = "",
         exclude_seen: bool = False,
         other_sessions: bool = False,
+        group_id: str = "",
     ) -> str | None:
         """按需检索授权记忆摘要。问“还记得我吗”可只选当前发言者，不猜姓名
 
         Args:
-            query(string): 简短主题，浏览当前发言者或其他会话时可留空
+            query(string): 只填话题，不拼入群号或发言者昵称。回顾发言时留空
             current_speaker(boolean): 仅查当前发言者本人
             start(string): 事件起点，含。ISO 日期或时间，可留空
             end(string): 事件终点，不含。ISO 日期或时间，可留空
             exclude_seen(boolean): 续查时排除本轮已看过的条目
             other_sessions(boolean): 仅查同人格下其他群聊或私聊共享的记忆，同一会话新开的对话仍属于当前会话
+            group_id(string): 已知的来源群号，仅缩小可读范围。问本人在某群说了什么时配合 current_speaker=true
         """
         return await self._call(
             event,
@@ -246,6 +248,7 @@ class YunJianMemory(Star):
             end,
             exclude_seen,
             other_sessions,
+            group_id,
         )
 
     @filter.llm_tool(name="yunjian_remember_memory")
