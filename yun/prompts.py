@@ -76,13 +76,13 @@ def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> st
         "n 是消息编号，date 是发言时间。保留原有时间词，多日期时 time 填主要行动的时间词，不必复写消息元数据",
         "passages 为同条消息的段落，可按段落 n 引用" if passages else "",
         "【固定约束】只输出 JSON。"
-        f"最多 {limit} 条，无内容返回空数组。evidence 填相关各方的消息编号 n，无法定位可留空。importance 重要性、confidence 可信度取 0–1，采信阈值 {minimum:g}",
+        f"events 和 facts 合计最多 {limit} 条，按回忆价值排序，同一件事只写一次，无内容返回空数组。evidence 填各方消息编号 n，无法定位可留空。importance、confidence 取 0–1，采信阈值 {minimum:g}",
         "events 每件事写一个约 40 字的 scene，合并相关发言和后续打算，个人计划可加 plan_status。keywords 可列消息中出现但摘要略去的项目、工具或地点短名，最多 3 个。facts 仅写独立事实，每项都要有 kind、note、evidence"
         if grouping
         else "facts 中用 note 写内容，kind 标类型。单条可用 episode 经历、working 进度、status 状态、emotion 感受",
         "我的回复只写自身实际做过或答应的事"
         if solo_reply
-        else "本人偏好和资料填 kind、attribute、value，如 preference / preference.drink / 茶，profile / profile.city / 杭州。否定填 polarity=-1。计划 plan 填 plan_status=pending/completed/cancelled，明确完成才用 completed",
+        else "本人偏好和资料填 kind、attribute、value，如 preference / preference.drink / 茶，profile / profile.city / 杭州。否定填 polarity=-1。其他事实用 fact。计划用 plan，只加 plan_status=pending/completed/cancelled，明确完成才用 completed",
         "转述他人用 episode，about=third_party，target 填消息里的当事人称呼，note 写清其情况"
         if not solo_reply
         else "",

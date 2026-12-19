@@ -69,7 +69,7 @@ const statuses: Record<string, string> = {
   filtered: '准入过滤',
   provider_wait: '等待模型就绪或限流解除',
   unselected: '模型未选中',
-  unverified: '内容未通过核验',
+  unverified: '有候选被核验跳过的窗口',
   low_score: '低于模型采信分',
   revoked: '来源已撤销',
   full: '队列或容量已满',

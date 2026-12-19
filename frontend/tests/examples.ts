@@ -166,6 +166,8 @@ export const jobs: Job[] = [
     merged: 1,
     revised: 0,
     invalid: 1,
+    review_counts: { time: 1 },
+    covered: 2,
     filtered: 1,
     summaries: 1,
     first_at: now - 700,
@@ -269,9 +271,7 @@ export function demoSettings(): Settings {
       balanced,
       light: {
         ...balanced,
-        mode: 'keyword',
         extract_detail: '精简',
-        chat_recall_ms: 800,
         batch_messages: 100,
         extract_limit: 6,
         batch_chars: 8000,

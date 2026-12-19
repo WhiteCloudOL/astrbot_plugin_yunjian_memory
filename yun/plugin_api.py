@@ -145,7 +145,7 @@ def _refs(refs: Sequence[Mapping[str, Any]]) -> list[tuple[str, int, int]]:
 
 
 class PluginAPI:
-    """Calls must present the active, administrator-approved Star instance."""
+    """Bind plugin calls to the actual Star instance in the host registry."""
 
     memory: Memory
     intake: Intake
@@ -187,29 +187,36 @@ class PluginAPI:
 
     def _partner(self, caller: Any) -> _Partner:
         mem = self.memory
+        allowed = mem.config["trusted_plugins"]
+        if (
+            not mem.ready
+            or not mem.config["plugin_api_enabled"]
+            or caller is None
+            or caller is self
+        ):
+            raise PermissionError("调用插件未获授权或已重载")
+        active = {
+            star.name: star.star_cls
+            for star in mem.context.get_all_stars()
+            if star.name and star.activated and star.star_cls is not None
+        }
         for name, peer in list(self._partners.items()):
             if (
                 peer.generation != mem.integration_generation
-                or name not in mem.config["trusted_plugins"]
+                or active.get(name) is not peer.instance
+                or (allowed and name not in allowed)
             ):
                 del self._partners[name]
-        if mem.ready and caller is not None and caller is not self:
-            registered = mem.context.get_registered_star(PLUGIN)
-            if registered and registered.activated and registered.star_cls is self:
-                for name in mem.config["trusted_plugins"]:
-                    meta = mem.context.get_registered_star(name)
-                    if not (meta and meta.activated and meta.star_cls is caller):
-                        continue
-                    state = self._partners.get(name)
-                    if (
-                        state is None
-                        or state.instance is not caller
-                        or state.generation != mem.integration_generation
-                    ):
-                        state = _Partner(name, caller, mem.integration_generation)
-                        self._partners[name] = state
-                    state.prune()
-                    return state
+        if active.get(PLUGIN) is self:
+            for name, instance in active.items():
+                if instance is not caller or (allowed and name not in allowed):
+                    continue
+                state = self._partners.get(name)
+                if state is None:
+                    state = _Partner(name, caller, mem.integration_generation)
+                    self._partners[name] = state
+                state.prune()
+                return state
         raise PermissionError("调用插件未获授权或已重载")
 
     def _still_live(self, peer: _Partner, umo: str) -> None:
@@ -322,7 +329,7 @@ class PluginAPI:
 
         Args:
             event: Current host event, never a caller-supplied identity.
-            caller: Active, explicitly trusted Star instance.
+            caller: Active Star instance allowed by the integration policy.
             source: At least one exact source ID, combined by intersection.
             filters: Restrictions and optional participation or target-time fields.
             cursor: Opaque continuation from an identical query.
@@ -754,7 +761,7 @@ class PluginAPI:
 
         Args:
             handle: Opaque, revocable capability returned after consent.
-            caller: Same trusted plugin instance.
+            caller: Same active plugin instance.
             phase: generate first, then send immediately before delivery.
             job_id: Stable integration job identifier, shared across retries.
 

@@ -153,6 +153,11 @@ CREATE INDEX evidence_persona ON evidence(persona_id, processed);
 
 def install_windows(conn: sqlite3.Connection) -> None:
     """Keep transient speaker hints separate from durable, ID-only dependencies."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS job_review("
+        "job_id INTEGER NOT NULL REFERENCES job_reports(job_id) ON DELETE CASCADE,"
+        "reason TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(job_id,reason)) WITHOUT ROWID"
+    )
     if "subject_name" not in {
         r[1] for r in conn.execute("PRAGMA table_info(memories)")
     }:

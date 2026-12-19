@@ -443,7 +443,7 @@ class Intake:
         # during dispatch. Keep a receipt, never retain the event or its text.
         if (
             mem.ready
-            and mem.config["trusted_plugins"]
+            and mem.config["plugin_api_enabled"]
             and getattr(mem.context, "platform_manager", None) is not None
             and not event.get_group_id()
         ):

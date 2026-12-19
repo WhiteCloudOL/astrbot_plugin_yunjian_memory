@@ -791,10 +791,12 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   const review = button(f, '检查并保存')
   await expect(choose('均衡')).toHaveAttribute('aria-pressed', 'true')
   await expect(review).toBeDisabled()
+  await expect(choose('轻量')).toContainText('本地 + 语义')
   await choose('轻量').click()
   await expect(choose('轻量')).toHaveAttribute('aria-pressed', 'true')
   await review.click()
   await expect(f.locator('dialog')).toContainText('1024')
+  await expect(f.locator('dialog .diff').filter({ hasText: '检索策略' })).toHaveCount(0)
   await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多消息数' })).toContainText('100')
   await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多写入记忆数' })).toContainText('6')
   await button(f, '返回编辑').click()
@@ -949,7 +951,7 @@ test('capture scope and instant writes can be tuned independently with exact ses
   })
 })
 
-test('plugin trust starts empty and the administrator approves the exact registered name', async ({
+test('plugin calls default to all active plugins and can be restricted by registered name', async ({
   host,
 }) => {
   const f = await host.open()
@@ -957,13 +959,18 @@ test('plugin trust starts empty and the administrator approves the exact registe
   await f.getByLabel('查找设置').fill('trusted_plugins')
   const field = f.locator('[data-setting=trusted_plugins]')
   await expect(field.locator('textarea')).toHaveValue('')
+  await expect(field).toContainText('留空允许全部已启用插件')
   await pick(f.getByLabel('选择受信任插件'), 'astrbot_plugin_fixture')
   await field.getByRole('button', { name: '加入' }).click()
   await expect(field.locator('textarea')).toHaveValue('astrbot_plugin_fixture')
   await button(f, '检查并保存').click()
+  await expect(f.locator('dialog')).toContainText('仅允许白名单中的 1 个插件')
   await expect(f.locator('dialog')).toContainText('跳过共享查询名单')
   await button(f, '确认保存').click()
   await expect.poll(() => host.settings.values.trusted_plugins).toEqual(['astrbot_plugin_fixture'])
+  await field.locator('textarea').fill('')
+  await button(f, '检查并保存').click()
+  await expect(f.locator('dialog')).toContainText('允许所有已启用插件调用联动接口')
 })
 
 test('retrieval mode applies immediately while ordinary records keep a neutral scope', async ({ host }) => {
@@ -1222,7 +1229,8 @@ test('delivered replies stay separate from personal facts and organizing shows a
   await expect(run).toContainText('超出每窗上限 1 项')
   await expect(run).toContainText('整理时段')
   await expect(run).toContainText('已处理 5/7 条')
-  await expect(run).toContainText('内容未通过核验 1 条')
+  await expect(run).toContainText('核验跳过 1 项候选（时间不符 1）')
+  await expect(run).toContainText('来源重叠 2 项')
   await expect(run).toContainText('新增 1 · 合并 1 · 其中摘要 1')
   await expect(f.locator('.job-list').first()).toContainText('模型未选中')
   await button(f, '整理待处理会话').click()

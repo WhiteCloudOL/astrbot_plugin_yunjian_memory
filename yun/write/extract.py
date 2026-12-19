@@ -12,7 +12,7 @@ from ..access import digest
 from ..config import DEFAULTS
 from ..prompts import extraction_prompt
 from ..topics import topic_links
-from .dates import local_time, resolve_timing, time_phrases
+from .dates import local_time, resolve_timing, source_time, time_phrases
 from .local import manual
 from .quality import clean, collectible, direct_statement, explicit_body, speaker_label
 from .synopsis import ACTOR, DoubtfulScene, UnboundCandidate, synopsis
@@ -221,6 +221,19 @@ def _candidate(item: dict[str, Any] | str) -> dict:
             "情绪": "emotion",
         }.get(name, name)
     if "note" in row or "reply" in row:
+        # A plan's text and status are the record. A generated subtype or
+        # compressed label must not become a persistent revision key.
+        attr = row.get("attribute", "")
+        if (
+            row.get("kind") == "plan"
+            and isinstance(row.get("note"), str)
+            and not {"quote", "part", "whole"}.intersection(row)
+            and isinstance(attr, str)
+            and (attr in ("", "plan") or attr.startswith("plan."))
+        ):
+            row.pop("attribute", None)
+            if isinstance(row.get("value"), str) and row["value"] not in row["note"]:
+                row.pop("value")
         for key in (
             "explanation",
             "reason",
@@ -233,8 +246,18 @@ def _candidate(item: dict[str, Any] | str) -> dict:
             "topic",
             "timestamp",
             "event_time",
+            "event_type",
+            "summary_type",
         ):
             row.pop(key, None)
+        # Some providers include empty single-fact fields on every row.
+        # No extra field can assign a role or authorize a structured edit.
+        if row.get("entities") == []:
+            row.pop("entities")
+        if row.get("polarity") == 1 and type(row.get("polarity")) is int:
+            row.pop("polarity")
+        if row.get("historical") is False:
+            row.pop("historical")
     if "part" in row:
         row["part"] = _ordinal(row["part"])
     if set(row) - (
@@ -417,8 +440,10 @@ def _decode(raw: str) -> dict[str, Any]:
 
 
 def _ordinal(value: Any) -> Any:
-    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,2}", value.strip()):
-        return int(value)
+    if isinstance(value, str) and (
+        index := re.fullmatch(r"#?([1-9][0-9]{0,2})", value.strip())
+    ):
+        return int(index[1])
     return value
 
 
@@ -537,7 +562,10 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
         or len(when) > 40
         or when not in text
     ):
-        raise UnboundCandidate("Unverified fact fields")
+        raise UnboundCandidate(
+            "Unverified fact fields",
+            "time" if not isinstance(when, str) or when not in text else "content",
+        )
     about = item.get("about", "self")
     if about not in ("self", "third_party", "interaction"):
         raise UnboundCandidate("Unknown attribution")
@@ -559,6 +587,15 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
     if subject in {"reported", "assistant"} and (attribute or value or status):
         raise UnboundCandidate("Invalid source attribution")
     if kind in _SLOTS:
+        untyped = (
+            kind == "preference"
+            and attribute.startswith("preference.")
+            and attribute not in _SLOTS[kind]
+            and not {"quote", "part", "whole"}.intersection(item)
+            and isinstance(item.get("note"), str)
+            and value.strip()
+            and value in item["note"]
+        )
         if (
             kind == "preference"
             and attribute not in _SLOTS[kind]
@@ -576,14 +613,19 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
                 text,
             )
         ):
-            raise UnboundCandidate("Unverified personal attribution")
+            raise UnboundCandidate("Unverified personal attribution", "identity")
+        if untyped:
+            # A nonstandard slot can still describe a genuine fact. It must
+            # never overwrite a preference or infer a like from a restriction.
+            kind, attribute, value = "fact", "", ""
+            polarity = 1
     elif kind == "plan":
         if (
             attribute not in {"", "plan"}
             or ("value" in item and not value.strip())
             or status not in {"pending", "completed", "cancelled", "unknown"}
         ):
-            raise UnboundCandidate("Invalid plan status")
+            raise UnboundCandidate("Invalid plan status", "state")
         attribute = "plan"
     elif kind == "relation":
         if attribute:
@@ -598,7 +640,7 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
     elif attribute or value:
         raise UnboundCandidate("Unrecognized fact attribute")
     if kind != "plan" and status:
-        raise UnboundCandidate("Unexpected plan status")
+        raise UnboundCandidate("Unexpected plan status", "state")
 
     entities = item.get("entities", [])
     if not isinstance(entities, list) or len(entities) > 8:
@@ -777,6 +819,51 @@ def _window_note(item: dict, evidence: dict[int, Message], config: Settings) -> 
     )
 
 
+def _interaction(item: dict, parts: list[Message]) -> dict:
+    """Keep the account of a discussion without assigning a shared profile or task."""
+    note = item.get("note")
+    if (
+        not isinstance(note, str)
+        or {"part", "quote", "whole", "historical", "entities"}.intersection(item)
+        or any(not m.identity or m.role not in ("user", "assistant") for m in parts)
+    ):
+        return item
+    named = [m for m in parts if m.role == "user" and f"@{{{m.sender_id}}}" in note]
+    if not named:
+        return item
+    if target := item.get("target"):
+        if target not in {f"@{{{m.sender_id}}}" for m in named}:
+            return item
+        # A bound participant marker is not the display name of a third party.
+        item.pop("target")
+        item["about"] = "interaction"
+    kind = item.get("kind")
+    if kind in _SLOTS:
+        value = item.get("value")
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or value not in note
+            or not any(value in m.text and direct_statement(m.text) for m in named)
+            or not str(item.get("attribute", "")).startswith(kind + ".")
+        ):
+            return item
+    elif kind == "plan":
+        if (
+            len({m.sender_id for m in parts}) < 2
+            or item.get("plan_status")
+            not in ("pending", "completed", "cancelled", "unknown")
+            or item.get("attribute") not in (None, "plan")
+        ):
+            return item
+    elif kind != "fact":
+        return item
+    for key in ("value", "attribute", "plan_status", "polarity"):
+        item.pop(key, None)
+    item["kind"] = "summary"
+    return item
+
+
 def _parse(
     raw: str, evidence: dict[int, Message], config: Settings, stats: ExtractionStats
 ) -> list[Draft]:
@@ -809,6 +896,7 @@ def _parse(
     doubtful = 0
     invalid: set[int] = set()
     omitted_ids: set[int] = set()
+    unsupported: set[int] = set()
     occupied = set(skip)
     reserved: set[tuple[int, int]] = set()
     selected: list[tuple[int, int, int, Draft]] = []
@@ -818,7 +906,7 @@ def _parse(
     topics: dict[int, object] = {}
     for rank, item in enumerate(facts):
         if item is None:
-            stats.summary_rejected = True
+            stats.reject(rank, "format")
             continue
         if "keywords" in item:
             topics[rank] = item.pop("keywords")
@@ -826,6 +914,23 @@ def _parse(
         kind = item.get("kind")
         refs = n if isinstance(n, list) else [n]
         scene = rank < data["event_count"]
+        if (
+            len(refs) > 1
+            and references(refs, len(evidence))
+            and config.get("auto_summary", True)
+        ):
+            item = _interaction(item, [evidence[r] for r in refs])
+            kind = item.get("kind")
+        if (
+            kind == "plan"
+            and isinstance(item.get("note"), str)
+            and isinstance(value := item.get("value"), str)
+            and not {"quote", "part", "whole"}.intersection(item)
+            and references(refs, len(evidence))
+            and refs
+            and not any(value in evidence[r].text for r in refs)
+        ):
+            item.pop("value")
         if (
             scene
             and kind in (_EXPERIENCES | {"plan", "fact"})
@@ -852,7 +957,7 @@ def _parse(
                 )
                 or (role is not None and role not in [m.role for m in bound])
             ):
-                stats.summary_rejected = True
+                stats.reject(rank, "identity")
                 continue
             item.pop("date", None)
             item.pop("weekday", None)
@@ -863,10 +968,15 @@ def _parse(
                 and isinstance(when, str)
                 and not any(when in m.text for m in bound)
             ):
-                if re.fullmatch(
+                equivalent = source_time(
+                    when.strip(), bound, pending=item.get("plan_status") == "pending"
+                )
+                if any(equivalent in m.text for m in bound):
+                    item["time"] = equivalent
+                elif re.fullmatch(
                     r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?(?:[T ]\d{1,2}:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?|\d{1,2}:\d\d(?::\d\d)?",
                     when.strip(),
-                ):
+                ) or (scene and not time_phrases(when)):
                     item.pop("time")
         if scene and (
             kind not in {"episode", "summary"}
@@ -883,7 +993,7 @@ def _parse(
                 "plan_status",
             }
         ):
-            stats.summary_rejected = True
+            stats.reject(rank, "format")
             continue
         if not refs or (
             len(refs) <= 128
@@ -895,7 +1005,7 @@ def _parse(
                 raise ValueError("Window explicitly skipped")
             if any(ref in skip for ref in refs):
                 if len(facts) > 1:
-                    stats.summary_rejected = True
+                    stats.reject(rank, "source")
                     continue
                 raise ValueError("Rejected source")
             unlinked.append((rank, item))
@@ -940,7 +1050,7 @@ def _parse(
             if "reply" in item:
                 if item.get("note") and item["note"] != item["reply"]:
                     if len(facts) > 1:
-                        stats.summary_rejected = True
+                        stats.reject(rank, "identity")
                         continue
                     raise ValueError("Conflicting reply fields")
                 item["note"] = item.pop("reply")
@@ -971,27 +1081,19 @@ def _parse(
                 fields.update(("attribute", "value"))
             if set(item) - (_FACT_FIELDS | {"reply"}):
                 raise ValueError("Invalid moment schema")
-            # Some providers include empty single-fact fields on every item.
-            # No extra field can assign a role or authorize a structured edit.
-            if item.get("entities") == []:
-                item.pop("entities")
-            if item.get("polarity") == 1 and type(item.get("polarity")) is int:
-                item.pop("polarity")
-            if item.get("historical") is False:
-                item.pop("historical")
             if not config.get("auto_summary", True) or set(item) - fields:
-                stats.summary_rejected = True
+                stats.reject(rank, "format")
                 continue
             groups.append((rank, item))
             continue
         if references(n, len(evidence)) and len(n) > 1 and set(item) <= _FACT_FIELDS:
             # Several IDs cannot confer a profile field, relationship or
             # commitment. Reject the item and keep unrelated valid topics.
-            stats.summary_rejected = True
+            stats.reject(rank, "source")
             continue
         if type(n) is not int or n not in evidence or n in skip:
             if len(facts) > 1:
-                stats.summary_rejected = True
+                stats.reject(rank, "source")
                 continue
             raise ValueError("Unknown or rejected source")
         if (
@@ -1001,7 +1103,7 @@ def _parse(
             or kind in {"core", "summary"}
         ):
             if len(facts) > 1:
-                stats.summary_rejected = True
+                stats.reject(rank, "format")
                 continue
             raise ValueError("Invalid fact schema")
         if _score(item.get("confidence")) < minimum:
@@ -1016,15 +1118,25 @@ def _parse(
             continue
         except UnboundCandidate:
             invalid.add(n)
+            stats.rejected[rank] = "source"
             continue
         try:
             draft = _proposal(evidence[n], item, evidence[n].text[a:b])
-        except DoubtfulScene:
+        except DoubtfulScene as exc:
+            stats.rejected[rank] = exc.reason
             doubtful += 1
             continue
         except ValueError as exc:
             if len(facts) == 1 and not isinstance(exc, UnboundCandidate):
                 raise
+            stats.rejected[rank] = (
+                exc.reason if isinstance(exc, UnboundCandidate) else "format"
+            )
+            # Keep independent candidates when a model supplies an invalid optional field.
+            # Explicit, conflicting excerpts still invalidate the span together.
+            if not {"quote", "part", "whole"}.intersection(item):
+                unsupported.add(n)
+                continue
             conflicts.add((n, a))
             draft = None
         used = spans.setdefault(n, [])
@@ -1032,7 +1144,10 @@ def _parse(
             if a < end and b > start:
                 conflicts.update(((n, a), (n, start)))
         used.append((a, b))
-        if draft is None or (n, a) in conflicts:
+        if draft is None:
+            continue
+        if (n, a) in conflicts:
+            stats.rejected[rank] = "overlap"
             continue
         selected.append((rank, n, a, draft))
         # A grouping may replace whole, non-structured observations only.
@@ -1050,16 +1165,22 @@ def _parse(
     # A single missing quotation can be omitted. Conflicting selectors for
     # the same clause must not leave only the first half of a correction.
     for n, unresolved in missing.items():
-        if spans.get(n) or n in invalid:
+        if spans.get(n) or n in invalid or n in unsupported:
             invalid.add(n)
+            for rank, _ in unresolved:
+                stats.rejected[rank] = "source"
         else:
             unlinked.extend(unresolved)
+    for rank, n, a, _draft in selected:
+        if n in invalid or (n, a) in conflicts:
+            stats.rejected[rank] = "source" if n in invalid else "overlap"
     selected = [
         s for s in selected if s[1] not in invalid and (s[1], s[2]) not in conflicts
     ]
-    occupied.update(n for _, n, a, _ in selected if (n, a) in reserved)
+    personal = {n for _, n, a, _ in selected if (n, a) in reserved}
+    occupied.update(personal)
     survivors = {s[1] for s in selected}
-    for n, _ in conflicts:
+    for n in unsupported | {ref for ref, _ in conflicts}:
         if n in survivors:
             omitted_ids.add(evidence[n].id)
         else:
@@ -1074,15 +1195,17 @@ def _parse(
         refs = item.get("evidence")
         scene = rank < data["event_count"]
         if not references(refs, len(evidence)) or len(refs) < (1 if scene else 2):
-            stats.summary_rejected = True
+            stats.reject(rank, "source")
             continue
-        if scene and occupied.intersection(refs) and not set(skip).intersection(refs):
-            # A more precise fact or a complete event already covers this input.
-            continue
-        if (not scene and invalid.intersection(refs)) or occupied.intersection(refs):
-            stats.summary_rejected = True
+        if set(skip).intersection(refs) or (not scene and invalid.intersection(refs)):
+            stats.reject(rank, "source")
             continue
         parts = [evidence[n] for n in sorted(refs)]
+        if overlap := occupied.intersection(refs):
+            # A single fact need not cover the other turns in a conversation.
+            if not (scene and overlap <= personal and len(overlap) < len(refs)):
+                stats.covered += 1
+                continue
         roles = {m.role for m in parts}
         confidence = _score(item.get("confidence"))
         importance = _score(item.get("importance"))
@@ -1090,14 +1213,20 @@ def _parse(
             stats.model_filtered += 1
             continue
         when = item.get("time", "")
+        if "image" in roles or item.get("about") not in (
+            None,
+            "third_party",
+            "interaction",
+            "self",
+        ):
+            stats.reject(rank, "identity")
+            continue
         if (
-            "image" in roles
-            or item.get("about") not in (None, "third_party", "interaction", "self")
-            or not isinstance(when, str)
+            not isinstance(when, str)
             or len(when) > 48
             or not any(when in m.text for m in parts)
         ):
-            stats.summary_rejected = True
+            stats.reject(rank, "time")
             continue
         attribute = item.get("attribute", "")
         value = item.get("value", "")
@@ -1151,14 +1280,14 @@ def _parse(
                 )
             )
         ):
-            stats.summary_rejected = True
+            stats.reject(rank, "identity" if target else "content")
             continue
         # Only the model can synthesize an event. Never construct a memory
         # by stitching a participant's statement to a separate answer.
         if "reply" in item:
             stats.summary_rejected = True
             if roles != {"user"}:
-                omitted_ids.update(m.id for m in parts)
+                stats.rejected[rank] = "identity"
                 continue
         note = item.get("note")
         if scene and isinstance(note, str) and re.match(r"^\d{4}-\d\d-\d\d", note):
@@ -1179,12 +1308,12 @@ def _parse(
                 event_date=when if not (attribute or value or status) else None,
                 progress=status,
             )
-        except DoubtfulScene:
+        except DoubtfulScene as exc:
+            stats.rejected[rank] = exc.reason
             doubtful += 1
             continue
-        except UnboundCandidate:
-            stats.summary_rejected = True
-            omitted_ids.update(m.id for m in parts)
+        except UnboundCandidate as exc:
+            stats.reject(rank, exc.reason)
             continue
         subject = (
             "dialogue"
@@ -1196,7 +1325,9 @@ def _parse(
             else "interaction"
         )
         occupied.update(refs)
-        selected = [s for s in selected if s[1] not in refs]
+        previous = len(selected)
+        selected = [s for s in selected if s[1] not in refs or (s[1], s[2]) in reserved]
+        stats.covered += previous - len(selected)
         text, moment, target_time = resolve_timing(
             text, parts, when=when, pending=status == "pending"
         )
@@ -1230,22 +1361,25 @@ def _parse(
     for rank, item in unlinked:
         try:
             note = _window_note(item, evidence, config)
-        except DoubtfulScene:
+        except DoubtfulScene as exc:
+            stats.rejected[rank] = exc.reason
             doubtful += 1
             continue
-        except UnboundCandidate:
-            stats.summary_rejected = True
+        except UnboundCandidate as exc:
+            stats.reject(rank, exc.reason)
             continue
         except ValueError:
             if len(facts) == 1:
                 raise
-            stats.summary_rejected = True
+            stats.reject(rank, "format")
             continue
         if note.confidence < minimum:
             stats.model_filtered += 1
         elif note.text not in seen:
             selected.append((rank, len(evidence) + 1, rank, note))
             seen.add(note.text)
+        else:
+            stats.covered += 1
     invalid_ids = {evidence[n].id for n in invalid}
     stats.invalid_sources = len(invalid_ids)
     if not selected and not doubtful and (invalid or stats.summary_rejected):

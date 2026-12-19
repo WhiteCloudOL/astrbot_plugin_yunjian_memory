@@ -61,9 +61,7 @@ _BALANCED = {k: DEFAULTS[k] for k in _TUNING_KEYS}
 PRESETS = {
     "light": {
         **_BALANCED,
-        "mode": "keyword",
         "extract_detail": "精简",
-        "chat_recall_ms": 800,
         "batch_messages": 100,
         "extract_limit": 6,
         "batch_chars": 8000,

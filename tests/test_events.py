@@ -12,7 +12,7 @@ import pytest
 from yun import queue
 from yun.access import Access, Identity, digest
 from yun.admin import forms, library
-from yun.admin.stats import diagnostics
+from yun.admin.stats import diagnostics, jobs
 from yun.config import DEFAULTS
 from yun.ledger import revoke
 from yun.recall import RecallEngine
@@ -305,6 +305,211 @@ async def test_scene_can_paraphrase_short_turns_without_copying_any_bigram():
     assert item.window_ids == (1, 2) and not item.evidence_ids
 
 
+async def test_grounded_paraphrases_survive_equivalent_formats_without_new_numbers():
+    at = datetime.fromisoformat("2026-12-18T18:00:00+08:00").timestamp()
+    rows = [
+        Message(
+            31,
+            "明晚八点半演示新版 v2.4.1",
+            at,
+            identity=ASK,
+            zone="Asia/Shanghai",
+            label="小禾",
+        ),
+        Message(
+            32,
+            "我来准备投影",
+            at + 3,
+            identity=HELP,
+            zone="Asia/Shanghai",
+            label="小宇",
+        ),
+        Message(33, "卡住啦", at + 9, identity=OTHER, label="小蓝"),
+    ]
+    event = {
+        "scene": "@{u-1}将在明天20:30演示 2.4.1，\n@{u-2}负责准备投影",
+        "evidence": ["#1", "#2"],
+        "time": "明天20:30",
+        "entities": [],
+        "historical": False,
+        "polarity": 1,
+    }
+    response = {"events": [event, {"scene": "程序无响应", "evidence": [3]}]}
+
+    async def model(_):
+        return json.dumps(response)
+
+    demo, frozen = await extract(rows, CFG, model)
+    assert demo.evidence_ids == (31, 32)
+    assert "小禾" in demo.text and "小宇" in demo.text and "\n" not in demo.text
+    assert (
+        demo.event_at == datetime.fromisoformat("2026-12-19T20:30:00+08:00").timestamp()
+    )
+    assert frozen.evidence_ids == (33,) and "程序无响应" in frozen.text
+    for fabricated, reason in (("2.4.2", "number"), ("明天21:30", "time")):
+        original = event["scene"]
+        event["scene"] = original.replace(
+            "2.4.1" if reason == "number" else "明天20:30", fabricated
+        )
+        stats = ExtractionStats()
+        assert await extract(rows, CFG, model, stats=stats) == [frozen]
+        assert stats.reasons == {reason: 1}
+        event["scene"] = original
+
+
+async def test_optional_model_tags_cannot_discard_grounded_plans_or_claim_personal_slots():
+    rows = [
+        Message(1, "我周二要带猫去医院复查", AT, identity=ASK),
+        Message(2, "我对花生过敏，麻烦写上配料", AT + 1, identity=HELP),
+        Message(3, "我会标好配料，改带蔓越莓饼干", AT + 2, identity=OTHER),
+        Message(4, "我的画以水彩为主，喜欢画小动物", AT + 3, identity=ASK),
+    ]
+    plan = {
+        "kind": "plan",
+        "note": "@{u-1}打算周二带猫去医院复查",
+        "attribute": "plan.pet",
+        "value": "周二复查",
+        "plan_status": "pending",
+        "evidence": [1],
+    }
+    facts = [
+        plan,
+        {
+            "kind": "preference",
+            "note": "@{u-2}对花生过敏",
+            "attribute": "preference.allergy",
+            "value": "花生",
+            "polarity": -1,
+            "evidence": [2],
+        },
+        {
+            "kind": "preference",
+            "note": "@{u-1}画风以水彩为主，喜欢画小动物",
+            "attribute": "preference.art_style",
+            "value": "水彩",
+            "evidence": [4],
+        },
+    ]
+    scene = {
+        "scene": "@{u-2}提醒标注配料，@{u-3}决定改带蔓越莓饼干",
+        "evidence": [2, 3],
+    }
+
+    async def model(_):
+        return json.dumps({"events": [scene], "facts": facts})
+
+    stats = ExtractionStats()
+    result = await extract(rows, CFG, model, stats=stats)
+    assert not stats.reasons and len(result) == 4
+    assert result[0].plan_status == "pending" and result[0].attribute == "plan"
+    assert "复查" in result[0].text and result[0].value != "周二复查"
+    assert any(d.evidence_ids == (2, 3) and d.kind == "summary" for d in result)
+    personal = [d for d in result if d.evidence_ids in ((2,), (4,))]
+    assert len(personal) == 2 and all(
+        d.kind == "fact" and not d.attribute and not d.value for d in personal
+    )
+    plan.update(plan_status="completed", note="@{u-1}已完成周二带猫复查")
+    remaining = await extract(rows, CFG, model)
+    assert all(1 not in d.evidence_ids for d in remaining)
+
+
+async def test_mixed_speaker_labels_can_retain_events_without_creating_personal_fields():
+    rows = [
+        Message(11, "我在成都做插画", AT, identity=ASK, label="小禾"),
+        Message(12, "哪种画风呀", AT + 1, identity=HELP, label="小宇"),
+        Message(13, "以水彩为主", AT + 2, identity=ASK, label="小禾"),
+        Message(14, "参加比赛了吗", AT + 3, identity=HELP, label="小宇"),
+        Message(15, "我的水彩画得了二等奖", AT + 4, identity=ASK, label="小禾"),
+        Message(16, "下周要去给猫复查", AT + 5, identity=OTHER, label="小齐"),
+        Message(17, "猫咪好点了吗", AT + 6, identity=HELP, label="小宇"),
+        Message(18, "食欲已恢复", AT + 7, identity=OTHER, label="小齐"),
+    ]
+    facts = [
+        {
+            "kind": "profile",
+            "note": "@{u-1}在成都做插画，以水彩为主",
+            "attribute": "profile.occupation",
+            "value": "插画",
+            "evidence": [1, 2, 3],
+        },
+        {
+            "kind": "episode",
+            "about": "third_party",
+            "target": "@{u-1}",
+            "note": "@{u-1}的水彩画参加比赛获二等奖",
+            "evidence": [4, 5],
+        },
+        {
+            "kind": "plan",
+            "note": "@{u-3}的猫已恢复食欲，下周要复查",
+            "plan_status": "pending",
+            "evidence": [6, 7, 8],
+        },
+    ]
+
+    async def model(_):
+        return json.dumps({"facts": facts})
+
+    drafts = await extract(rows, CFG, model)
+    assert [d.evidence_ids for d in drafts] == [(11, 12, 13), (14, 15), (16, 17, 18)]
+    assert all(
+        d.kind == "summary"
+        and d.subject == "interaction"
+        and not (d.attribute or d.value or d.plan_status or d.subject_name)
+        for d in drafts
+    )
+    assert "小禾" in drafts[1].text and "小齐" in drafts[2].text
+    facts[0]["note"] = "@{u-2}在成都做插画"
+    facts[1]["target"] = "@{u-9}"
+    facts[2]["note"] = "@{u-1}下周带猫复查"
+    with pytest.raises(ReviewUnavailable):
+        await extract(rows, CFG, model)
+
+
+async def test_review_counts_candidates_not_messages_and_reports_only_categories(db):
+    def claim(c):
+        for i, body in enumerate(
+            ("我准备好露营装备了", "帐篷放进车了", "还有睡袋", "周日去爬山")
+        ):
+            assert queue.capture(c, ASK, str(i), body, AT + i, CFG)
+        return queue.claim(c, extraction=True, now=AT + 6, config=CFG)
+
+    job = await db.write(claim)
+
+    async def model(_):
+        return json.dumps(
+            {
+                "events": [
+                    {"scene": "@{u-1}准备了923顶帐篷", "evidence": [1, 2, 3]},
+                    {"scene": "@{u-1}周日去爬山", "evidence": [4]},
+                    {"scene": "@{u-1}周日去爬山", "evidence": [4]},
+                ]
+            }
+        )
+
+    stats = ExtractionStats()
+    drafts = await extract(job["messages"], CFG, model, stats=stats)
+    assert len(drafts) == stats.attempts == 1
+    assert (
+        await db.write(
+            lambda c: queue.commit_batch(c, job, drafts, CFG, stats=stats, now=AT + 7)
+        )
+        == 1
+    )
+    report = next(row for row in await db.read(jobs) if row["id"] == job["id"])
+    assert report["invalid"] == 1 and report["review_counts"] == {"number": 1}
+    assert report["covered"] == 1
+    assert report["processed"] == 4 and report["added"] == 1
+    await db.write(
+        lambda c: c.execute("DELETE FROM jobs WHERE id=?", (job["id"],)).rowcount
+    )
+    assert not await db.read(
+        lambda c: c.execute(
+            "SELECT 1 FROM job_review WHERE job_id=?", (job["id"],)
+        ).fetchone()
+    )
+
+
 async def test_dubious_scene_is_filtered_locally_without_retrying_the_window(db):
     def claim(c):
         for i, (speaker, body) in enumerate(
@@ -350,6 +555,20 @@ async def test_dubious_scene_is_filtered_locally_without_retrying_the_window(db)
         )
         == 2
     )
+    rows = [
+        Message(11, "我昨天没有去苏州出差", AT, identity=ASK),
+        Message(12, "我还没完成报告", AT + 1, identity=HELP),
+    ]
+    scenes[:] = [
+        {"scene": "@{u-1}昨天去苏州出差", "evidence": [1]},
+        {"scene": "@{u-1}昨天没有去南京出差", "evidence": [1]},
+        {"scene": "@{u-2}已完成报告", "evidence": [2]},
+        {"scene": "@{u-1}昨天并未前往苏州", "evidence": [1]},
+    ]
+    stats = ExtractionStats()
+    [kept] = await extract(rows, CFG, model, stats=stats)
+    assert "并未前往苏州" in kept.text and kept.evidence_ids == (11,)
+    assert stats.reasons == {"state": 2, "content": 1}
 
 
 async def test_malformed_optional_facts_cannot_discard_an_independent_scene():

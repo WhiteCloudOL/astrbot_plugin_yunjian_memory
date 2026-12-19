@@ -30,7 +30,7 @@ import {
 import { download, explain, post, readJsonFile, useLoad } from '../api'
 import { displayValue, invalid, normalized, validateFile } from '../configuration'
 import { inputDate } from '../format'
-import type { Preset, Values } from '../types'
+import { modes, type Preset, type Values } from '../types'
 import { confirmAction, dirty, refreshing, mutate, mutation, notify, route } from '../workspace'
 import CapturePolicy from '../components/CapturePolicy.vue'
 import MaintenanceTools from '../components/MaintenanceTools.vue'
@@ -66,10 +66,11 @@ function idleLabel(seconds: number) {
   return seconds + ' 秒'
 }
 const presets = {
-  light: { name: '轻量', lookup: '本地检索', icon: Leaf },
-  balanced: { name: '均衡', lookup: '语义 + 全文', icon: Cloud },
-  deep: { name: '增强', lookup: '混合 + 复核', icon: Brain },
+  light: { name: '轻量', icon: Leaf },
+  balanced: { name: '均衡', icon: Cloud },
+  deep: { name: '增强', icon: Brain },
 }
+const presetLookup: Record<string, string> = { ...modes, hybrid: '本地 + 语义', deep: '混合 + 复核' }
 const keys = computed(() => Object.keys(settings.value?.schema ?? {}))
 const matching = computed(() => {
   const term = query.value.trim().toLowerCase()
@@ -152,10 +153,15 @@ const warnings = computed(() => {
   if (changedKeys.value.includes('default_scope'))
     messages.push('新旧普通记忆立即按新范围检索，不改写记忆或重建向量。固定范围和强制隔离仍然生效')
   if (changedKeys.value.some((k) => k.startsWith('shared_recall_'))) messages.push(sharing.value)
-  if (changedKeys.value.includes('trusted_plugins'))
+  if (changedKeys.value.some((k) => ['trusted_plugins', 'plugin_api_enabled'].includes(k))) {
+    const peers = normalizedDraft.value.trusted_plugins as string[]
+    const access = peers.length ? `仅允许白名单中的 ${peers.length} 个插件` : '允许所有已启用插件'
     messages.push(
-      '仅授权你信任的插件。它们可按精确来源查询已授权记忆，跳过共享查询名单。名单变更后需重新取得引用和跟进同意',
+      draft.value.plugin_api_enabled
+        ? `${access}调用联动接口。按精确来源查询可跳过共享查询名单。变更后需重新取得引用和跟进同意`
+        : '所有插件联动调用将停用，已有引用与跟进授权将失效',
     )
+  }
   if (changedKeys.value.includes('commands_enabled'))
     messages.push(
       draft.value.commands_enabled
@@ -377,7 +383,7 @@ async function toggle(value: boolean) {
       <section class="panel presets">
         <div class="intro">
           <h2 class="row"><SlidersHorizontal class="accent" />策略预设</h2>
-          <p class="hint">均衡同时查语义和关键词，增强会复核难以区分的候选</p>
+          <p class="hint">轻量和均衡都结合本地与语义检索。轻量减少整理次数和注入量，增强按需复核</p>
           <button v-if="needsEncoder" class="link" type="button" @click="focusField('embedding_provider')">
             当前仅本地检索 · 选择向量模型
           </button>
@@ -405,7 +411,7 @@ async function toggle(value: boolean) {
             <span class="stack grow"
               ><b>{{ p.name }}</b
               ><small>每窗 {{ data.presets[key].batch_messages }} 条</small>
-              <small>{{ p.lookup }}</small></span
+              <small>{{ presetLookup[String(data.presets[key].mode)] }}</small></span
             >
             <Check v-if="currentPreset === key" />
           </button>

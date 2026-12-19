@@ -233,6 +233,8 @@ export interface Job {
   selected?: number | null
   filtered?: number | null
   invalid?: number | null
+  review_counts?: Record<string, number>
+  covered?: number
   added?: number | null
   revised?: number | null
   merged?: number | null

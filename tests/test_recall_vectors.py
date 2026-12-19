@@ -165,7 +165,7 @@ async def test_vectors_keep_batch_order_and_exclude_unauthorized_neighbors(db):
     assert not any((await check_indexes(db)).values())
 
 
-async def test_light_keeps_background_embeddings_and_upgraded_presets_reuse_them(db):
+async def test_all_presets_combine_local_and_semantic_recall_without_reindexing(db):
     pytest.importorskip("numpy")
     model = AxisModel()
     for name in ("light", "balanced", "deep"):
@@ -176,16 +176,76 @@ async def test_light_keeps_background_embeddings_and_upgraded_presets_reuse_them
         # Each record is encoded once. Switching a preset must not rebuild it.
         assert model.calls[-1] == (False, ("青竹手作" + name,), False)
         before = len(model.calls)
-        result = await engine.search(Access(ME, config), "青竹手作的工艺如何？")
+        access = Access(ME, config)
+        question = "青竹手作的工艺如何？"
+        result = await engine.search(
+            access,
+            question,
+            deadline=time.perf_counter() + config["chat_recall_ms"] / 1000,
+        )
         assert result["selected"]
-        if name == "light":
-            assert len(model.calls) == before
-        else:
-            assert result["mode"] == ("hybrid" if name == "balanced" else "deep")
-            assert sum(query for query, _, _ in model.calls[before:]) == 1
-            assert result["paths"]["语义"]
-            assert not any("重排序" in warning for warning in result["degraded"])
+        assert result["mode"] == ("deep" if name == "deep" else "hybrid")
+        assert result["paths"]["语义"] and result["paths"]["全文"]
+        assert not any("重排序" in warning for warning in result["degraded"])
+        repeat = await engine.search(access, question)
+        assert repeat["selected"] and repeat["paths"]["语义"]
+        assert sum(query for query, _, _ in model.calls[before:]) == 1
+        before = len(model.calls)
+        local = await engine.search(access, "青竹手作有哪些？", mode="keyword")
+        assert local["selected"] and "语义" not in local["paths"]
+        assert len(model.calls) == before
+        await engine.stop()
     assert len([call for call in model.calls if not call[0]]) == 3
+
+
+@pytest.mark.parametrize(
+    ("question", "nearby", "answer"),
+    [
+        (
+            "修相机的师傅叫什么名字？",
+            "小云去修相机，师傅清洁了传感器",
+            "修相机的师傅叫林川",
+        ),
+        (
+            "婚礼送了多大的红包？",
+            "小云在亲戚的婚礼上负责播放音乐",
+            "婚礼上送了六百元红包",
+        ),
+        (
+            "路由器到底是哪年买的？",
+            "今年配好了家中路由器的访客网络",
+            "2024 年入手了家里的路由器",
+        ),
+        (
+            "青竹 X200 上 E102 怎么解决？",
+            "青竹 X200 报错 E103 时需要重启",
+            "青竹 X200 遇到 E102 时换线",
+        ),
+        (
+            "青竹 X200 的版本 1.2.3 有什么问题？",
+            "青竹 X200 版本 1.3.2 出现闪退",
+            "青竹 X200 的 v1.2.3 启动时会卡住",
+        ),
+    ],
+)
+async def test_light_requires_the_requested_detail_even_with_a_perfect_vector_match(
+    db, question, nearby, answer
+):
+    pytest.importorskip("numpy")
+    config = {**DEFAULTS, **PRESETS["light"], "embedding_provider": "test"}
+    engine = RecallEngine(db, AxisModel(), config)
+    access = Access(ME, config)
+    try:
+        first = await db.write(lambda c: add(c, "related", nearby))
+        await engine.index_batch()
+        miss = await engine.search(access, question)
+        assert miss["paths"]["语义"] and not miss["selected"]
+        second = await db.write(lambda c: add(c, "answer", answer))
+        await engine.index_batch()
+        hit = await engine.search(access, question, excluded=(first,))
+        assert [item["id"] for item in hit["selected"]] == [second]
+    finally:
+        await engine.stop()
 
 
 async def test_semantic_paraphrase_survives_late_review_but_not_unsupported_fields(db):
@@ -215,13 +275,18 @@ async def test_semantic_paraphrase_survives_late_review_but_not_unsupported_fiel
             reviewed.set()
             await asyncio.Event().wait()
 
-    engine = RecallEngine(db, Neighbors(), {**DEFAULTS, **PRESETS["deep"]})
+    engine = RecallEngine(db, Neighbors(), {**DEFAULTS, **PRESETS["light"]})
     ids = []
     for item in (target, topic, "家里养猫", "午饭常吃面"):
         ids.append(await db.write(lambda c, text=item: add(c, text, text)))
     await engine.index_batch()
     question = "详细回忆出门代步用的交通工具"
     assert not (await engine.search(OWN, question, mode="keyword"))["selected"]
+    fast = await engine.search(OWN, question, deadline=time.perf_counter() + 0.4)
+    assert [row["text"] for row in fast["selected"]] == [target]
+    assert not reviewed.is_set() and not fast["degraded"]
+    await engine.stop()
+    engine = RecallEngine(db, Neighbors(), {**DEFAULTS, **PRESETS["deep"]})
     result = await engine.search(OWN, question, deadline=time.perf_counter() + 0.4)
     assert reviewed.is_set() and result["online_timeout"]
     assert [row["text"] for row in result["selected"]] == [target]

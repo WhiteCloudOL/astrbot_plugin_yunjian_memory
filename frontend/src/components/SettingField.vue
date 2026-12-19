@@ -235,7 +235,7 @@ function optionLabel(i: Identity) {
           v-model="lists"
           rows="2"
           spellcheck="false"
-          placeholder="每行一项，留空表示空列表"
+          :placeholder="pluginList ? '留空允许全部已启用插件' : '每行一项，留空表示空列表'"
           :aria-invalid="!!issue"
         />
         <textarea

@@ -122,7 +122,7 @@ Under **记忆范围与隐私 → 默认检索范围**, **同人格跨会话** s
 
 **限制跨用户与跨群查询** limits who can use that sharing scope. It starts enabled with an empty allowlist. In groups, restricted users can recall their own records and events they participated in there. In private chats, they can recall their own private memories. Under **白名单**, add the requesters who may share. Under **黑名单**, add the requesters to restrict. Search recent users and choose **加入**, or enter one platform user ID per line. Switching modes preserves both lists. Turning off this restriction lets everyone use the configured scope
 
-**受信任的同进程插件** starts empty. Search enabled plugins by display name or registered ID, select 加入 and review the exact ID before saving. An approved instance can query an exact source independently of the shared requester list. Changing this list invalidates outstanding references. A private follow-up also requires explicit consent from the recipient. See the [Python contract](../API.md#插件间查询).
+**启用插件联动** allows other active plugins in this AstrBot instance to call the Python API by default. Leave **联动插件白名单** empty to allow all active plugins. Select registered IDs and save to restrict calls to those plugins. An exact source query can bypass the shared requester list. Changing either setting invalidates existing references. Private follow-ups require explicit consent from the recipient. See the [Python contract](../API.md#插件间查询)
 
 The extraction model receives speaker IDs, the group ID, timestamps and the messages in the window. The plugin checks the speaker references against the source and uses IDs to distinguish duplicate names. The extraction model reads the full window and retells each event through the actions of its participants. It distinguishes a suggestion from a confirmed outcome. Separate topics can produce separate memories. The queue clears message text when processing finishes. Adjust the window size, time limits, extraction detail, memory cap and inclusion of your own replies. Immediate extraction increases request volume
 
@@ -132,7 +132,7 @@ The ↺ icon appears beside each non-default setting, including saved overrides.
 
 | Preset | Typical use | Effect |
 | --- | --- | --- |
-| Light · 轻量 | Fewer calls | 100 messages, 8,000 characters or 2 idle hours. Up to 6 writes. Keyword lookup within 800 ms |
+| Light · 轻量 | Fewer extraction calls and a smaller context budget | 100 messages, 8,000 characters or 2 idle hours. Up to 6 writes. Hybrid local and semantic retrieval within 2,000 ms |
 | Balanced · 均衡 | Everyday use | 50 messages, 6,000 characters or 1 idle hour. Up to 8 writes. Hybrid semantic, full-text and attribute lookup within 2,000 ms |
 | Enhanced · 增强 | More detail | 30 messages, 4,000 characters or 30 idle minutes. Up to 10 writes. Hybrid lookup with optional reranking and verification within 3,200 ms |
 
@@ -149,4 +149,4 @@ Check database integrity and index status, retry failed jobs or process pending 
 Click **刷新诊断** for open, queued, running and failed fragments, capacity and token estimate reuse. **最近处理** shows up to 32 status events in memory, including intake, model rejection, rate limiting, writes, errors, misses and fallback. It contains no message text
 
 - **立即备份** creates a local backup on the server. To restore an existing backup, select it, type **恢复** and confirm. Restoration first backs up the current state and applies deletion protection. Old backup files may still contain subsequently deleted records. Protect them and remove obsolete copies separately.
-- **后台任务** lists the latest updates first. Follow a task by ID to check timeouts, invalid formats, partial acceptance and actual writes. You can retry a failed task while its queued messages are available
+- **后台任务** lists the latest updates first. Follow a task by ID to check processed messages, skipped candidates by reason and actual writes. Each skipped candidate counts once regardless of how many messages support it. Failed tasks can be retried while their queued messages are available

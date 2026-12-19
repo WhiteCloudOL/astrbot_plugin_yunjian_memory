@@ -6,6 +6,17 @@ import { mutation } from '../workspace'
 defineProps<{ items: Job[]; retryable?: boolean }>()
 defineEmits<{ retry: [id: number] }>()
 const status = { pending: '等待', running: '运行中', done: '完成', failed: '失败' }
+const reviewLabels: Record<string, string> = {
+  source: '来源不明',
+  identity: '人物或角色不符',
+  number: '数字或标识不符',
+  time: '时间不符',
+  state: '状态不符',
+  topic: '主题不符',
+  overlap: '引用冲突',
+  format: '格式不完整',
+  content: '事实依据不足',
+}
 function outcome(job: Job) {
   if (job.state !== 'done' || job.kind !== 'summarize' || job.total == null) return status[job.state]
   if (job.remaining) return '整理中'
@@ -25,12 +36,21 @@ function report(job: Job) {
       details.push('模型未选中')
   }
   if (job.limited) details.push(`超出每窗上限 ${job.limited} 项`)
+  if (job.covered) details.push(`来源重叠 ${job.covered} 项`)
   if (job.filtered) details.push(`低于采信分 ${job.filtered} 项`)
-  if (job.invalid) details.push((job.selected ? '部分采纳 · ' : '') + `内容未通过核验 ${job.invalid} 条`)
   if (job.added) details.push(`新增 ${job.added}`)
   if (job.revised) details.push(`修订 ${job.revised}`)
   if (job.merged) details.push(`合并 ${job.merged}`)
   if (job.summaries) details.push(`其中摘要 ${job.summaries}`)
+  if (job.invalid) {
+    const reasons = Object.entries(job.review_counts || {})
+    const skipped = reasons.reduce((total, [, n]) => total + n, 0)
+    if (skipped) {
+      const counts = reasons.map(([key, n]) => `${reviewLabels[key] || '其他'} ${n}`).join('、')
+      details.push(`核验跳过 ${skipped} 项候选（${counts}）`)
+    }
+    if (job.invalid > skipped) details.push(`历史核验计数 ${job.invalid - skipped}`)
+  }
   return details.join(' · ')
 }
 </script>

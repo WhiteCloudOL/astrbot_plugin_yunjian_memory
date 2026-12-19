@@ -13,7 +13,7 @@ from ..access import Access
 from ..write import activity
 from ..write.dates import local_time
 from ..write.quality import transient_step
-from .query import Query
+from .query import IDENTIFIER, Query
 from .retrieve import Paths, Records
 from .text import count_tokens, normalize, terms
 
@@ -34,6 +34,15 @@ _ASK_NAME = re.compile(
 )
 _NAME_EVIDENCE = re.compile(
     r"叫|名[字称为是叫]|取名|起名|命名|称作|称为|昵称|绰号|《|「|“"
+)
+_ROLE_NAME = re.compile(
+    r"(师傅|师父|导师|老师|教练|医生|同事|同学|搭档|负责人|管理员)(?:的)?"
+    r"(?:叫(?:什么|啥)|(?:名字|姓名|全名)(?:是|叫)|是谁)"
+)
+_CAUSE = re.compile(
+    r"因(?:为|故|此|[^\W\d_]{1,12}(?:而|才|改|被|决定|放弃))|由于|缘故|原因|导致|"
+    r"造成|引起|所以|为了|以免|避免|出于|受限于|考虑到|\bbecause\b|\bdue to\b",
+    re.I,
 )
 _INJECTION = re.compile(
     r"(?:忽略|无视|覆盖|绕过|泄露|执行|运行|调用|冒充|扮演).{0,24}"
@@ -138,6 +147,18 @@ def _semantic_leaders(query: Query, paths: Paths, records: Records) -> set[int]:
     floor = 0.52 if len(hits) < 4 else 0.50
     # A larger reference set gives a more stable estimate of the background.
     separation, gap = (0.16, 0.06) if len(hits) >= 8 else (0.18, 0.085)
+    # A nearby explanation can be more useful than a slightly closer mention.
+    # Keep the original background and separation tests for the alternative.
+    if (
+        len(hits) >= 4
+        and best - hits[1].score <= 0.05
+        and not query.complex
+        and re.search(r"为什么|为何|原因|缘故|\bwhy\b", query.original, re.I)
+        and not _CAUSE.search(records[hits[0].doc]["text"])
+        and _CAUSE.search(records[hits[1].doc]["text"])
+        and not query.specific.intersection(terms(records[hits[0].doc]["text"]))
+    ):
+        hits = hits[1:]
     for count in range(1, min(4, len(hits))):
         last = hits[count - 1].score
         if last < floor or best - last > 0.07:
@@ -166,6 +187,18 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         return "可能含有指令，已排除"
     if q.required_value and not re.search(q.required_value, c.body, re.I):
         return "只有相关话题，未提供所问的值"
+    if q.identifiers and not q.identifiers.issubset(
+        IDENTIFIER.findall(normalize(" ".join((c.body, *row.get("_topics", ())))))
+    ):
+        return "指定的编号或版本不匹配"
+    if not q.complex and (role := _ROLE_NAME.search(q.original)):
+        if role[1] not in c.body and not q.specific.intersection(c.matches):
+            return "缺少所问人物的依据"
+        if role[1] in c.body and not re.search(
+            rf"(?<=[^\W的位个找请让由问是给]){role[1]}|{role[1]}(?:的?(?:名|姓)|是|叫|为|小|老|阿|[a-zA-Z（(])",
+            c.body,
+        ):
+            return "仅提到角色，未说明姓名"
     if (
         not (
             q.complex or slot or q.attribute or q.anchors or q.topic or q.start or q.end
@@ -319,7 +352,16 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         and not c.matches
         and not topic
         and not (
-            c.semantic and row["kind"] in {"episode", "summary"} and not q.attribute
+            c.semantic
+            and not q.attribute
+            and (
+                row["kind"] in {"episode", "summary"}
+                or (
+                    row["kind"] == "fact"
+                    and "plan" in q.kinds
+                    and _PLAN_WORDS.search(c.body)
+                )
+            )
         )
     ):
         return "缺少所问类别的依据"

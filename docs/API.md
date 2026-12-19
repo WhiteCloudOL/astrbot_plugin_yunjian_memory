@@ -2,7 +2,7 @@
 
 ## 插件间查询
 
-先在 **设置 → 记忆范围与隐私 → 受信任的同进程插件** 选择调用插件并保存。名单默认为空。下列接口只供同一 AstrBot 进程内的插件使用。每次传入 `caller=self`，云笺核对注册表中的对象身份、启用状态和当前会话的插件开关。字符串插件名没有调用权。同进程 Python 缺乏强隔离，请审核接入插件，避免将这些方法直接转交聊天模型、HTTP 客户端或用户脚本
+默认允许同一 AstrBot 进程内已启用的其他插件调用。可在 **设置 → 记忆范围与隐私** 关闭 **启用插件联动**，或配置 **联动插件白名单**。白名单留空允许全部，填入注册名后仅允许名单内的插件。每次传入 `caller=self`，云笺核对注册表中的对象身份、启用状态和当前会话的插件开关。字符串插件名没有调用权。同进程 Python 缺乏强隔离，请审核接入插件，避免将这些方法直接转交聊天模型、HTTP 客户端或用户脚本
 
 ### 能力探测
 
@@ -117,7 +117,7 @@ if permit["status"] != "ok" or not permit["send"]:
 3. 成功后返回不透明 `handle` 和 `expires_at`。有效期内仅可绑定一个 `job_id`。`generate` 只返回摘要、计划状态、事件时间，`send` 再次检查同意、来源、当前身份、权限、版本和任务状态。首次许可返回 `send=true` 和原私聊 UMO，同任务重试返回 `send=false`。调用方须保证发送幂等，处理实际投递失败
 4. 用户取消时调用 `await api.cancel_followup(handle, caller=self)`，同时取消本方排程。账号暂停、改约、撤权、删除或身份不符时停止执行。任何 `unavailable` 都应停止本次跟进。每个调用方最多持有 128 项待确认请求和 128 个限时任务
 
-引用、游标和跟进凭据保存在本次运行的内存里。插件重载、进程重启、恢复备份或信任名单变更后，需要重新获取引用并取得同意。不要记录确认语或任务凭据，也不要把它们放进提示词
+引用、游标和跟进凭据保存在本次运行的内存里。插件重载、进程重启、恢复备份或联动开关、白名单变更后，需要重新获取引用并取得同意。不要记录确认语或任务凭据，也不要把它们放进提示词
 
 ## 管理页接口
 
@@ -140,7 +140,8 @@ if permit["status"] != "ok" or not permit["send"]:
 - kind 可为 working/status/emotion/episode/preference/relation/important/core/fact/profile/plan/summary。state 可为 active/fading/dormant/archived/superseded/expired。scope 可为 default/persona_user/session/user/group/persona/bot/custom。visibility 为 default/private/group/public/custom，由 scope 与来源派生。自定义规则通过设置指定授权对象。
 - Filters 可有 q、semantic（bool，默认 false，使用模型）、persona_id、user_id、platform_id、bot_id、conversation_id、source_session_id、group_id、kind、scope、visibility、state、min_importance、start、end、pinned、ids（整数数组），空值省略。分页 page 从 1 开始，size 1–100，sort 为 updated_at/created_at/event_at/importance，order 为 desc/asc。
 - Index 为 {state: off|ready|building|failed, total, indexed, pending, dimension, fingerprint, error, bytes}。
-- Job 含 id、kind、state、created_at、updated_at、error、attempts，状态 pending/running/done/failed。任务报告按需提供 total、processed、submitted、selected、filtered、invalid、added、revised、merged、summaries、limited、first_at、last_at、remaining、failed。无报告或尚未产生的值可为 null。汇总调度结束后仍需检查剩余数量及失败数，选中来源数与写入数分别统计
+- Job 含 id、kind、state、created_at、updated_at、error、attempts，状态 pending/running/done/failed。任务报告按需提供 total、processed、submitted、selected、filtered、covered、invalid、added、revised、merged、summaries、limited、first_at、last_at、remaining、failed。无报告或尚未产生的值可为 null。汇总调度结束后仍需检查剩余数量及失败数，选中来源数与写入数分别统计
+- `review_counts` 在有候选被跳过时返回原因及数量。`source` 来源、`identity` 人物、`number` 数字或标识、`time` 时间、`state` 状态、`topic` 主题、`overlap` 引用冲突、`format` 格式、`content` 事实依据。每个候选最多计一次。`covered` 单独统计因来源重叠而省略的候选，`invalid` 中缺少分类的历史数值不代表丢失的记忆条数
   任务列表按 updated_at 与 id 降序，包含最近更新的 24 项、最多 16 个运行中任务和最近一次总结。诊断还会列出最多 128 个失败任务。手动重试沿用原编号，重置本轮尝试次数。历史失败累计数独立保留
 - Model 为 {id, model, type}，type 为 llm/embedding/rerank。
 
@@ -185,7 +186,7 @@ if permit["status"] != "ok" or not permit["send"]:
 - `max_window_seconds` 限制首条消息等待时间，0 跟随 `idle_seconds`。`extract_max_tokens` 限制单次提取输出，`ReviewTruncated` 表示模型报告输出截断。`extract_retries` 是首次失败后的自动重试次数，默认 2，范围 0–8。任务 `attempts` 包含首次尝试，`ready_at` 是任务最早可执行的时间戳
 
 - 设置接口中的 `commands_enabled` 是布尔值，默认 `true`。仅 AstrBot 管理员可以使用聊天命令及别名，关闭后云笺对命令保持静默。切换预设时保留当前值
-- `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],plugins:[{value,label,hint}],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。plugins 提供其他已启用插件的注册名和显示名。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围
+- `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],plugins:[{value,label,hint}],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。轻量和均衡使用 `hybrid`，增强使用 `deep`。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。plugins 提供其他已启用插件的注册名和显示名。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围
 - `auto_capture` 控制两条自动路径。`full_capture`、`capture_whitelist_enabled`、`capture_sessions`、`capture_replies`、`instant_llm` 分别控制全量采集、白名单启用、会话标识、已送达回复与即时提取。`extract_detail` 和 `extract_limit` 控制提取侧重和每窗写入上限。`default_scope` 决定普通记忆的当前检索范围，切换后对已入库的普通记忆生效
 - `shared_recall_restricted` 默认开启，`shared_recall_mode` 为 `whitelist` 或 `blacklist`，默认前者。`shared_recall_whitelist` 和 `shared_recall_blacklist` 各存一份发起查询的用户 ID 列表。白名单为空时所有人受限，黑名单为空时所有人可按原权限查询
 - `preview_prompt` {field,values} → {text,estimated_tokens,counter}。仅管理员可用。接受提示词及提取相关的 `auto_summary`、`capture_replies`、`extract_detail`、`extract_limit`、`model_min_confidence`。使用虚构示例，优先用 AstrBot 估算。不读取真实聊天、不保存、不调用模型

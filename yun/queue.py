@@ -358,9 +358,19 @@ def summary_status(conn: sqlite3.Connection, config: Config, *, start: bool) -> 
             )
             if report["limited"]:
                 lines.append(f"超出每窗上限 {report['limited']} 项")
-            if report["invalid"]:
-                prefix = "部分采纳 · " if report["selected"] else ""
-                lines.append(f"{prefix}引用未通过核验 {report['invalid']} 条")
+            reasons = dict(
+                conn.execute(
+                    "SELECT reason,n FROM job_review WHERE job_id=?",
+                    (report["job_id"],),
+                )
+            )
+            if covered := reasons.pop("covered", 0):
+                lines.append(f"来源重叠 {covered} 项")
+            skipped = sum(reasons.values())
+            if skipped:
+                lines.append(f"核验跳过 {skipped} 项候选，详情见后台任务")
+            if skipped < report["invalid"]:
+                lines.append(f"历史核验计数 {report['invalid'] - skipped}")
             if report["filtered"]:
                 lines.append(f"低于采信分 {report['filtered']} 项")
             if report["submitted"] and not (
@@ -978,7 +988,7 @@ def commit_batch(
             stats.submitted,
             len(selected_ids),
             stats.model_filtered,
-            stats.invalid_sources + stats.omitted_parts,
+            len(stats.rejected),
             counts.added,
             counts.revised,
             counts.merged,
@@ -992,6 +1002,20 @@ def commit_batch(
             request[0] if request else None,
         ),
     )
+    if stats.rejected or stats.covered:
+        reasons = stats.reasons
+        if stats.covered:
+            reasons["covered"] = stats.covered
+        conn.executemany(
+            "INSERT INTO job_review(job_id,reason,n) VALUES(?,?,?) "
+            "ON CONFLICT(job_id,reason) DO UPDATE SET n=n+excluded.n",
+            (
+                (job_id, reason, n)
+                for job_id in (job["id"], request[0] if request else None)
+                if job_id is not None
+                for reason, n in reasons.items()
+            ),
+        )
     conn.execute(
         "DELETE FROM window_inputs WHERE evidence_id IN (SELECT id FROM evidence WHERE job_id=?)",
         (job["id"],),

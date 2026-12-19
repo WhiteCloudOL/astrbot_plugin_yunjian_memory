@@ -276,8 +276,8 @@ class Scheduler:
 
             def committed() -> None:
                 applied = counts.added + counts.revised + counts.merged
-                unverified = stats.invalid_sources + stats.omitted_parts
-                if unverified or stats.summary_rejected:
+                unverified = len(stats.rejected)
+                if unverified:
                     self.activity.mark("unverified")
                 if stats.model_filtered:
                     self.activity.mark("low_score")
@@ -294,16 +294,16 @@ class Scheduler:
                     )
                 self.activity.debug(
                     "extract finished fragments=%d model_attempts=%d model_status=%s "
-                    "model_facts=%d model_filtered=%d invalid_sources=%d omitted_parts=%d "
-                    "summary_rejected=%s limited=%d proposed=%d applied=%d elapsed_ms=%.1f",
+                    "model_facts=%d model_filtered=%d covered=%d skipped=%d reasons=%s "
+                    "limited=%d proposed=%d applied=%d elapsed_ms=%.1f",
                     len(job["messages"]),
                     stats.attempts,
                     stats.model_status,
                     stats.model_facts,
                     stats.model_filtered,
-                    stats.invalid_sources,
-                    stats.omitted_parts,
-                    stats.summary_rejected,
+                    stats.covered,
+                    unverified,
+                    str(dict(stats.reasons)),
                     stats.limited,
                     len(proposals),
                     applied,

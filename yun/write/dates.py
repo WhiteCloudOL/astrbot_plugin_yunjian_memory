@@ -169,6 +169,59 @@ def weekend_only(text: str) -> bool:
     return not any(pattern.search(rest) for pattern in (_DATE, _WEEKDAY, _DAY, _OFFSET))
 
 
+def source_time(
+    phrase: str, messages: Sequence[Message], *, pending: bool = False
+) -> str:
+    """Recover the original calendar wording for an equivalent model rendering.
+
+    Args:
+        phrase: Proposed day or clock expression.
+        messages: Selected messages with their own timestamp and zone.
+        pending: Interpret an unqualified date as an upcoming plan.
+
+    Returns:
+        The unique matching expression, or the unchanged input if uncertain.
+    """
+    if not phrase or len(phrase) > 48 or any(phrase in m.text for m in messages):
+        return phrase
+
+    def precision(value: str) -> tuple[bool, bool] | None:
+        # Require complete expressions. Periods such as weekends and recurring
+        # schedules must never be equated to a representative calendar day.
+        day = _DATE.match(value) or _RELATIVE_DAY.match(value)
+        clock = _TIME.search(value)
+        if not day and not clock:
+            return None
+        end = day.end() if day else 0
+        if clock:
+            if value[end : clock.start()].strip():
+                return None
+            end = max(end, clock.end())
+        elif day and day[0] in _DAY_OFFSETS and day[0][-1] in _DAY_PART:
+            return None
+        if value[end:].strip():
+            return None
+        return bool(day), bool(clock)
+
+    units = precision(phrase)
+    if not units:
+        return phrase
+    matched = set()
+    for m in messages:
+        if not m.clock_known or (m.zone and not calendar_zone(m.zone)):
+            return phrase
+        instant = event_time(phrase, m.at, pending, zone=m.zone)
+        if instant == m.at:
+            continue
+        for term in time_phrases(m.text):
+            if (
+                precision(term) == units
+                and event_time(term, m.at, pending, zone=m.zone) == instant
+            ):
+                matched.add(term)
+    return matched.pop() if len(matched) == 1 else phrase
+
+
 def resolve_timing(
     text: str, sources: Sequence[Message], *, when: str = "", pending: bool = False
 ) -> tuple[str, float, tuple[str, str] | None]:

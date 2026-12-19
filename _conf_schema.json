@@ -276,11 +276,17 @@
         "default": [],
         "hint": "每项为完整来源会话标识 UMO，不参与其他共享"
       },
+      "plugin_api_enabled": {
+        "description": "启用插件联动",
+        "type": "bool",
+        "default": true,
+        "hint": "默认允许当前 AstrBot 中已启用的其他插件调用 Python 接口。按精确来源查询可跳过共享查询名单，仍受检索范围和单条授权限制。私聊跟进需本人确认"
+      },
       "trusted_plugins": {
-        "description": "受信任的同进程插件",
+        "description": "联动插件白名单",
         "type": "list",
         "default": [],
-        "hint": "每项填写已审核插件的注册名。留空关闭 Python 接口。获准插件可按精确来源查询，跳过共享查询名单，仍受检索范围和单条授权限制。私聊跟进需本人单独确认"
+        "hint": "留空允许全部已启用插件。添加注册名后仅允许名单中的插件调用。要暂停所有调用，请关闭「启用插件联动」"
       },
       "allow_users": {
         "description": "允许的用户",
@@ -321,7 +327,7 @@
         "description": "检索策略",
         "type": "string",
         "default": "hybrid",
-        "hint": "均衡 hybrid 合并语义向量、全文和属性，增强 deep 可再重排和复核。需先选择向量模型，未配置时使用本地检索。keyword 只查本地，auto 按需使用向量，dense 优先向量",
+        "hint": "轻量和均衡默认使用 hybrid，结合本地全文、属性和语义向量。增强 deep 增加按需重排和复核。未选择向量模型时使用本地检索。keyword 只查本地，auto 按需使用向量，dense 优先向量",
         "options": [
           "auto",
           "keyword",

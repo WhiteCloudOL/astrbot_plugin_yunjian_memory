@@ -27,7 +27,7 @@ def jobs(
         "OR id=(SELECT max(id) FROM jobs WHERE kind='summarize') "
         "OR id IN (SELECT id FROM jobs WHERE state='failed' ORDER BY updated_at DESC,id DESC LIMIT ?) "
     )
-    return [
+    results = [
         dict(r)
         for r in conn.execute(
             "SELECT id,kind,state,created_at,updated_at,ready_at,error,attempts,"
@@ -42,6 +42,18 @@ def jobs(
             () if brief else (128 if include_failures else 0,),
         )
     ]
+    flagged = {row["id"]: row for row in results if row["submitted"] or row["invalid"]}
+    if flagged:
+        placeholders = ",".join("?" for _ in flagged)
+        for job_id, reason, n in conn.execute(
+            f"SELECT job_id,reason,n FROM job_review WHERE job_id IN ({placeholders})",
+            tuple(flagged),
+        ):
+            if reason == "covered":
+                flagged[job_id]["covered"] = n
+            else:
+                flagged[job_id].setdefault("review_counts", {})[reason] = n
+    return results
 
 
 def storage(conn: sqlite3.Connection) -> Row:

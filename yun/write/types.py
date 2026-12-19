@@ -1,7 +1,8 @@
 """Input and output records for a single, access-checked evidence batch."""
 
+from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import unquote
 
@@ -46,6 +47,18 @@ class ExtractionStats:
     submitted: int = 0
     selected: int = 0
     limited: int = 0
+    covered: int = 0
+    rejected: dict[int, str] = field(default_factory=dict)
+
+    def reject(self, rank: int, reason: str) -> None:
+        """Track the reason for an unsupported summary without its text."""
+        self.summary_rejected = True
+        self.rejected[rank] = reason
+
+    @property
+    def reasons(self) -> Counter[str]:
+        """Count each rejected proposal once, regardless of its source count."""
+        return Counter(self.rejected.values())
 
 
 @dataclass(slots=True, frozen=True, repr=False)

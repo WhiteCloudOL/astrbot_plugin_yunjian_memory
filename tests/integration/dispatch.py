@@ -42,6 +42,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
     mem = instance.memory
     settings = await post("settings")
     for name, values in settings["presets"].items():
+        assert values["mode"] == ("deep" if name == "deep" else "hybrid")
         assert values["full_capture"] and not values["capture_whitelist_enabled"]
         assert not values["instant_llm"] and not settings["values"]["instant_llm"]
         assert (
@@ -475,14 +476,21 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             assert rows == ([{"text": "河岸边的三棵柳树和一座石桥"}] if keep else [])
         print("Custom wake prefix, explicit command, existing captions and refusal: OK")
         caller = context.get_registered_star(peer_name).star_cls
-        try:
-            instance.capabilities(caller=caller)
-        except PermissionError:
-            pass
-        else:
-            raise AssertionError("Untrusted plugin was accepted")
+        assert not instance.memory.config["trusted_plugins"]
+        assert instance.capabilities(caller=caller)["contract_version"] == 1
+        for policy in (
+            {"plugin_api_enabled": False},
+            {"plugin_api_enabled": True, "trusted_plugins": ["another_plugin"]},
+        ):
+            await set_policy(**policy)
+            try:
+                instance.capabilities(caller=caller)
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError("Restricted plugin was accepted")
         await set_policy(
-            trusted_plugins=[peer_name],
+            trusted_plugins=[],
             auto_capture=False,
             tool_search=True,
             tool_calls=3,

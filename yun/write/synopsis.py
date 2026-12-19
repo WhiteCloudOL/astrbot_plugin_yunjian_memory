@@ -5,13 +5,17 @@ import unicodedata
 from collections.abc import Sequence
 from typing import Any
 
-from .dates import time_phrases
+from .dates import source_time, time_phrases
 from .quality import clean, collectible
 from .types import Message
 
 
 class UnboundCandidate(ValueError):
     """An individual source, attribution, or rendering failed authentication."""
+
+    def __init__(self, message: str, reason: str = "content") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 class DoubtfulScene(UnboundCandidate):
@@ -40,7 +44,8 @@ _PROGRESS_TAIL = re.compile(
     r"(?:完成|落实|执行|实现|[一-龥]{1,3}完)(?:该计划|此事|任务)?$"
 )
 _INTENT = re.compile(
-    r"打算|准备|计划|预计|争取|将会|想要|约好|答应|\bplan(?:ning)? to\b", re.I
+    r"打算|准备|计划|预计|争取|将会|想要|约好|答应|(?:明天|后天|明晚|周[一二三四五六日末]|下周|下月)要|\bplan(?:ning)? to\b",
+    re.I,
 )
 _CONFIRMED = re.compile(
     r"成功|完成了|搞定|办妥|(?:完|好|交|发|到|成)了|"
@@ -85,8 +90,6 @@ def _key(text: str) -> str:
 def _check_scene(note: str, speakers: Sequence[Message]) -> None:
     """Use only strong contradictions, never a minimum text similarity."""
     actors = set(ACTOR.findall(note))
-    if not actors:
-        return
     turns = [m for m in speakers if m.actor in actors]
     if len(actors) == 2:
         helpers = {m.actor for m in turns if _HELPER.search(m.text)}
@@ -95,7 +98,7 @@ def _check_scene(note: str, speakers: Sequence[Message]) -> None:
             directions = _DIRECTION.findall(note)
             for helper, recipient in directions:
                 if helper in recipients and recipient in helpers:
-                    raise DoubtfulScene("Contradictory participant roles")
+                    raise DoubtfulScene("Contradictory participant roles", "identity")
             # Two speakers independently support the same interaction. The
             # description of the object can be entirely paraphrased.
             if any(a in helpers and b in recipients for a, b in directions):
@@ -107,10 +110,20 @@ def _check_scene(note: str, speakers: Sequence[Message]) -> None:
     for phrase in time_phrases(prose):
         prose = prose.replace(phrase, "")
     terms = set(_key(prose)) - _FILLER
-    if len(terms) >= 3 and len(original) >= 12:
-        source_terms = set(_key(original)) - _FILLER
-        if len(source_terms) >= 4 and terms.isdisjoint(source_terms):
-            raise DoubtfulScene("Unrelated event")
+    if len(terms) >= 3:
+        times = time_phrases(original)
+        content = original
+        for phrase in times:
+            content = content.replace(phrase, "")
+        source_terms = set(_key(content)) - _FILLER
+        if times and len(source_terms) >= 3 and terms.isdisjoint(source_terms):
+            raise UnboundCandidate("Only the calendar expression matches", "topic")
+        if (
+            len(original) >= 12
+            and len(source_terms) >= 4
+            and terms.isdisjoint(source_terms)
+        ):
+            raise DoubtfulScene("Unrelated event", "topic")
 
 
 def synopsis(
@@ -164,8 +177,13 @@ def synopsis(
                     raise UnboundCandidate("Missing or out-of-order phrase")
                 cursor = start + len(part)
         note = "，".join(note)
-    if not isinstance(note, str) or not 1 <= len(note) <= 4096 or "\n" in note:
-        raise UnboundCandidate("Expected a concise note")
+    if not isinstance(note, str) or not 1 <= len(note) <= 4096:
+        raise UnboundCandidate("Expected a concise note", "format")
+    if "\n" in note or "\r" in note:
+        lines = [line.strip() for line in note.splitlines() if line.strip()]
+        if not narrative or not all(collectible(line, "assistant") for line in lines):
+            raise UnboundCandidate("Unsafe multiline note", "format")
+        note = " ".join(lines)
     note = note.strip().rstrip("。！!；;.").strip()
     if "⟦" in note or "⟧" in note:
         raise UnboundCandidate("Reserved speaker marker")
@@ -179,20 +197,29 @@ def synopsis(
     def bind(match: re.Match[str]) -> str:
         sender = next(value for value in match.groups() if value).strip()
         marker = actors.get(sender)
+        if not marker and sender not in actors:
+            marker = actors.get(
+                re.sub(r"^(?:sender_id|uid|id)\s*[:：=]\s*", "", sender, flags=re.I)
+            )
         if not marker:
-            raise UnboundCandidate("Speaker outside selected sources")
+            raise UnboundCandidate("Speaker outside selected sources", "identity")
         return marker
 
     note = _SENDER.sub(bind, note)
-    # An attributed event is a paraphrase. Its evidence and account IDs
-    # have already been matched to real turns. It need not repeat a bigram
-    # from the exchange, especially when both turns are short.
+    # The host can establish a source without an inline label, in particular
+    # for a first-person reply. Do not require a verbatim bigram in a retelling.
     scene = (
-        narrative and not progress and not any(required) and bool(ACTOR.search(note))
+        narrative
+        and not any(required)
+        and bool(speakers)
+        and all(m.identity and m.role in ("user", "assistant") for m in speakers)
     )
     prose = ACTOR.sub(" ", note)
-    if len(note) > 200 or _UNBOUND.search(prose) or not any(c.isalnum() for c in prose):
-        raise UnboundCandidate("Missing or ambiguous speaker")
+    limit = 320 if scene else 200
+    if len(note) > limit or not any(c.isalnum() for c in prose):
+        raise UnboundCandidate("Empty or oversized note", "format")
+    if _UNBOUND.search(prose):
+        raise UnboundCandidate("Missing or ambiguous speaker", "identity")
     if (
         _INTENT.search(original)
         and not _CONFIRMED.search(original)
@@ -203,7 +230,7 @@ def synopsis(
             )
         )
     ):
-        raise UnboundCandidate("An intention is not a completed action")
+        raise UnboundCandidate("An intention is not a completed action", "state")
     if progress == "pending" and not _NEGATIVE.search(original):
         # Only the plan was confirmed. Missing feedback is not evidence
         # that the person failed to carry it out.
@@ -216,19 +243,37 @@ def synopsis(
         or any(s and s not in prose for s in required)
     ):
         raise UnboundCandidate("Missing named support or unsafe note")
-    if scene or not sources:
+    if scene or (not sources and ACTOR.search(note)):
         _check_scene(note, speakers)
     if not sources:
         # No quotation or personal field is authenticated by this path.
         return note
-    # An account number cannot supply evidence for a topic or a date.
+    when = tuple(dict.fromkeys(t for s in sources for t in time_phrases(s)))
+    for phrase in time_phrases(prose):
+        if phrase in original or phrase in "".join(when):
+            continue
+        equivalent = source_time(phrase, speakers, pending=progress == "pending")
+        if equivalent == phrase or equivalent not in original:
+            raise UnboundCandidate("Unverified calendar phrase", "time")
+        note = note.replace(phrase, equivalent)
+    prose = ACTOR.sub(" ", note)
+    # Account identifiers cannot supply evidence for a quantity or version.
     key = _key(prose)
-    words = {w.casefold() for w in _WORD.findall(original)}
+
+    def tokens(text: str) -> set[str]:
+        value = unicodedata.normalize("NFKC", text).casefold()
+        value = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", value)
+        return {
+            w.removeprefix("v") if re.fullmatch(r"v\d+(?:\.\d+)+", w) else w
+            for w in _WORD.findall(value)
+        }
+
+    words = tokens(original)
     if any(
-        w.casefold() not in words and (not narrative or any(c.isdigit() for c in w))
-        for w in _WORD.findall(prose)
+        w not in words and (not narrative or any(c.isdigit() for c in w))
+        for w in tokens(prose)
     ):
-        raise UnboundCandidate("Unknown name or number")
+        raise UnboundCandidate("Unknown name or number", "number")
     parts = [_key(s) for s in sources]
     joined = "".join(parts)
     # Compression is a model preference. Matching the source is valid evidence.
@@ -245,7 +290,6 @@ def synopsis(
     ):
         if any(anchor in original for anchor in anchors):
             grammatical = grammatical.replace(connector, "")
-    when = tuple(dict.fromkeys(t for s in sources for t in time_phrases(s)))
     if not scene and set(grammatical) - letters - _JOINERS:
         # New wording is expected in an episode. A shared date by itself
         # does not establish that two accounts concern the same event.
@@ -278,6 +322,32 @@ def synopsis(
     claim = _QUALIFIER_IDIOMS.sub("", prose)
     if progress == "pending":
         claim = re.sub(r"(?:尚未|未|还没)确认(?:已|是否)?(?:完成|落实|执行)", "", claim)
+    if scene and len(sources) == 1:
+        # Compare a first-person clause with its retelling after removing
+        # only the speaker prefix. An actor marker is not a change of meaning.
+        before, after = (
+            re.sub(r"^(?:对方|本人|我(?!们)|自己|自述)", "", _key(s))
+            for s in (statement, claim)
+        )
+        if len(before) == len(after) and len(before) >= 5:
+            changes = [i for i, c in enumerate(after) if before[i] != c]
+            if (
+                changes
+                and changes[-1] - changes[0] < 2
+                and before[: changes[0]].endswith(
+                    ("去", "到", "住在", "来自", "前往", "抵达", "名叫")
+                )
+            ):
+                raise DoubtfulScene("Substituted destination or name", "content")
+        if bool(_NEGATIVE.search(statement)) != bool(_NEGATIVE.search(claim)):
+            plain = {
+                re.sub(
+                    r"(?:并|还|尚|从|暂)?(?:没有|未能|没能|不|未|没)|已经|已|了", "", s
+                )
+                for s in (before, after)
+            }
+            if len(plain) == 1:
+                raise DoubtfulScene("Reversed statement", "state")
     if (scene or (narrative and len(sources) > 1)) and polarity > 0:
         if bool(_NEGATIVE.search(statement)) != bool(_NEGATIVE.search(claim)):
             stripped = _key(_NEGATIVE.sub("", claim))
@@ -285,24 +355,21 @@ def synopsis(
                 stripped == _key(_NEGATIVE.sub("", _QUALIFIER_IDIOMS.sub("", source)))
                 for source in sources
             ):
-                raise UnboundCandidate("Reversed statement")
+                raise UnboundCandidate("Reversed statement", "state")
     else:
         if (polarity < 0 or _NEGATIVE.search(statement)) and not _NEGATIVE.search(
             claim
         ):
-            raise UnboundCandidate("Lost negative qualifier")
+            raise UnboundCandidate("Lost negative qualifier", "state")
         if _NEGATIVE.search(claim) and not _NEGATIVE.search(statement):
-            raise UnboundCandidate("Invented negative qualifier")
+            raise UnboundCandidate("Invented negative qualifier", "state")
     # Both forms express the same negation. Presence and polarity are
     # checked above, independently from longer conditions and intentions.
     guarded = set(_MARKERS.findall(statement.replace("没有", "没")))
     if not narrative and any(
         t not in note for t in guarded if t not in {"不", "没", "未", "别", "勿"}
     ):
-        raise UnboundCandidate("Lost condition or change of state")
-    # Adjacent answers may supply the calendar day and clock separately.
-    if any(t not in original and t not in "".join(when) for t in time_phrases(prose)):
-        raise UnboundCandidate("Unverified calendar phrase")
+        raise UnboundCandidate("Lost condition or change of state", "state")
     # A conversation can mention a different day as background, e.g. the
     # date of a file being compared. It does not date the whole encounter.
     if event_date is not None:
@@ -312,8 +379,8 @@ def synopsis(
         # Only a single unambiguous qualifier can safely be reattached.
         # Never guess which of several events owns a missing date.
         if len(when) != 1 or len(missing[0]) > 48 or time_phrases(prose):
-            raise UnboundCandidate("Incomplete event timing")
+            raise UnboundCandidate("Incomplete event timing", "time")
         note = missing[0] + "，" + note
-    if len(note) > 200:
-        raise UnboundCandidate("Restored note exceeds the size limit")
+    if len(note) > limit:
+        raise UnboundCandidate("Restored note exceeds the size limit", "format")
     return note

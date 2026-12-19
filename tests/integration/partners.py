@@ -307,9 +307,11 @@ async def check_partners(
                 incoming("查看"), caller=caller, refs=[row["ref"]], purpose="followup"
             )
         )["items"]
-        await set_policy(trusted_plugins=[])
-        assert await resolve(pending, "send") == unavailable
         await set_policy(trusted_plugins=[peer_name])
+        assert await resolve(pending, "send") == unavailable
+        assert (await instance.poll_invalidations(**poll))["reset"]
+        await set_policy(trusted_plugins=[])
+        assert instance.capabilities(caller=caller)["contract_version"] == 1
         assert (await instance.poll_invalidations(**poll))["reset"]
         for text in (
             "花园清单准备播种",

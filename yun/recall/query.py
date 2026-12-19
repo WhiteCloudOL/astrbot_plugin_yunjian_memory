@@ -132,13 +132,23 @@ _BOT_IDENTITY = re.compile(
     r"(?:的)?(?:名字|姓名|昵称)(?:是(?:什么|啥))?|是谁)(?:来着|吗|呢|呀|啊)?"
 )
 _RELATION = re.compile(
-    r"关系|家人|亲戚|搭档|伙伴|同事|同学|朋友|兄弟|姐妹|爸|妈|老婆|老公|"
-    r"女友|男友|对象|队友|导师|是谁|认识|friend|partner|family"
+    r"关系|家人|亲戚|搭档|伙伴|同事|同学|(?<!小)朋友|兄弟|姐妹|爸|妈|老婆|老公|"
+    r"女友|男友|对象|队友|导师|是谁(?!帮|替|给|负责|带|做|在|提|把)|认识|friend|partner|family"
 )
 # A close embedding can identify an event without supplying the requested
 # value. Only constrain unambiguous, single-field questions. Keep the value
 # patterns broad enough to cover alternate units and natural wording.
 _VALUE_HINTS = (
+    (
+        r"(?:多大|多少|几(?:百|千))(?:的|钱的?)?(?:红包|礼金|份子钱|奖金|补贴|定金|押金)|"
+        r"(?:红包|礼金|份子钱|奖金|补贴|定金|押金).{0,5}(?:多大|多少|几(?:百|千))",
+        r"\d|[零一二两三四五六七八九十百千万]+(?:元|块|万|百|千)|免收|没(?:有)?给|没(?:有)?送|未付|没收",
+    ),
+    (
+        r"(?:哪(?:一)?年|哪天|何时|什么时候).{0,4}(?:买|购入|购买|入手|下单)|"
+        r"(?:买|购入|购买|入手|下单)(?:的)?(?:时间|日期|年份)(?:是|为|在|哪|[?？]|$)",
+        r"买|购|入手|下单|订货|预订|添置|置办|淘到|二手收|送的|赠送",
+    ),
     (
         r"(?<![a-z])ip(?:v[46])?\s*(?:地址)?(?:是|为|多少|呢|[?？]|$)",
         r"(?:\d{1,3}\.){3}\d{1,3}|(?:[\da-f]{0,4}:){2,}[\da-f:]+",
@@ -165,6 +175,10 @@ _VALUE_HINTS = (
         r"(?:拿|得|获).{0,4}(?:什么奖|哪种奖|第几名)|排名第几|第几名",
         r"奖|名次|排名|金牌|银牌|铜牌|冠[军亚]|亚军|季军|第一|第[二三四五六七八九十\d]+|落选|淘汰|未获",
     ),
+)
+# Unlike search tokens, these identifiers must retain order and separators.
+IDENTIFIER = re.compile(
+    r"(?<![a-z0-9.])(?:v?(\d+(?:\.\d+){2,3})|([a-z]{1,16}[-_]?\d{2,}[a-z0-9]*))(?![a-z0-9]|\.\d)"
 )
 # Explicitly requested properties can be much narrower than the subject.
 # Keep this separate from quoted names and IDs, which are hard constraints.
@@ -312,7 +326,8 @@ _GENERIC = frozenset(
     那个 名称 记忆 信息 详情 饮品 饮料 食物 生日 朋友 关系 颜色 昵称 介绍 工具
     聊天 故事 图片 照片 截图 图里 说法 说了 参加 完成 之前 当时 约好 安排 目前
     饮食 称呼 城市 开发 承诺 还没 待办 习惯 相关 还喝 编程 程语 语言
-    结果 名字 任务 打算 口味 现在 地方 一种 窗口 选 一杯 饮品 饮料 处理 办法 解决""".split()
+    结果 名字 任务 打算 口味 现在 地方 一种 窗口 选 一杯 饮品 饮料 处理 办法 解决
+    恢复 设置 调整 操作 使用 添加 更新 修改 提交 发送""".split()
 )
 
 
@@ -353,6 +368,7 @@ class Query:
     group_id: str = ""
     group_only: bool = False
     required_value: str = ""
+    identifiers: frozenset[tuple[str, str]] = frozenset()
     field_terms: tuple[str, ...] = ()
     topic_keys: tuple[tuple[bytes, str], ...] = ()
 
@@ -905,8 +921,11 @@ def analyze(
         intent, cap = "无需回忆", 0
     field_terms: tuple[str, ...] = ()
     required_value = ""
+    identifiers = frozenset()
     if not (complex_query or browse or recap or raw):
         question_text = normalize(original)
+        if not re.search(r"或|还是|对比|区分|分别|、|\bor\b", question_text):
+            identifiers = frozenset(IDENTIFIER.findall(question_text))
         required_value = next(
             (pattern for ask, pattern in _VALUE_HINTS if re.search(ask, question_text)),
             "",
@@ -948,6 +967,7 @@ def analyze(
         group_id=group_id,
         group_only=group_only,
         required_value=required_value,
+        identifiers=identifiers,
         field_terms=field_terms,
         topic_keys=probes(scrubbed, specific, anchors) if specific or anchors else (),
         own_reply=own_reply,

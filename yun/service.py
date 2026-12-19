@@ -272,7 +272,10 @@ class Memory:
                     self.activity.level = updated["activity_log"]
                 else:
                     self.config = updated
-                    if old["trusted_plugins"] != updated["trusted_plugins"]:
+                    if any(
+                        old[key] != updated[key]
+                        for key in ("trusted_plugins", "plugin_api_enabled")
+                    ):
                         self.integration_generation += 1
             except BaseException:
                 self.native.update(nested(old))
