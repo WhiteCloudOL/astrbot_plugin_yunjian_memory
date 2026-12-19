@@ -2,9 +2,12 @@
 
 import calendar
 import re
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .types import Message
 
 _DIGITS = "零一二三四五六七八九"
 _NUMBER = r"[零〇一二两三四五六七八九十\d]{1,3}"
@@ -55,6 +58,11 @@ _DAY_OFFSETS = {
 _DAY = re.compile("|".join(_DAY_OFFSETS), re.I)
 _SHIFT = {"上上": -2, "上": -1, "这": 0, "本": 0, "下": 1, "下下": 2}
 _YEAR_SHIFT = {"前年": -2, "去年": -1, "今年": 0, "明年": 1, "后年": 2}
+_RELATIVE_DAY = re.compile(
+    r"(?<![每逢个])(?:(?:上上|上|本|这|下下|下)(?:个)?)?(?:星期|周|礼拜)[一二三四五六日天1-7](?![0-9])"
+    r"|大前天|前天|昨天|昨日|昨晚|昨夜|昨早|今天|今日|今早|今晚|今晨|明天|明日|明早|明晚|明晨|后天"
+)
+_DAY_PART = {"早": "早上", "晨": "早晨", "晚": "晚上", "夜": "夜里"}
 _TIME = re.compile(
     rf"(?P<part>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明晚|昨晚|昨夜|今早|明早|昨早)?\s{{0,5}}"
     rf"(?<!\d)(?P<hour>{_NUMBER})\s{{0,3}}"
@@ -150,6 +158,77 @@ def canonical_date(text: str, day: date) -> str:
     except (ValueError, OSError, OverflowError):
         return text
     return text[: match.start()] + day.isoformat() + text[match.end() :]
+
+
+def resolve_timing(
+    text: str, sources: Sequence[Message], *, when: str = "", pending: bool = False
+) -> tuple[str, float]:
+    """Anchor each relative day to the turn containing it, after checking the prose.
+
+    Args:
+        text: Accepted narrative with the original calendar expressions.
+        sources: Relevant source spans in chronological order.
+        when: A verified expression selecting the event or planned action.
+        pending: The speaker intends to act in the future.
+
+    Returns:
+        Dated prose and a search timestamp. An ambiguous day stays relative.
+    """
+    fallback = sources[-1].at
+    dates = time_phrases(text)
+    if not dates or (not when and all(t.startswith("每") for t in dates)):
+        return text, fallback
+    focus = when or ("" if pending and len(dates) > 1 else next(iter(dates)))
+    matches = [s for s in sources if focus and focus in s.text]
+    moment = fallback
+    if matches and all(
+        s.clock_known and (not s.zone or calendar_zone(s.zone)) for s in matches
+    ):
+        instants = {event_time(focus, s.at, pending, zone=s.zone) for s in matches}
+        if len(instants) == 1:
+            moment = instants.pop()
+    # A day and clock may have been provided in two adjacent turns.
+    elif focus and not matches:
+        for s in sources:
+            if s.clock_known and any(t in focus for t in time_phrases(s.text)):
+                moment = event_time(focus, s.at, pending, zone=s.zone)
+                break
+
+    def render(match: re.Match[str]) -> str:
+        phrase = match[0]
+        days: set[date] = set()
+        for s in sources:
+            if phrase not in s.text or not any(
+                m[0] == phrase for m in _RELATIVE_DAY.finditer(s.text)
+            ):
+                continue
+            if not s.clock_known or not calendar_zone(s.zone):
+                return phrase
+            day = local_time(s.at, s.zone).date()
+            if phrase in _DAY_OFFSETS:
+                day += timedelta(days=_DAY_OFFSETS[phrase])
+            elif weekday := _WEEKDAY.fullmatch(phrase):
+                # A bare weekday next to "next week" is relative to this week.
+                # Without such context, only the selected action has a direction.
+                if not _WEEK.search(s.text) and phrase not in focus:
+                    return phrase
+                if _WEEK.search(s.text):
+                    day = local_time(
+                        event_time("本" + phrase, s.at, zone=s.zone), s.zone
+                    ).date()
+                else:
+                    day = local_time(
+                        event_time(weekday[0], s.at, pending, zone=s.zone), s.zone
+                    ).date()
+            else:
+                day = local_time(event_time(phrase, s.at, zone=s.zone), s.zone).date()
+            days.add(day)
+        if len(days) != 1:
+            return phrase
+        return days.pop().isoformat() + _DAY_PART.get(phrase[-1], "")
+
+    dated = _RELATIVE_DAY.sub(render, text)
+    return dated if len(dated) <= 280 else text, moment
 
 
 def event_time(text: str, at: float, future: bool = False, *, zone: str = "") -> float:

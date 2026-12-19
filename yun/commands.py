@@ -183,7 +183,7 @@ def _mine(conn: sqlite3.Connection, access: Access) -> dict[int, str]:
     labels = {
         "assistant": "【自身回复】",
         "dialogue": "【对话经过】",
-        "reported": "【提及他人】",
+        "reported": "【转述，未经本人确认】",
     }
     return {
         r["id"]: f"· {labels.get(r['subject'], '')}{r['text'][:100]}"

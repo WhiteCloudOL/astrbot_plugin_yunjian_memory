@@ -13,7 +13,7 @@ from astrbot.core.star.filter.command import GreedyStr
 
 from .yun import PLUGIN, chat
 from .yun.commands import command
-from .yun.intake import Intake
+from .yun.intake import Intake, resolve
 from .yun.service import Memory
 from .yun.tools import tool
 from .yun.web import Dashboard
@@ -88,6 +88,48 @@ class YunJianMemory(Star):
         self.dashboard.unregister()
         await self.memory.close()
         logger.info("YunJian Memory stopped")
+
+    async def query_memories(
+        self,
+        event: AstrMessageEvent,
+        *,
+        user_id: str | None = None,
+        group_id: str | None = None,
+        source_session_id: str | None = None,
+        conversation_id: str | None = None,
+        query: str = "",
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Query summaries from another plugin using an authenticated host event.
+
+        Args:
+            event: Current AstrBot event, used for identity and persona resolution.
+            user_id: Exact source account ID.
+            group_id: Exact source group ID.
+            source_session_id: Complete AstrBot source session identifier (UMO).
+            conversation_id: Exact source conversation ID.
+            query: Optional literal text to find in summaries.
+            limit: Maximum number of results, from 1 to 20.
+
+        Returns:
+            Summaries matching all selectors and the caller's scope. Only the
+            shared recall requester list is bypassed. No tool is registered.
+
+        Raises:
+            ValueError: Identity resolution fails or selectors are missing or invalid.
+        """
+        target = {
+            key: value
+            for key, value in (
+                ("user_id", user_id),
+                ("group_id", group_id),
+                ("source_session_id", source_session_id),
+                ("conversation_id", conversation_id),
+            )
+            if value is not None
+        }
+        who = await resolve(self.memory, event)
+        return await self.memory.query_memories(who, target, query, limit)
 
     @filter.custom_filter(PassiveFilter, False, priority=100)
     async def observe_message(self, event: AstrMessageEvent) -> None:

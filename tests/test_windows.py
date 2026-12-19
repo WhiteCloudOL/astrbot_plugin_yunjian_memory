@@ -833,7 +833,7 @@ async def test_long_window_survives_restart_and_caps_all_persisted_outputs(tmp_p
             == datetime.fromisoformat("2026-12-19T15:30:00+08:00").timestamp()
         )
         assert drafts[0].valid_from == at + 2
-        assert drafts[0].text == "明天下午三点半约好去拿报告，在东门等小林"
+        assert drafts[0].text == "2026-12-19下午三点半约好去拿报告，在东门等小林"
 
         def commit(c):
             # Recheck the effective cap even for a stale worker with a larger budget.
@@ -968,6 +968,15 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
             user_id="guest",
             source_session_id="adapter:GroupMessage:elsewhere",
         )
+        restricted = await mem.access(other)
+        assert not await lookup(other, "乌龙茶")
+        snapshot_before = await mem.db.read(snapshot)
+        intake_epoch = mem.intake_epoch
+        await mem.configure(
+            {**mem.config, "shared_recall_whitelist": ["guest"]}, version(mem.config)
+        )
+        assert not restricted.valid and mem.intake_epoch == intake_epoch
+        assert await mem.db.read(snapshot) == snapshot_before
         assert "乌龙茶" in await lookup(other, "乌龙茶")
         assert "其他用户" in await lookup(other, "乌龙茶")
         assert not await lookup(other, "我喜欢喝什么")
@@ -977,6 +986,16 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
         assert "乌龙茶" in await lookup(another, "乌龙茶")
         await change("persona_user")
         assert "乌龙茶" in await lookup(other, "乌龙茶")
+        permitted = await mem.access(other)
+        await mem.configure(
+            {
+                **mem.config,
+                "shared_recall_mode": "blacklist",
+                "shared_recall_blacklist": ["guest"],
+            },
+            version(mem.config),
+        )
+        assert not permitted.valid and not await lookup(other, "乌龙茶")
         assert (
             await mem.db.read(
                 lambda c: c.execute(

@@ -27,7 +27,7 @@ CREATE TABLE memories(
     source TEXT NOT NULL, supersedes INTEGER REFERENCES memories(id) ON DELETE SET NULL,
     revision INTEGER NOT NULL DEFAULT 1, dedup_key TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '', recalled_at REAL,
-    manual_archive INTEGER NOT NULL DEFAULT 0
+    manual_archive INTEGER NOT NULL DEFAULT 0, subject_name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX memory_access ON memories(audience, state, event_at DESC);
 CREATE INDEX memory_slot ON memories(audience, owner_id, subject, attribute, valid_from DESC);
@@ -72,6 +72,7 @@ CREATE TABLE evidence(
     processed INTEGER NOT NULL DEFAULT 0, provider TEXT NOT NULL DEFAULT '',
     turn_id TEXT NOT NULL DEFAULT '', timezone TEXT NOT NULL DEFAULT '',
     summary_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
+    clock_known INTEGER NOT NULL DEFAULT 0,
     CHECK(processed=0 OR text=''),
     UNIQUE(thread,message_id,role)
 );
@@ -152,6 +153,16 @@ CREATE INDEX evidence_persona ON evidence(persona_id, processed);
 
 def install_windows(conn: sqlite3.Connection) -> None:
     """Keep transient speaker hints separate from durable, ID-only dependencies."""
+    if "subject_name" not in {
+        r[1] for r in conn.execute("PRAGMA table_info(memories)")
+    }:
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN subject_name TEXT NOT NULL DEFAULT ''"
+        )
+    if "clock_known" not in {r[1] for r in conn.execute("PRAGMA table_info(evidence)")}:
+        conn.execute(
+            "ALTER TABLE evidence ADD COLUMN clock_known INTEGER NOT NULL DEFAULT 0"
+        )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS window_inputs("
         "evidence_id INTEGER PRIMARY KEY REFERENCES evidence(id) ON DELETE CASCADE,"

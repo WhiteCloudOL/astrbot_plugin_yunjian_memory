@@ -11,8 +11,10 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 NAME = "astrbot_plugin_yunjian_memory"
 ROOT = Path(__file__).resolve().parents[2]
@@ -524,6 +526,7 @@ async def check(
                     **settings["values"],
                     "prompt_search": "先找当前发言者的相关线索",
                     "prompt_inject": "只引用可靠片段 <线索>",
+                    "shared_recall_whitelist": [identity["user_id"]],
                 },
                 "version": settings["version"],
                 "confirm": True,
@@ -564,6 +567,9 @@ async def check(
             )
             assert settings["values"]["max_tokens"] == values["max_tokens"], preset
             assert settings["values"]["activity_log"] == "详细", preset
+            assert settings["values"]["shared_recall_whitelist"] == [
+                identity["user_id"]
+            ]
             same = await post(
                 "lab",
                 {
@@ -617,6 +623,7 @@ async def check(
                 "values": {
                     **settings["values"],
                     **settings["presets"]["balanced"],
+                    "shared_recall_whitelist": [],
                     "tool_remember": True,
                 },
                 "version": settings["version"],
@@ -677,7 +684,13 @@ async def check(
             await asyncio.sleep(0.05)
         else:
             raise AssertionError("Automatic memory did not appear in the Dashboard")
-        assert len(found) == 1 and found[0]["text"] == "昨晚又做噩梦"
+        zone = ZoneInfo(context.get_config(incoming.unified_msg_origin)["timezone"])
+        sent = datetime.fromtimestamp(incoming.message_obj.timestamp, zone)
+        previous = sent.date() - timedelta(days=1)
+        assert (
+            len(found) == 1 and found[0]["text"] == f"同名测试{previous}晚上又做噩梦"
+        ), found
+        assert found[0]["subject_name"] == "同名测试"
         assert any(
             entry["plugin_name"] == NAME
             and entry["level"] == "INFO"

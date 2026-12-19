@@ -52,6 +52,16 @@ _THIRD = re.compile(
     r"老师|导师|同桌|搭档|他|她|它|猫|狗)的?(?:姓名|名字|生日|住处|职业|喜好|口味)"
     r"|(?:他|她|它)(?:喜欢|爱吃|常用|爱喝)"
 )
+_QUESTION_LEAD = re.compile(
+    r"^(?:请问|请你|你还记得|还记得|我记得|记得|你知道吗?|我想(?:知道|了解|问问?|听听|看看)|"
+    r"(?:能不能|能|可以|请)?(?:告诉我|帮我|给我|替我)|(?:查查?|说说|问|看看|回忆)(?:一下)?|"
+    r"(?:其他|别的|别|另一个|上个|这个)?群(?:聊)?里(?:的)?|以前提到的|上次提到的|关于|[,，\s]){1,6}"
+)
+_NAMED_SUBJECT = re.compile(
+    r"^([\u3400-\u9fffa-z][\u3400-\u9fffa-z0-9·_-]{0,15}?)"
+    r"(?=(?:的|平时|一般|通常|以前|现在|还|有|最|能|会|不|常|爱|有什么|有哪些){0,3}"
+    r"(?:喜欢|偏好|讨厌|吃|喝|忌口|口味|住在|生日|家乡|职业|爱好|习惯|常用))"
+)
 _HINT = re.compile(
     r"记得|记不记得|回忆|想得起|想起来|翻(?:一翻|一下)?(?:记录|历史)|"
     r"说过|提过|提到|聊过|讲过|介绍过|告诉过|记忆|当时|那次|remember|recall|remind me"
@@ -284,6 +294,8 @@ class Query:
     excluded: tuple[int, ...] = ()
     summaries_only: bool = False
     omit_echo: bool = False
+    named_subject: str = ""
+    first_person: bool = False
 
     def where(self, access: Access, now: float) -> tuple[str, list]:
         """Produce one parameterized visibility filter shared by all retrieval paths."""
@@ -298,20 +310,32 @@ class Query:
                 "m.persona_id=? AND m.source_session_id<>'' AND m.source_session_id<>?"
             )
             args.extend((who.persona_id, who.source_session_id))
-        if self.speaker or re.search(
-            r"(?<![帮替给让向])我(?!们|想知道|想听|想了解|想问|问一下|记得|想看看|要查)"
-            r"|\b(?:my|mine)\b",
-            self.original,
-            re.I,
-        ):
+        if self.speaker or self.first_person:
             clauses.append(f"(m.owner_id=? OR {participant_sql()} IS NOT NULL)")
             args.extend((access.identity.owner, access.identity.owner))
             if self.speaker:
                 clauses.append("m.subject NOT IN ('assistant','dialogue','reported')")
+            elif (
+                not self.third_party
+                and not self.mention
+                and not re.search(
+                    r"转述|提到|提过|说过|告诉|听说|聊到|谈到", self.original
+                )
+            ):
+                clauses.append("m.subject<>'reported'")
+        if self.named_subject:
+            # A literal subject can only narrow already authorized records.
+            # It never resolves to a principal, even for an exact nickname.
+            clauses.append(
+                "(lower(m.subject_name)=? OR (m.subject_name='' AND instr(lower(m.text),?)>0))"
+            )
+            args.extend([self.named_subject, self.named_subject])
         if self.own_reply:
             clauses.append("m.subject IN ('assistant','dialogue')")
-        elif not self.third_party and {"profile", "preference"}.intersection(
-            self.kinds
+        elif (
+            not self.third_party
+            and not self.named_subject
+            and {"profile", "preference"}.intersection(self.kinds)
         ):
             clauses.append("m.subject NOT IN ('assistant','dialogue','reported')")
         if not access.admin:
@@ -538,6 +562,44 @@ def analyze(
     complex_query = compare or bool(_MULTI.search(value) or _DETAIL.search(value))
     personal = explicit or history or bool(_PERSONAL.search(value))
     third_party = bool(_THIRD.search(value))
+    named_subject = ""
+    # A request such as "tell me about Lin" does not make the caller its subject.
+    question = _QUESTION_LEAD.sub("", normalize(original))
+    first_person = bool(
+        re.search(
+            r"(?<![帮替给让向])我(?!们|想知道|想听|想了解|想问|问一下|记得|想看看|要查)"
+            r"|\b(?:my|mine)\b",
+            question,
+        )
+    )
+    if (
+        not browse
+        and not own_reply
+        and (named := _NAMED_SUBJECT.search(_QUESTION_LEAD.sub("", untimed)))
+    ):
+        candidate = named[1]
+        if (
+            not _FILLER.search(candidate)
+            and not _HABITUAL.search(candidate)
+            and not re.search(
+                r"本人|一般|有时|常常|会不会|不再|改成|[按把让给的]$", candidate
+            )
+            and candidate
+            not in {
+                "最",
+                "爱",
+                "不",
+                "能",
+                "常",
+                "可以",
+                "他",
+                "她",
+                "它",
+                "比较",
+                "经常",
+            }
+        ):
+            named_subject = candidate
     if owner := re.search(
         r"([\u3400-\u9fffa-z0-9]{1,14})的(?:姓名|名字|生日|住址|昵称|职业|喜好|口味)",
         untimed,
@@ -691,6 +753,8 @@ def analyze(
         end=end,
         historical=history,
         third_party=third_party,
+        named_subject=named_subject,
+        first_person=first_person,
         topic=topic,
         archive=history or explicit or raw,
         compare=compare,

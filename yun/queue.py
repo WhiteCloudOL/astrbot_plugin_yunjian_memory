@@ -50,6 +50,7 @@ def _message(row: sqlite3.Row) -> Message:
         Identity.from_row(row),
         row["label"],
         row["mention"],
+        clock_known=bool(row["clock_known"]),
     )
 
 
@@ -468,6 +469,7 @@ def capture(
     reply_to: str = "",
     label: str = "",
     mention: str = "",
+    clock_known: bool = True,
     progress: CaptureProgress | None = None,
 ) -> bool:
     """Admit an informative user fragment, enforcing opt-out even on a queued write."""
@@ -507,6 +509,7 @@ def capture(
         reply_to=reply_to,
         provider=provider,
         zone=zone,
+        clock_known=clock_known,
         link=link,
     )
     if message is None:
@@ -517,7 +520,7 @@ def capture(
         (
             message.id,
             bucket,
-            speaker_label(label, who.user_id) if who.group_id else "",
+            speaker_label(label, who.user_id) if role == "user" else "",
             mention,
         ),
     )
@@ -856,6 +859,17 @@ def commit_batch(
         # Source order, never model output order, determines attribution.
         parts = [m for m in messages if m.id in origin]
         ref = next((m for m in parts if m.role == "user"), parts[0])
+        if draft.subject_name and (
+            draft.subject_name not in draft.text
+            or speaker_label(draft.subject_name, "") != draft.subject_name
+            or (
+                draft.subject == "reported"
+                and not any(
+                    m.role == "user" and draft.subject_name in m.text for m in parts
+                )
+            )
+        ):
+            continue
         who = ref.identity
         if who is None:
             continue

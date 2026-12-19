@@ -11,9 +11,9 @@ from typing import Any, TypeGuard
 from ..access import digest
 from ..config import DEFAULTS
 from ..prompts import extraction_prompt
-from .dates import event_time, local_time, time_phrases
+from .dates import local_time, resolve_timing, time_phrases
 from .local import manual
-from .quality import clean, collectible, explicit_body
+from .quality import clean, collectible, direct_statement, explicit_body, speaker_label
 from .synopsis import ACTOR, UnboundCandidate, synopsis
 from .types import KINDS, Draft, ExtractionStats, Message, OutputTruncated, Settings
 
@@ -37,6 +37,7 @@ _FACT_FIELDS = {
     "whole",
     "part",
     "about",
+    "target",
     "kind",
     "importance",
     "confidence",
@@ -97,6 +98,11 @@ _ALIASES: dict[str, str] = {
     "记忆": "note",
     "重要性": "importance",
     "置信度": "confidence",
+    "事实主体": "target",
+    "subject_name": "target",
+    "主体": "target",
+    "计划状态": "plan_status",
+    "时间": "time",
 }
 
 
@@ -225,11 +231,31 @@ def _decode(raw: str) -> dict[str, Any]:
             "attribute",
             "value",
             "about",
+            "target",
             "plan_status",
             "reply",
             "entities",
         ):
             if row.get(key) in (None, ""):
+                row.pop(key, None)
+        if row.get("about") in ("reported", "other", "转述", "他人"):
+            row["about"] = "third_party"
+        if "target" in row:
+            if not isinstance(row["target"], str):
+                raise UnboundCandidate("Invalid subject label")
+            target = row["target"].strip()
+            if target in {"self", "本人", "对方", "我"}:
+                row.pop("target")
+            else:
+                row["about"] = "third_party"
+                row["target"] = target
+        if row.get("about") == "third_party" and row.get("kind") not in (
+            "core",
+            "summary",
+        ):
+            # A statement about someone else can never update the speaker's slots.
+            row["kind"] = "episode"
+            for key in ("attribute", "value", "plan_status", "historical", "entities"):
                 row.pop(key, None)
         if "note" in row or "reply" in row:
             for key, default in (("confidence", 0.65), ("importance", 0.5)):
@@ -315,6 +341,26 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
             raise _MissingExcerpt("Unknown clause")
     elif whole:
         quote = message.text
+        # Independent fields in the same message may share an evidence ID.
+        # A unique literal value can narrow the support to one clause. Explicit
+        # selections and repeated values still require the full span checks.
+        value = item.get("value")
+        if (
+            kind in _SLOTS
+            and not ({"quote", "whole", "part"} & item.keys())
+            and isinstance(value, str)
+            and value.strip()
+            and message.text.count(value) == 1
+            and not re.search(
+                r"(?:改|换|变)(?:成|为|喝|吃|用|回)|不再|instead|switched",
+                message.text,
+                re.I,
+            )
+        ):
+            for match in re.finditer(r"[^，,。！？!?；;\n]+", message.text):
+                if value in match[0]:
+                    quote, offset = match[0], match.start()
+                    break
     if "quote" in item and item["quote"] != quote:
         raise UnboundCandidate("Conflicting excerpt")
     if kind not in KINDS or not isinstance(quote, str) or not 1 <= len(quote) <= 32768:
@@ -383,13 +429,37 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
     ]
     if message.role == "assistant":
         subject = "assistant"
+    target = item.get("target", "")
+    if target and (
+        subject != "reported"
+        or message.role != "user"
+        or speaker_label(target, "") != target
+        or target not in text
+    ):
+        raise UnboundCandidate("Unverified subject label")
     if subject != "self" and kind not in _EXPERIENCES:
         raise UnboundCandidate("Personal fields require a first-person source")
     if subject in {"reported", "assistant"} and (attribute or value or status):
         raise UnboundCandidate("Invalid source attribution")
     if kind in _SLOTS:
+        if (
+            kind == "preference"
+            and attribute not in _SLOTS[kind]
+            and (not attribute or attribute.startswith("preference."))
+        ):
+            # Custom category names have no authority to create new slots.
+            attribute = "preference.like"
         if attribute not in _SLOTS[kind] or not value.strip():
             raise UnboundCandidate("Invalid fact attribute")
+        if not direct_statement(text) or (
+            not re.search(r"我|咱|本人|自己|\b(?:I|my)\b", text, re.I)
+            and re.match(
+                r"^(?!(?:平时|一向|最近|现在|以前|一直|通常|常常|喜欢|不|最|只|很|爱|偏好|常|想|更|也|已经|从来|以后))"
+                r"[\u4e00-\u9fff]{1,12}?(?:不吃|不喝|喜欢|讨厌|爱吃|爱喝|住在|叫做|名叫|生日|说过|表示)",
+                text,
+            )
+        ):
+            raise UnboundCandidate("Unverified personal attribution")
     elif kind == "plan":
         if (
             attribute not in {"", "plan"}
@@ -441,19 +511,50 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
             for name, node, label in tags
         ]
     confidence = _score(item.get("confidence"))
-    event_at = event_time(text, message.at, status == "pending", zone=message.zone)
+    support = replace(message, text=text)
+    note = item.get("note")
+    if (
+        kind == "preference"
+        and isinstance(note, str)
+        and text != message.text.rstrip("。；;！!.")
+        and not ({"quote", "part", "whole"} & item.keys())
+    ):
+        # Some providers put the habit in value and an exception in note.
+        # Keep only the model-selected, source-bound preference statement.
+        clauses = [
+            part.strip() for part in re.split(r"[，,。；;\n]", note) if value in part
+        ]
+        if (
+            len(clauses) == 1
+            and clauses[0] != note
+            and not any(
+                word in note and word not in clauses[0] for word in time_phrases(text)
+            )
+        ):
+            note = clauses[0]
+        elif (
+            value not in note
+            and polarity == -1
+            and re.search(r"不|从未|拒绝|never\b|don't\b", value, re.I)
+            and value in text
+            and len(value) >= 3
+        ):
+            note = value
     text = synopsis(
-        item.get("note"),
+        note,
         [text],
         actors=(message.actor,) if message.actor else (),
         polarity=polarity,
-        required=[value, *(name for name, _, _ in tags)],
+        required=[value, target, *(name for name, _, _ in tags)],
         narrative=(
-            (kind in _EXPERIENCES | {"fact"} and not attribute)
-            or (kind == "plan" and not value and status == "pending")
+            (kind in _EXPERIENCES | {"fact"} and not attribute) or kind == "plan"
         )
         and not tags
         and not ({"quote", "part", "whole"} & item.keys()),
+        progress=status,
+    )
+    text, event_at = resolve_timing(
+        text, [support], when=when, pending=status == "pending"
     )
     if kind == "plan" and not value:
         value = text[:128]
@@ -473,6 +574,7 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
         kind,
         (message.id,),
         subject=subject,
+        subject_name=target,
         attribute=attribute,
         value=value,
         polarity=polarity,
@@ -531,6 +633,15 @@ def _window_note(item: dict, evidence: dict[int, Message], config: Settings) -> 
         text = f"{when}，{text}"
     if clean(text) != text:
         raise UnboundCandidate("Unsafe window note")
+    target = item.get("target", "")
+    if target and (
+        subject != "reported"
+        or speaker_label(target, "") != target
+        or target not in text
+        or not any(target in m.text for m in messages.values())
+    ):
+        raise UnboundCandidate("Unverified reported subject")
+    text, moment = resolve_timing(text, list(messages.values()), when=when or "")
     return Draft(
         text,
         "summary"
@@ -539,9 +650,10 @@ def _window_note(item: dict, evidence: dict[int, Message], config: Settings) -> 
         evidence_ids=(),
         window_ids=tuple(messages),
         subject=subject,
+        subject_name=target,
         importance=_score(item.get("importance")),
         confidence=_score(item.get("confidence")),
-        event_at=event_time(text, latest.at, zone=latest.zone),
+        event_at=moment,
         valid_from=latest.at,
         model_reviewed=True,
     )
@@ -590,7 +702,17 @@ def _parse(
         if scene and (
             kind not in {"episode", "summary"}
             or set(item)
-            - {"kind", "evidence", "note", "time", "importance", "confidence", "about"}
+            - {
+                "kind",
+                "evidence",
+                "note",
+                "time",
+                "importance",
+                "confidence",
+                "about",
+                "target",
+                "plan_status",
+            }
         ):
             stats.summary_rejected = True
             continue
@@ -619,7 +741,16 @@ def _parse(
             and kind == "summary"
             and config.get("auto_summary", True)
             and set(item)
-            <= {"evidence", "kind", "note", "importance", "confidence", "time", "about"}
+            <= {
+                "evidence",
+                "kind",
+                "note",
+                "importance",
+                "confidence",
+                "time",
+                "about",
+                "target",
+            }
         ):
             # A single authorized speaker can support an ordinary observation,
             # never a dialogue, profile field or synthetic second source.
@@ -652,6 +783,7 @@ def _parse(
                 "evidence",
                 "kind",
                 "about",
+                "target",
                 "note",
                 "reply",
                 "importance",
@@ -764,8 +896,30 @@ def _parse(
         attribute = item.get("attribute", "")
         value = item.get("value", "")
         status = item.get("plan_status", "")
+        target = item.get("target", "")
+        if scene and (roles != {"user"} or len({m.identity for m in parts}) != 1):
+            # Group follow-ups belong in the narrative, never the first
+            # participant's personal plan index.
+            status = ""
         if (
             (len({m.identity for m in parts}) > 1 and (attribute or value or status))
+            or (
+                target
+                and (
+                    roles != {"user"}
+                    or speaker_label(target, "") != target
+                    or not any(target in m.text for m in parts)
+                )
+            )
+            or (
+                status
+                and (
+                    not isinstance(status, str)
+                    or status not in {"pending", "completed", "cancelled", "unknown"}
+                    or roles != {"user"}
+                    or item.get("about") == "third_party"
+                )
+            )
             or not isinstance(attribute, str)
             or not isinstance(status, str)
             or not isinstance(value, str)
@@ -814,9 +968,10 @@ def _parse(
                 note,
                 [m.text for m in parts],
                 actors=tuple(m.actor for m in parts if m.actor),
-                required=[value],
-                narrative=not attribute and not value and not status,
+                required=[value, target],
+                narrative=not attribute and not value,
                 event_date=when if not (attribute or value or status) else None,
+                progress=status,
             )
         except UnboundCandidate:
             stats.summary_rejected = True
@@ -833,18 +988,9 @@ def _parse(
         )
         occupied.update(refs)
         selected = [s for s in selected if s[1] not in refs]
-        dates = time_phrases(text)
-        timed = next(
-            (
-                m
-                for m in parts
-                if any(t in date for t in time_phrases(m.text) for date in dates)
-            ),
-            None,
+        text, moment = resolve_timing(
+            text, parts, when=when, pending=status == "pending"
         )
-        moment = parts[-1].at
-        if timed:
-            moment = event_time(text, timed.at, status == "pending", zone=timed.zone)
         source_ids = tuple(dict.fromkeys(m.id for m in parts))
         selected.append(
             (
@@ -856,6 +1002,7 @@ def _parse(
                     "summary" if len(source_ids) > 1 else "episode",
                     source_ids,
                     subject=subject,
+                    subject_name=target,
                     attribute=attribute if not status else "",
                     value=value if not status else "",
                     plan_status=status,
@@ -893,33 +1040,62 @@ def _parse(
     drafts = [s[3] for s in sorted(ranked, key=lambda s: s[1:3])]
     # Only the authenticated sender of an input can supply a display name.
     # Equal nicknames stay distinguishable. Never send the mapping to the LLM.
-    labels: dict[str, str] = {}
-    for msg in evidence.values():
-        if msg.actor and msg.actor != "我":
-            labels[msg.actor] = msg.label or labels.get(msg.actor, "")
-    if labels:
-        repeated = Counter(labels.values())
-        names = {
-            actor: label
-            for actor, label in labels.items()
-            if label and repeated[label] == 1
-        }
-        for index, draft in enumerate(drafts):
-            rendered = ACTOR.sub(lambda m: names.get(m[0], m[0]), draft.text)
-            if (
-                rendered != draft.text
-                and len(rendered) <= 200
-                and clean(rendered) == rendered
-            ):
-                drafts[index] = replace(
-                    draft,
-                    text=rendered,
-                    value=rendered[:128]
-                    if draft.kind == "plan" and draft.value == draft.text[:128]
-                    else draft.value,
-                )
+    drafts = _render_authors(drafts, evidence)
     stats.selected = len({ref for draft in drafts for ref in draft.evidence_ids})
     return drafts
+
+
+def _render_authors(drafts: list[Draft], evidence: dict[int, Message]) -> list[Draft]:
+    """Render trusted nicknames locally without using them as identity keys."""
+    sources = {m.id: m for m in evidence.values()}
+    labels: dict[str, str] = {}
+    for msg in sources.values():
+        if msg.identity and msg.role == "user" and msg.label:
+            label = speaker_label(msg.label, msg.identity.user_id)
+            if label:
+                labels[msg.actor or "对方"] = label
+    repeated = Counter(labels.values())
+    names = {a: name for a, name in labels.items() if repeated[name] == 1}
+    result = []
+    for draft in drafts:
+        user_turns = [sources[n] for n in draft.origin_ids if sources[n].role == "user"]
+        actors = {m.actor or "对方" for m in user_turns}
+        author = names.get(next(iter(actors)), "") if len(actors) == 1 else ""
+        rendered = ACTOR.sub(lambda m: names.get(m[0], m[0]), draft.text)
+        if "对方" in names:
+            rendered = rendered.replace("对方", names["对方"])
+        target = draft.subject_name
+        if draft.subject == "self" and author:
+            target = author
+            if not rendered.startswith(author) and not (
+                actors & set(ACTOR.findall(draft.text))
+            ):
+                predicate = re.sub(r"^(?:我(?!们)|对方)", "", rendered)
+                if draft.kind == "profile" and predicate.startswith(
+                    ("名字", "生日", "职业", "昵称", "姓名")
+                ):
+                    predicate = "的" + predicate
+                rendered = author + predicate
+            elif rendered.startswith(author + "自述"):
+                rendered = author + rendered[len(author) + 2 :].removeprefix("自己")
+        elif draft.subject == "interaction" and author and rendered.startswith(author):
+            target = author
+        elif draft.subject == "reported" and author and not rendered.startswith(author):
+            rendered = author + "提到" + rendered
+        if len(rendered) > 320 or clean(rendered) != rendered:
+            result.append(draft)
+            continue
+        result.append(
+            replace(
+                draft,
+                text=rendered,
+                subject_name=target,
+                value=rendered[:128]
+                if draft.kind == "plan" and draft.value == draft.text[:128]
+                else draft.value,
+            )
+        )
+    return result
 
 
 def _window(messages: list[Message]) -> tuple[list[dict[str, Any]], dict[int, Message]]:
@@ -947,6 +1123,8 @@ def _window(messages: list[Message]) -> tuple[list[dict[str, Any]], dict[int, Me
             "date": sent.isoformat(timespec="seconds"),
             "weekday": "星期" + "一二三四五六日"[sent.weekday()],
         }
+        if not msg.clock_known:
+            row["date_source"] = "接收时间，保留相对日期"
         if msg.identity and msg.identity.group_id:
             actor = (
                 "我"

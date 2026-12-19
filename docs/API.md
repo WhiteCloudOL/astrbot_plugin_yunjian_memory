@@ -1,11 +1,36 @@
-# 云笺记忆管理接口
+# 云笺记忆接口
+
+## 插件间查询
+
+在同一 AstrBot 进程中，通过已启用的云笺实例调用 `query_memories`。传入当前真实消息事件，插件会解析发起者、人格和平台。这个方法只供 Python 插件直接调用，不注册为 Agent 工具、聊天命令或 Web 路由
+
+```python
+plugin = self.context.get_registered_star("astrbot_plugin_yunjian_memory")
+if plugin and plugin.activated and plugin.star_cls:
+    records = await plugin.star_cls.query_memories(
+        event,
+        user_id="1001",
+        group_id="2002",
+        query="报告",
+        limit=5,
+    )
+```
+
+- 至少传入一个非空字符串标识。`user_id` 精确匹配记忆的来源账号，`group_id` 匹配来源群，`source_session_id` 匹配完整 UMO，`conversation_id` 匹配对话窗口。多项同时满足。昵称、转述中的当事人和自由文本都不能代替这些标识
+- `query` 可省略，按摘要正文做字面包含匹配，最多 256 字。`limit` 为 1–20 的整数，默认 5。按生效时间倒序返回。缺少标识、格式无效或事件身份无法核实时抛出 `ValueError`
+- 返回字典列表，各项包含 `id`、`revision`、`text`、`kind`、`subject`、`subject_name`、`plan_status`、四个来源标识、`scope`、`event_at`、`valid_from` 和 `valid_to`。时间为 Unix 秒。无匹配或无权访问时返回空列表
+- 本接口只跳过**共享查询名单**，调用者仍受默认检索范围、固定授权、暂停、准入和强制隔离约束。结果必须来自同一平台、适配器、Bot 配置和人格。示例中，若范围为「用户」，其他账号不能借此读取 1001 的个人记录
+- 仅读取有效摘要，不调用模型，不注入聊天，不强化记忆。只将可信业务逻辑确认的 ID 用作参数，避免把接口直接转发给聊天模型
+
+## 管理页接口
 
 管理页通过宿主 Bridge 的 `apiPost(endpoint, payload)` 发送 JSON。所有端点只对经宿主身份核验的 Dashboard 管理员开放。成功直接返回下列对象，错误采用 AstrBot 的 error_response。时间均为 Unix 秒，记录 id 为整数，身份标识为字符串，无群聊等情况用空串。比例为 0–1。危险操作需要明确显示影响范围并二次确认后提交 `confirm: true`。
 
 ## 公共对象
 
 - Identity 含 platform_id、adapter_id、bot_id、persona_id、user_id、group_id、conversation_id、source_session_id。前五个必填。新建记录需显式指定，实验室可以从已有身份中选择并覆盖字段。
-- Memory 包含 Identity 和 id、text、kind、scope、visibility、state、attribute、value、subject、plan_status、source、event_at、created_at、updated_at、valid_from、valid_to（可 null）、reinforced_at、stability、reinforcements、importance、confidence、pinned（boolean）、activity、half_life（天，固定为 null）、revision。
+- Memory 包含 Identity 和 id、text、kind、scope、visibility、state、attribute、value、subject、subject_name、plan_status、source、event_at、created_at、updated_at、valid_from、valid_to（可 null）、reinforced_at、stability、reinforcements、importance、confidence、pinned（boolean）、activity、half_life（天，固定为 null）、revision
+  `user_id` 是来源账号，`subject_name` 是正文中可核实的当事人称呼，最长 24 个字符，未知时为空串。`reported` 表示发言者转述他人的情况。导入和合并保留归属，称呼不能授予权限
   `subject` 区分 self、assistant、dialogue、reported、interaction 等。`default` 表示普通记忆，按当前检索范围读取。`persona_user`、`session`、`user` 分别代表同人格跨会话、会话、用户。会话使用 `source_session_id`，对话 ID 仅作来源信息
 - kind 可为 working/status/emotion/episode/preference/relation/important/core/fact/profile/plan/summary。state 可为 active/fading/dormant/archived/superseded/expired。scope 可为 default/persona_user/session/user/group/persona/bot/custom。visibility 为 default/private/group/public/custom，由 scope 与来源派生。自定义规则通过设置指定授权对象。
 - Filters 可有 q、semantic（bool，默认 false，使用模型）、persona_id、user_id、platform_id、bot_id、conversation_id、source_session_id、group_id、kind、scope、visibility、state、min_importance、start、end、pinned、ids（整数数组），空值省略。分页 page 从 1 开始，size 1–100，sort 为 updated_at/created_at/event_at/importance，order 为 desc/asc。
@@ -50,6 +75,7 @@
 - 设置接口中的 `commands_enabled` 是布尔值，默认 `true`。仅 AstrBot 管理员可以使用聊天命令及别名，关闭后云笺对命令保持静默。切换预设时保留当前值
 - `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围
 - `auto_capture` 控制两条自动路径。`full_capture`、`capture_whitelist_enabled`、`capture_sessions`、`capture_replies`、`instant_llm` 分别控制全量采集、白名单启用、会话标识、已送达回复与即时提取。`extract_detail` 和 `extract_limit` 控制提取侧重和每窗写入上限。`default_scope` 决定普通记忆的当前检索范围，切换后对已入库的普通记忆生效
+- `shared_recall_restricted` 默认开启，`shared_recall_mode` 为 `whitelist` 或 `blacklist`，默认前者。`shared_recall_whitelist` 和 `shared_recall_blacklist` 各存一份发起查询的用户 ID 列表。白名单为空时所有人受限，黑名单为空时所有人可按原权限查询
 - `preview_prompt` {field,values} → {text,estimated_tokens,counter}。仅管理员可用。接受提示词及提取相关的 `auto_summary`、`capture_replies`、`extract_detail`、`extract_limit`、`model_min_confidence`。使用虚构示例，优先用 AstrBot 估算。不读取真实聊天、不保存、不调用模型
 - `configure` {values,version,confirm:true} → 同 settings。版本不一致需刷新。`use_llm` 控制自动提取，`instant_llm` 控制新消息是否独立处理，`model_min_confidence` 控制最低分。八项 `prompt_*` 为纯文本，留空使用默认值。导入导出经过本地草稿及预览，保存前仍由服务端复核
 - `maintenance` {action: backup|restore|remove_backup|reindex|maintain|summarize|check|retry, name?:string,id?:number,confirm?} → {message:string}。restore/remove_backup/reindex 需确认，备份名只能取下面的列表，retry 需失败任务 id。恢复会先备份现状并执行删除保护。 retry 在活跃容量、来源、现行策略及保留期均允许时开启新一轮有限尝试。`instant` 和 `extract` 分别表示即时和批量任务。

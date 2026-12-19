@@ -159,7 +159,25 @@ async function apply(action: BatchAction) {
           <span class="badge" :class="memory.state"><i class="dot" />{{ states[memory.state] }}</span>
         </div>
         <p class="body-text pre">{{ memory.text }}</p>
-        <dl v-if="memory.attribute || memory.plan_status" class="kv">
+        <dl
+          v-if="
+            memory.attribute || memory.plan_status || memory.subject_name || memory.subject === 'reported'
+          "
+          class="kv"
+        >
+          <template v-if="memory.subject === 'reported'">
+            <dt>发言者</dt>
+            <dd>
+              <QQBadge v-if="isQQ(memory)" :identity="memory" show-id />
+              <template v-else>{{ memory.user_id }}</template>
+            </dd>
+            <dt>当事人</dt>
+            <dd>{{ memory.subject_name || '未指明' }}<span class="hint"> · 转述，未经本人确认</span></dd>
+          </template>
+          <template v-else-if="memory.subject_name">
+            <dt>当事人</dt>
+            <dd>{{ memory.subject_name }}</dd>
+          </template>
           <template v-if="memory.attribute"
             ><dt>关联事实</dt>
             <dd>
@@ -176,7 +194,11 @@ async function apply(action: BatchAction) {
           >
           <template v-if="memory.plan_status"
             ><dt>计划进度</dt>
-            <dd>{{ planStates[memory.plan_status] }}</dd></template
+            <dd>
+              {{
+                memory.plan_status === 'pending' ? '计划中，尚未确认完成' : planStates[memory.plan_status]
+              }}
+            </dd></template
           >
         </dl>
         <div class="row wrap tight">

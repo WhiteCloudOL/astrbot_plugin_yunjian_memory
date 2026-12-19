@@ -82,7 +82,17 @@ const matching = computed(() => {
             s.toLowerCase().includes(term),
           ),
       )
-      const basic = entries.filter((k) => !!term || !g.advanced.includes(k))
+      const basic = entries.filter((k) => {
+        if (term) return true
+        if (k === 'shared_recall_mode') return draft.value.shared_recall_restricted
+        if (k === 'shared_recall_whitelist' || k === 'shared_recall_blacklist')
+          return (
+            (draft.value.shared_recall_restricted &&
+              k === 'shared_recall_' + draft.value.shared_recall_mode) ||
+            invalid(k, normalizedDraft.value[k], data.value)
+          )
+        return !g.advanced.includes(k)
+      })
       return { ...g, basic, advanced: term ? [] : g.advanced }
     })
     .filter((g) => (term ? g.basic.length : g.key === group.value))
@@ -96,6 +106,18 @@ const changedKeys = computed(() =>
   ),
 )
 const backgroundSlots = computed(() => Math.max(1, Number(draft.value.model_concurrency) - 1))
+const sharing = computed(() => {
+  const open = '所有人都可在现有检索范围内跨用户、跨群查询'
+  if (!draft.value.shared_recall_restricted) return '查询限制已关闭，' + open
+  const allow = draft.value.shared_recall_mode === 'whitelist'
+  const users = normalizedDraft.value[allow ? 'shared_recall_whitelist' : 'shared_recall_blacklist']
+  const count = Array.isArray(users) ? users.length : 0
+  if (allow)
+    return count
+      ? `仅白名单中的 ${count} 位用户可在现有检索范围内共享查询`
+      : '共享查询白名单为空，所有人仅能回忆本人在本群或本人私聊中的记忆和参与的事件'
+  return count ? `黑名单中的 ${count} 位用户受到共享查询限制` : '共享查询黑名单为空，' + open
+})
 const emptyWhitelist = computed(
   () =>
     draft.value.capture_whitelist_enabled &&
@@ -122,6 +144,7 @@ const warnings = computed(() => {
     messages.push('采集白名单将停用，原有准入和拒绝规则继续生效')
   if (changedKeys.value.includes('default_scope'))
     messages.push('新旧普通记忆立即按新范围检索，不改写记忆或重建向量。固定范围和强制隔离仍然生效')
+  if (changedKeys.value.some((k) => k.startsWith('shared_recall_'))) messages.push(sharing.value)
   if (changedKeys.value.includes('commands_enabled'))
     messages.push(
       draft.value.commands_enabled
@@ -134,7 +157,10 @@ const warnings = computed(() => {
       (g) =>
         g.key === 'privacy' &&
         g.keys.some(
-          (k) => !['default_scope', 'commands_enabled'].includes(k) && changedKeys.value.includes(k),
+          (k) =>
+            !k.startsWith('shared_recall_') &&
+            !['default_scope', 'commands_enabled'].includes(k) &&
+            changedKeys.value.includes(k),
         ),
     )
   )
@@ -417,6 +443,7 @@ async function toggle(value: boolean) {
                 >自动入库需要可用的对话模型，可复用 AstrBot 已配置的服务。无需安装本地推理引擎</small
               >
             </header>
+            <p class="hint" v-if="g.key === 'privacy'">{{ sharing }}</p>
             <p class="hint" v-if="g.key === 'capture'">
               全量记忆决定采集范围，白名单按会话筛选。自动入库由 LLM 判断，手动记住直接保存
             </p>

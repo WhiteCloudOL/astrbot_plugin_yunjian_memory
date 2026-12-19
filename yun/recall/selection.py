@@ -19,7 +19,7 @@ from .text import count_tokens, normalize, terms
 _FOOTER = "</relevant_memory>"
 _PAST = {"superseded", "expired"}
 _PLAN = {
-    "pending": "计划待完成",
+    "pending": "尚未确认完成",
     "completed": "已完成",
     "cancelled": "已取消",
     "unknown": "进度未知",
@@ -149,6 +149,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     ):
         return "当前状态优先使用原子事实"
     specific = q.specific.intersection(c.matches)
+    is_plan = row["kind"] == "plan" or bool(row["plan_status"])
     topic = bool(q.topic and re.search(q.topic, c.body))
     if (
         row["kind"] == "relation"
@@ -180,13 +181,14 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     )
     if (
         q.third_party
+        and not q.named_subject
         and row["subject"] == "self"
         and row["kind"] in {"preference", "profile"}
     ):
         return "所问人物并非本人"
     if (
         "plan" in q.kinds
-        and row["kind"] != "plan"
+        and not is_plan
         and not (row["kind"] == "status" and "status" in q.kinds and topic)
         and not _PLAN_WORDS.search(c.body)
         and not (
@@ -197,7 +199,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     ):
         return "没有相关计划或约定"
     if (
-        row["kind"] == "plan"
+        is_plan
         and _UNFINISHED.search(q.text)
         and row["plan_status"] in {"cancelled", "completed"}
     ):
@@ -209,7 +211,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         and access.identity.owner not in (row["owner_id"], row.get("_participant"))
         and row["scope"]
         in {"default", "persona_user", "session", "persona", "bot", "group"}
-        and re.search(r"我(?!们)", q.original)
+        and q.first_person
         and "relation" not in q.kinds
     ):
         return "其他发送者的公共记录"
@@ -217,14 +219,25 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         row["attribute"]
         and q.attribute
         and row["attribute"] != q.attribute
+        and not slot
         and not ({row["attribute"], q.attribute} == {"profile.address", "profile.name"})
     ):
         return "属性与问题不符"
     if q.attribute and not slot and not c.matches and "实体" not in c.routes:
         return "缺少所问属性"
     if (
+        q.named_subject
+        and q.attribute in _SLOT
+        and not slot
+        and not re.search(
+            _SLOT[q.attribute], normalize(c.body).replace(q.named_subject, "")
+        )
+    ):
+        return "仅当事人相同，缺少所问属性"
+    if (
         q.kinds
         and row["kind"] not in q.kinds
+        and not (is_plan and "plan" in q.kinds)
         and not slot
         and not c.matches
         and not topic
@@ -284,7 +297,9 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     ):
         return "只有局部重合，证据不足"
     if not c.matches and not semantic and not related and not slot and not topic:
-        relevant_type = row["kind"] in q.kinds and not q.specific
+        relevant_type = (
+            row["kind"] in q.kinds or (is_plan and "plan" in q.kinds)
+        ) and not q.specific
         broad = not q.words and (q.historical or q.explicit)
         timed = "时间" in c.routes and (
             not q.words
@@ -333,7 +348,13 @@ def fuse(
             and (
                 attr == query.attribute
                 or (
-                    not attr
+                    (
+                        not attr
+                        or (
+                            attr == "preference.like"
+                            and query.attribute.startswith("preference.")
+                        )
+                    )
                     and row["subject"] not in {"assistant", "dialogue", "reported"}
                     and query.attribute in _SLOT
                     and re.search(_SLOT[query.attribute], content)
@@ -479,7 +500,7 @@ def _line(c: Candidate, q: Query, room: int) -> str:
     elif row["subject"] == "dialogue":
         tags.append("当时的对话，区分说话人")
     elif row["subject"] == "reported":
-        tags.append("对方提到他人，未经独立核实")
+        tags.append("发言者提到他人，未经独立核实")
     elif c.other_speaker:
         pass
     elif row["subject"] == "interaction":
@@ -518,8 +539,9 @@ def _line(c: Candidate, q: Query, room: int) -> str:
     # Only trim at sentence boundaries. Truncating an atomic negation is unsafe.
     sentences = re.split(r"(?<=[。！？；!?;])\s*", body)
     if (
-        row["subject"] == "dialogue"
+        row["subject"] in {"dialogue", "reported"}
         or row["kind"] == "summary"
+        or row["plan_status"]
         or row["event_at"] != row["valid_from"]
     ):
         # Dropping one side or its label can invert the speaker of a promise.

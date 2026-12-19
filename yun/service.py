@@ -11,7 +11,7 @@ from typing import Any
 from astrbot.api import logger
 
 from . import queue
-from .access import Access, Identity, digest
+from .access import Access, Identity, digest, participant_sql
 from .backup import Backups
 from .config import nested, validate, version
 from .db import Database
@@ -34,6 +34,7 @@ from .records import (
 )
 from .scheduler import Scheduler
 from .write import clean, collectible, manual
+from .write.lifecycle import lifecycle
 
 
 class Memory:
@@ -212,9 +213,16 @@ class Memory:
                 raise ValueError("配置已变化，请刷新后重试")
             old = self.config
             # A retrieval change revokes readers without disturbing active extraction.
+            retrieval = (
+                "default_scope",
+                "shared_recall_restricted",
+                "shared_recall_mode",
+                "shared_recall_whitelist",
+                "shared_recall_blacklist",
+            )
             live = {
                 key: updated[key]
-                for key in ("activity_log", "default_scope", "commands_enabled")
+                for key in (*retrieval, "activity_log", "commands_enabled")
             }
             in_place = {**old, **live} == updated
             if not in_place:
@@ -223,7 +231,7 @@ class Memory:
                 if not await self.native.save_config_async(nested(updated)):
                     raise ValueError("配置已被其他操作更新，请刷新")
                 if in_place:
-                    if old["default_scope"] != updated["default_scope"]:
+                    if any(old[key] != updated[key] for key in retrieval):
                         self.invalidate(cancel_intake=False)
                     old.update(live)
                     self.activity.level = updated["activity_log"]
@@ -260,7 +268,9 @@ class Memory:
                 self.ready = True
                 await self.scheduler.start()
 
-    async def access(self, who: Identity) -> Access:
+    async def access(
+        self, who: Identity, *, target: Mapping[str, str] | None = None
+    ) -> Access:
         """Build a revocable grant from the live pause list and administrator bindings."""
         epoch, config = self.epoch, self.config
 
@@ -301,6 +311,7 @@ class Memory:
         return Access(
             who,
             config,
+            target=target,
             linked=linked,
             zone=zone if isinstance(zone, str) and len(zone) <= 80 else "",
             paused=paused,
@@ -309,6 +320,81 @@ class Memory:
                 self.epoch if self.ready and not self._bindings_dirty else -1
             ),
         )
+
+    async def query_memories(
+        self, who: Identity, target: Mapping[str, str], query: str, limit: int
+    ) -> list[Row]:
+        """Read current summaries for an exact plugin target without involving a model.
+
+        Args:
+            who: Requester resolved from the host event.
+            target: Exact source identifiers, combined by intersection.
+            query: Optional literal substring of the summary.
+            limit: Maximum number of summaries, up to 20.
+
+        Returns:
+            Newest authorized records or an empty list for stale or revoked access.
+
+        Raises:
+            ValueError: A required selector is missing or an argument is invalid.
+        """
+        if type(limit) is not int or not 1 <= limit <= 20:
+            raise ValueError("查询数量应为 1 至 20")
+        if not isinstance(query, str) or len(query) > 256 or "\0" in query:
+            raise ValueError("查询词应为不超过 256 字的文本")
+        if not target:
+            raise ValueError("请提供至少一个精确的来源标识")
+        access = await self.access(who, target=target)
+        if not access.valid:
+            return []
+        version = self.db.version
+
+        def select(conn: sqlite3.Connection) -> list[Row]:
+            now = time.time()
+            clause, args = access.sql()
+            if query.strip():
+                clause += " AND instr(lower(m.text), lower(?))>0"
+                args.append(query.strip())
+            rows = conn.execute(
+                f"SELECT m.*,{participant_sql()} AS _participant FROM memories m "
+                f"WHERE {clause} AND m.state IN ('active','fading','dormant') "
+                "AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?) "
+                "ORDER BY m.valid_from DESC,m.id DESC LIMIT ?",
+                [who.owner, *args, now, now, limit],
+            )
+            fields = (
+                "id",
+                "revision",
+                "text",
+                "kind",
+                "subject",
+                "subject_name",
+                "plan_status",
+                "user_id",
+                "group_id",
+                "source_session_id",
+                "conversation_id",
+                "scope",
+                "event_at",
+                "valid_from",
+                "valid_to",
+            )
+            return [
+                {key: row[key] for key in fields}
+                for row in map(dict, rows)
+                if access.allows(row)
+                and lifecycle(row, now, self.config) in {"active", "fading", "dormant"}
+            ]
+
+        results = await self.db.read(select)
+        if not results or not await self.ledger.verify(
+            memories=tuple(r["id"] for r in results)
+        ):
+            return []
+        if not access.valid or self.db.version != version:
+            return []
+        now = time.time()
+        return [r for r in results if r["valid_to"] is None or r["valid_to"] > now]
 
     async def pause(self, who: Identity, paused: bool) -> None:
         """Persist one account's opt-out and discard any unprocessed evidence."""
@@ -347,6 +433,7 @@ class Memory:
         mention: str = "",
         provider: str = "",
         at: float | None = None,
+        clock_known: bool = True,
         link: HostTurn | None = None,
     ) -> bool:
         """Queue the current sender's statements and optional preexisting caption."""
@@ -392,6 +479,7 @@ class Memory:
                     mention=mention,
                     progress=progress,
                     zone=access.zone,
+                    clock_known=clock_known and at is not None,
                     link=link,
                 )
             return accepted

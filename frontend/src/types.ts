@@ -54,7 +54,7 @@ export const entityKinds = {
 export const nodeKinds = { ...entityKinds, memory: '记忆' } as const
 export const speakerLabels: Record<string, string> = {
   assistant: '自身回复',
-  reported: '提及他人',
+  reported: '转述',
   dialogue: '对话经过',
   interaction: '互动与经历',
   context: '上下文线索',
@@ -139,6 +139,7 @@ export interface Memory extends Identity {
   attribute: string
   value: string
   subject: string
+  subject_name?: string
   plan_status: keyof typeof planStates | ''
   source: string
   event_at: number
@@ -474,6 +475,7 @@ export type Imported = Pick<
   Memory,
   | keyof Identity
   | 'subject'
+  | 'subject_name'
   | 'text'
   | 'kind'
   | 'scope'

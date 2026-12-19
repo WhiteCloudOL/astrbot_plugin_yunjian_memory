@@ -82,7 +82,12 @@ async function save() {
       text: item.text.trim(),
       event_at,
       entities: old || item.entities.length ? item.entities : undefined,
-      plan_status: item.kind === 'plan' ? item.plan_status || 'unknown' : '',
+      plan_status:
+        item.kind === 'plan'
+          ? item.plan_status || 'unknown'
+          : old?.kind === item.kind
+            ? old.plan_status
+            : '',
       ...(old ? { id: old.id, revision: old.revision } : {}),
       confirm,
     })

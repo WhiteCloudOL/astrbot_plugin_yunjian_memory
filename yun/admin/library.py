@@ -25,6 +25,7 @@ from ..records import (
     stage_erasure,
 )
 from ..write import Draft, clean, local_extract
+from ..write.quality import speaker_label
 from . import forms as f
 
 
@@ -156,6 +157,7 @@ def save(
     *,
     importing: bool = False,
     imported_subject: str = "self",
+    imported_name: str = "",
     counts: WriteCounts | None = None,
 ) -> Row:
     """Create an authored note or a new version, preserving real source attribution."""
@@ -208,6 +210,13 @@ def save(
     )
     # Human edits and portable imports must retain the original attribution.
     subject = old["subject"] if old else imported_subject if importing else base.subject
+    label = old["subject_name"] if old else imported_name if importing else ""
+    if (
+        importing
+        and label
+        and (speaker_label(label, "") != label or label not in item.text)
+    ):
+        raise ValueError("当事人称呼应来自记忆正文")
     if subject in {"assistant", "reported", "dialogue"} or (
         old
         and conn.execute(
@@ -229,6 +238,7 @@ def save(
     draft = replace(
         base,
         text=item.text,
+        subject_name=label if label in item.text else "",
         kind=item.kind,
         evidence_ids=(msg.id,),
         valid_from=now,
@@ -237,7 +247,13 @@ def save(
         pinned=item.pinned,
         confidence=1.0,
         event_at=item.event_at or now,
-        plan_status=(item.plan_status or "unknown") if item.kind == "plan" else "",
+        plan_status=(item.plan_status or "unknown")
+        if item.kind == "plan"
+        else (
+            item.plan_status
+            if item.kind in {"episode", "summary"} and subject == "interaction"
+            else ""
+        ),
         entities=tuple(tags) if "entities" in item.model_fields_set else base.entities,
     )
     mid = remember(
@@ -272,6 +288,7 @@ def load_items(
         identity = f.Origin(**{k: payload.pop(k) for k in IDENTITY})
         payload.pop("state")
         subject = payload.pop("subject")
+        label = payload.pop("subject_name")
         item = f.Save(identity=identity, confirm=True, **payload)
         save(
             conn,
@@ -280,6 +297,7 @@ def load_items(
             config,
             importing=True,
             imported_subject=subject,
+            imported_name=label,
             counts=counts,
         )
     return {"count": len(data.items)}
@@ -302,6 +320,10 @@ def _merge(
         memberships.setdefault(mid, set()).add(owner)
     if len(rows) < 2 or any(
         row["subject"] != first["subject"]
+        or (
+            row["subject"] == "reported"
+            and row["subject_name"] != first["subject_name"]
+        )
         or memberships.get(row["id"]) != memberships.get(first["id"])
         or row["audience"] != first["audience"]
         or row["owner_id"] != first["owner_id"]

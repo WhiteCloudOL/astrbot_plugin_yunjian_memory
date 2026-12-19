@@ -1013,7 +1013,7 @@ async def test_preserve_message_clocks_and_compress_only_supported_role_text():
         return json.dumps({"facts": response})
 
     [single] = await extract(messages, {}, model)
-    assert single.text == "明天下午三点半，去拿上次报告"
+    assert single.text == "2026-12-19下午三点半，去拿上次报告"
     assert (
         single.event_at
         == datetime.fromisoformat("2026-12-19T15:30:00+08:00").timestamp()
@@ -1037,6 +1037,7 @@ async def test_preserve_message_clocks_and_compress_only_supported_role_text():
     [dialogue] = await extract(messages, {}, model)
     assert dialogue.subject == "dialogue" and dialogue.evidence_ids == (71, 72)
     assert dialogue.event_at == single.event_at
+    assert dialogue.text == "2026-12-19下午三点半拿报告，我会在2026-12-19下午两点提醒"
     assert dialogue.valid_from == after
     assert all(m.text not in dialogue.text for m in messages)
     response[0].update(evidence=[2], kind="episode", note="今天下午两点会提醒你拿报告")

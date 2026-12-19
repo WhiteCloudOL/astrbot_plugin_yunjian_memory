@@ -107,6 +107,7 @@ class Imported(Origin):
     subject: Literal[
         "self", "context", "interaction", "image", "reported", "assistant", "dialogue"
     ] = "self"
+    subject_name: Annotated[str, Field(max_length=24)] = ""
 
 
 class Import(Form):

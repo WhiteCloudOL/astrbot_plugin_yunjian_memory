@@ -33,6 +33,8 @@ const issue = computed(() => {
   if (props.action !== 'merge') return ''
   const first = props.items[0]
   if (props.items.some((m) => m.subject !== first.subject)) return '所选记录的说话方不同，请分开整理'
+  if (first.subject === 'reported' && props.items.some((m) => m.subject_name !== first.subject_name))
+    return '转述涉及的当事人不同，请分开整理'
   const keys: (keyof Memory)[] = [
     'platform_id',
     'adapter_id',

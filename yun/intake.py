@@ -36,6 +36,7 @@ class Stamp:
     thread: str = ""
     persona_key: str | None = None
     intake_epoch: int = -1
+    clock_known: bool = False
 
 
 def stamp(event: Any) -> Stamp:
@@ -50,15 +51,12 @@ def stamp(event: Any) -> Stamp:
     elif len(key) > 256 or not clean(key):
         key = digest(key)
     now = time.time()
-    times = [getattr(event.message_obj, "timestamp", None)]
+    receipt_only = event.get_platform_name() == "aiocqhttp"
+    times = [(getattr(event.message_obj, "timestamp", None), not receipt_only)]
     raw = getattr(event.message_obj, "raw_message", None)
     # The aiocqhttp adapter stamps receipt time. Trust a platform send time
     # only on the outer event matching this source, never a quoted message.
-    if (
-        raw is not None
-        and original is not None
-        and event.get_platform_name() == "aiocqhttp"
-    ):
+    if raw is not None and original is not None and receipt_only:
 
         def field(name: str) -> Any:
             return (
@@ -75,9 +73,10 @@ def stamp(event: Any) -> Stamp:
             v is not None and str(v).strip() and str(field(k)) == str(v)
             for k, v in ids.items()
         ):
-            times.insert(0, field("time"))
+            times.insert(0, (field("time"), True))
     at = now
-    for value in times:
+    clock_known = False
+    for value, trusted in times:
         if value is None or isinstance(value, bool):
             continue
         try:
@@ -86,11 +85,14 @@ def stamp(event: Any) -> Stamp:
                 seconds /= 1000
             if 0 < seconds <= now + 300:
                 at = seconds
+                clock_known = trusted and seconds <= now
                 break
         except (ValueError, TypeError, OverflowError):
             continue
     # Match the host preference clock, including coarse Windows ticks.
-    result = Stamp(key, min(now, at), datetime.now(UTC).timestamp())
+    result = Stamp(
+        key, min(now, at), datetime.now(UTC).timestamp(), clock_known=clock_known
+    )
     event.set_extra("yunjian.source", result)
     return result
 
@@ -385,6 +387,7 @@ class Arrival:
             mention=self.mention,
             provider=provider or self.provider,
             at=self.source.at,
+            clock_known=self.source.clock_known,
             link=link,
         )
         return False

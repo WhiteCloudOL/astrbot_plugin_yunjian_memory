@@ -30,6 +30,19 @@ _QUALIFIER_IDIOMS = re.compile(
     r"([好可行是否愿要能想对去来])不\1|有没(?:有)?(?=\s*[？?]?$)|^没问题(?=[，,。！!])",
     re.M,
 )
+_PROGRESS_TAIL = re.compile(
+    r"[，,；;。](?:目前|现在|到时|截至目前)?(?:尚未|还没(?:有)?|未)"
+    r"(?:完成|落实|执行|实现|[一-龥]{1,3}完)(?:该计划|此事|任务)?$"
+)
+_INTENT = re.compile(
+    r"打算|准备|计划|预计|争取|将会|想要|约好|答应|\bplan(?:ning)? to\b", re.I
+)
+_CONFIRMED = re.compile(
+    r"成功|完成了|搞定|办妥|(?:完|好|交|发|到|成)了|"
+    r"(?:已(?:经)?|终于|刚刚?|如期|实际)(?:完成|提交|交付|解决|落实|[写做交办]完|办好)|"
+    r"\b(?:did|done|finished|completed)\b",
+    re.I,
+)
 ACTOR = re.compile(r"群友[A-Z]{1,2}(?![A-Za-z])")
 _SPEAKER_LABEL = re.compile(
     r"(?:^|[，,。;；【\[ ])(?:群友[A-Z]{1,2}|我回复|对方提到|自身回复|用户|助手|user|assistant|system)\s*[：:】\]]",
@@ -51,6 +64,7 @@ def synopsis(
     narrative: bool = False,
     actors: Sequence[str] = (),
     event_date: str | None = None,
+    progress: str = "",
 ) -> str:
     """Check factual fields and the grounding of an event retold in new words.
 
@@ -62,6 +76,7 @@ def synopsis(
         narrative: Allow new wording in a non-structured account of an event.
         actors: Temporary labels for speakers of the selected inputs.
         event_date: Selected event time, or None to retain single-fact timing.
+        progress: The proposed plan status, checked against the selected turns.
 
     Returns:
         Clean prose with any unambiguous missing time qualifier restored.
@@ -94,6 +109,21 @@ def synopsis(
     if not isinstance(note, str) or not 1 <= len(note) <= 200 or "\n" in note:
         raise UnboundCandidate("Expected a concise note")
     note = note.strip().rstrip("。！!；;.").strip()
+    if (
+        _INTENT.search(original)
+        and not _CONFIRMED.search(original)
+        and (
+            progress == "completed"
+            or re.search(
+                r"(?:已经|已|终于)(?:完成|落实|办完|写完|做完|提交|交付|解决)", note
+            )
+        )
+    ):
+        raise UnboundCandidate("An intention is not a completed action")
+    if progress == "pending" and not _NEGATIVE.search(original):
+        # Only the plan was confirmed. Missing feedback is not evidence
+        # that the person failed to carry it out.
+        note = _PROGRESS_TAIL.sub("，尚未确认完成", note)
     if actors:
         note = re.sub(
             r"群友\s*([A-Za-z]{1,2})(?![A-Za-z])", lambda m: "群友" + m[1].upper(), note
@@ -137,7 +167,7 @@ def synopsis(
     # Compression is a model preference. Matching the source is valid evidence.
     letters = set(joined)
     grammatical = re.sub(
-        "对方|是否|帮忙|一起|答复|名字|姓名|称呼|昵称|偏好|爱好", "", key
+        "对方|自述|是否|帮忙|一起|答复|名字|姓名|称呼|昵称|偏好|爱好", "", key
     )
     # Allow conversational connectors only when the source actually contains
     # the corresponding wording. Never supply a speaker, outcome or consent.
@@ -177,6 +207,8 @@ def synopsis(
     # forcing every incidental negative from a window into the narrative.
     statement = _QUALIFIER_IDIOMS.sub("", original)
     claim = _QUALIFIER_IDIOMS.sub("", prose)
+    if progress == "pending":
+        claim = re.sub(r"(?:尚未|未|还没)确认(?:已|是否)?(?:完成|落实|执行)", "", claim)
     if narrative and len(sources) > 1 and polarity > 0:
         if bool(_NEGATIVE.search(statement)) != bool(_NEGATIVE.search(claim)):
             stripped = _key(_NEGATIVE.sub("", claim))

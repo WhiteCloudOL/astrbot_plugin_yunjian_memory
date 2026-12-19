@@ -2,7 +2,9 @@
 
 import asyncio
 import uuid
+from datetime import datetime, timedelta
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 
 async def check_turns(instance, post):
@@ -44,6 +46,7 @@ async def check_turns(instance, post):
     origin = f"webchat:FriendMessage:webchat!{sender}!{session}"
     cid = await manager.new_conversation(origin, "webchat")
     conversation = await manager.get_conversation(origin, cid)
+    zone = ZoneInfo(mem.context.get_config(origin)["timezone"])
 
     async def deliver(body, turn, reply="", *, connected=True):
         obj = await adapter.convert_message(
@@ -135,7 +138,7 @@ async def check_turns(instance, post):
                     "SELECT m.id,e.turn_id FROM memories m JOIN memory_evidence l ON l.memory_id=m.id "
                     "JOIN evidence e ON l.evidence_id=e.id WHERE m.platform_id='webchat' AND e.text='' AND m.text=?",
                     (
-                        "明天陪练最后十六小节"
+                        f"{tomorrow}陪练最后十六小节"
                         if text == "明天我陪你练最后十六小节"
                         else text.removeprefix("我"),
                     ),
@@ -150,6 +153,7 @@ async def check_turns(instance, post):
     second = await create("我喜欢吃芒果")
     assert len(await matching("我喜欢吃芒果")) == 2
     answer = "明天我陪你练最后十六小节"
+    tomorrow = datetime.now(zone).date() + timedelta(days=1)
     dropped = await create("我可能想学钢琴", reply=answer, connected=False)
     assert not await mem.db.read(
         lambda c: c.execute(

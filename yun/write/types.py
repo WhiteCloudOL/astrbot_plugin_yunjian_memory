@@ -63,6 +63,7 @@ class Message:
     label: str = ""
     mention: str = ""
     actor: str = ""
+    clock_known: bool = True
 
 
 @dataclass(slots=True, frozen=True)
@@ -92,6 +93,8 @@ class Draft:
     # These IDs are a revocation dependency, never a claim about which
     # message contained a fact. Only the worker can supply this window.
     window_ids: tuple[int, ...] = ()
+    # A display label, never an account selector or an access grant.
+    subject_name: str = ""
 
     @property
     def origin_ids(self) -> tuple[int, ...]:

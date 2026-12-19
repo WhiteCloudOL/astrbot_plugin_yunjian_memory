@@ -72,7 +72,7 @@ async def test_raw_wording_follows_exact_grants_after_rescope_and_erasure(
 ):
     owner = replace(ME, group_id=group)
     user = replace(owner, user_id="guest")
-    guest = Access(user, DEFAULTS)
+    guest = Access(user, {**DEFAULTS, "shared_recall_whitelist": [user.user_id]})
     across = Access(
         replace(owner, conversation_id="window2", source_session_id="new"), DEFAULTS
     )

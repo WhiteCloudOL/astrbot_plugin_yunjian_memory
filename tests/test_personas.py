@@ -22,7 +22,7 @@ ORIGIN = Identity(
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
 
-def _instance(path, *names):
+def _instance(path, *names, sharing=False):
     personas = [
         SimpleNamespace(persona_id=name, id=i + 1, created_at=START)
         for i, name in enumerate(names)
@@ -32,7 +32,16 @@ def _instance(path, *names):
         get_all_providers=lambda: [],
     )
     return Memory(
-        context, nested({**DEFAULTS, "mode": "keyword", "use_llm": False}), path
+        context,
+        nested(
+            {
+                **DEFAULTS,
+                "mode": "keyword",
+                "use_llm": False,
+                "shared_recall_restricted": not sharing,
+            }
+        ),
+        path,
     )
 
 
@@ -92,7 +101,7 @@ async def test_rename_follows_a_stable_record_but_not_a_reused_id_or_name(db):
 async def test_manual_move_rechecks_both_sides_and_preserves_grants_across_restore(
     tmp_path,
 ):
-    mem = _instance(tmp_path, "旧名", "新名")
+    mem = _instance(tmp_path, "旧名", "新名", sharing=True)
     target = replace(ORIGIN, persona_id="新名")
     await mem.open()
 
@@ -158,7 +167,7 @@ async def test_manual_move_rechecks_both_sides_and_preserves_grants_across_resto
     finally:
         await mem.close()
 
-    mem = _instance(tmp_path, "旧名", "新名")
+    mem = _instance(tmp_path, "旧名", "新名", sharing=True)
     await mem.open()
     try:
         assert mem.directory == current

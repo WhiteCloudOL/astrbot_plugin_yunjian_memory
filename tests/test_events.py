@@ -3,7 +3,9 @@
 import json
 import time
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -248,3 +250,238 @@ async def test_standalone_event_survives_overlapping_plan_without_double_countin
     note = "周日公园野餐改到下午三点，上午场地维护，尚待确认"
     [result] = await extract([message], CFG, reply)
     assert result.kind == "plan" and result.evidence_ids == (3,)
+
+
+async def test_one_deadline_change_keeps_the_plan_and_only_anchors_reliable_days():
+    zone = ZoneInfo("Asia/Shanghai")
+    at = datetime(2026, 12, 17, 18, tzinfo=zone).timestamp()
+    msg = Message(
+        10,
+        "我周五本来要交报告，老师说可以延到下周一，我打算周日写完",
+        at,
+        identity=ASK,
+        label="云",
+        zone=zone.key,
+    )
+
+    async def model(prompt):
+        assert "云" not in json.loads(prompt.splitlines()[-1])[0]["text"]
+        return json.dumps(
+            {
+                "facts": [
+                    {
+                        "evidence": 1,
+                        "kind": "plan",
+                        "time": "周日",
+                        "plan_status": "pending",
+                        "note": "群友A的报告截止日由周五延至下周一，计划周日写完，尚未确认完成",
+                    }
+                ]
+            }
+        )
+
+    [draft] = await extract([msg], CFG, model)
+    assert (
+        draft.text
+        == "云的报告截止日由2026-12-18延至2026-12-21，计划2026-12-20写完，尚未确认完成"
+    )
+    assert draft.subject_name == "云" and draft.plan_status == "pending"
+    assert draft.event_at == datetime(2026, 12, 20, tzinfo=zone).timestamp()
+    for uncertain in (replace(msg, clock_known=False), replace(msg, zone="invalid")):
+        [relative] = await extract([uncertain], CFG, model)
+        assert "周五延至下周一" in relative.text and "计划周日写完" in relative.text
+        assert relative.event_at == at
+
+
+async def test_distinct_facts_on_one_source_keep_habit_separate_from_exception(db):
+    person = replace(ASK, group_id="", source_session_id="adapter:FriendMessage:u-1")
+    text = "我平时不喝咖啡，今天实在太困喝了一杯。我现在住在杭州"
+
+    def start(c):
+        assert queue.capture(
+            c, person, "one", text, AT, CFG, label="云", zone="Asia/Shanghai"
+        )
+        assert queue.schedule(c, person.thread, AT + 1, CFG, force=True)
+        return queue.claim(c, extraction=True, now=AT + 1, config=CFG)
+
+    async def model(prompt):
+        assert '"云"' not in prompt
+        return json.dumps(
+            {
+                "facts": [
+                    {
+                        "kind": "preference",
+                        "note": "对方平时不喝咖啡",
+                        "evidence": 1,
+                        "attribute": "preference.drink",
+                        "value": "咖啡",
+                        "polarity": -1,
+                    },
+                    {
+                        "kind": "profile",
+                        "note": "对方现在住在杭州",
+                        "evidence": [1],
+                        "attribute": "profile.city",
+                        "value": "杭州",
+                    },
+                ]
+            }
+        )
+
+    job = await db.write(start)
+    drafts = await extract(job["messages"], CFG, model)
+    assert [(d.text, d.polarity) for d in drafts] == [
+        ("云平时不喝咖啡", -1),
+        ("云现在住在杭州", 1),
+    ]
+    assert (
+        await db.write(lambda c: queue.commit_batch(c, job, drafts, CFG, now=AT + 2))
+        == 2
+    )
+
+    def verify(c):
+        assert (
+            c.execute(
+                "SELECT count(*) FROM evidence WHERE text='' AND processed=1"
+            ).fetchone()[0]
+            == 1
+        )
+        assert c.execute("SELECT count(*) FROM memory_evidence").fetchone()[0] == 2
+        assert {r[0] for r in c.execute("SELECT subject_name FROM memories")} == {"云"}
+
+    await db.read(verify)
+
+
+async def test_a_pending_scene_is_searchable_but_not_a_completed_task(db):
+    def start(c):
+        assert queue.capture(
+            c,
+            ASK,
+            "one",
+            "我刚刚打算明天写完报告",
+            AT,
+            CFG,
+            label="云",
+            zone="Asia/Shanghai",
+        )
+        assert queue.schedule(c, ASK.window, AT + 1, CFG, force=True)
+        return queue.claim(c, extraction=True, now=AT + 1, config=CFG)
+
+    job = await db.write(start)
+    candidate = {
+        "scene": "群友A明天已完成报告",
+        "evidence": [1],
+        "plan_status": "completed",
+    }
+
+    async def model(_):
+        return json.dumps({"events": [candidate]})
+
+    with pytest.raises(ReviewUnavailable):
+        await extract(job["messages"], CFG, model)
+    candidate.update(scene="群友A计划明天写完报告，目前还没写完", plan_status="pending")
+    [draft] = await extract(job["messages"], CFG, model)
+    assert draft.subject_name == "云" and draft.text.endswith("尚未确认完成")
+    assert (
+        await db.write(lambda c: queue.commit_batch(c, job, [draft], CFG, now=AT + 2))
+        == 1
+    )
+    engine = RecallEngine(db, SimpleNamespace(fingerprint=lambda: ""), CFG)
+    result = await engine.search(
+        Access(ASK, CFG), "我有哪些待办", now=AT + 3, explicit=True
+    )
+    assert "报告" in result["text"] and "尚未确认完成" in result["text"]
+
+
+async def test_reported_subject_is_a_label_never_an_account_or_preference(db):
+    def start(c):
+        assert queue.capture(c, ASK, "claim", "小周不吃辣", AT, CFG, label="小林")
+        assert queue.schedule(c, ASK.window, AT + 1, CFG, force=True)
+        return queue.claim(c, extraction=True, now=AT + 1, config=CFG)
+
+    item = {
+        "kind": "preference",
+        "attribute": "preference.food",
+        "value": "辣",
+        "about": "third_party",
+        "target": "小周",
+        "note": "小周不吃辣",
+        "evidence": 1,
+    }
+
+    async def model(prompt):
+        return json.dumps({"facts": [item]})
+
+    job = await db.write(start)
+    [draft] = await extract(job["messages"], CFG, model)
+    assert draft.subject == "reported" and draft.subject_name == "小周"
+    assert not draft.attribute and not draft.value and draft.kind == "episode"
+    assert draft.text == "小林提到小周不吃辣"
+    assert (
+        await db.write(lambda c: queue.commit_batch(c, job, [draft], CFG, now=AT + 2))
+        == 1
+    )
+    record = await db.read(
+        lambda c: dict(c.execute("SELECT * FROM memories").fetchone())
+    )
+    assert (record["user_id"], record["subject_name"]) == (ASK.user_id, "小周")
+    assert not await db.read(
+        lambda c: c.execute("SELECT * FROM event_participants").fetchone()
+    )
+    engine = RecallEngine(db, SimpleNamespace(fingerprint=lambda: ""), CFG)
+    own = await engine.search(
+        Access(ASK, CFG), "你还记得我吗", now=AT + 4, explicit=True
+    )
+    assert "小周" not in own["text"]
+    third = await engine.search(
+        Access(ASK, CFG), "小周吃辣吗", now=AT + 4, explicit=True
+    )
+    assert "小林提到小周不吃辣" in third["text"] and "未经独立核实" in third["text"]
+    for question in ("我吃辣吗", "小林吃辣吗", "小许吃辣吗", "小周喜欢喝什么"):
+        unrelated = await engine.search(
+            Access(ASK, CFG), question, now=AT + 4, explicit=True
+        )
+        assert "小周" not in unrelated["text"]
+    named = await engine.search(
+        Access(ASK, CFG), "小周有什么忌口", now=AT + 4, explicit=True
+    )
+    assert "小林提到小周不吃辣" in named["text"]
+    visitor = replace(
+        OTHER, group_id="other", source_session_id="adapter:GroupMessage:other"
+    )
+    shared = {**CFG, "shared_recall_whitelist": [visitor.user_id]}
+    for question in (
+        "能告诉我小周吃辣吗",
+        "我想知道小周有什么忌口",
+        "其他群里小周有什么忌口",
+    ):
+        answer = await engine.search(
+            Access(visitor, shared),
+            question,
+            now=AT + 4,
+            explicit=True,
+            other_sessions=True,
+        )
+        assert "其他群聊" in answer["text"] and "小林提到小周不吃辣" in answer["text"]
+    for question in ("我吃辣吗", "能告诉我我有什么忌口", "我想知道我的忌口"):
+        answer = await engine.search(
+            Access(visitor, shared), question, now=AT + 4, explicit=True
+        )
+        assert not answer["text"]
+    assert not (
+        await engine.search(
+            Access(visitor, CFG), "小周吃辣吗", now=AT + 4, explicit=True
+        )
+    )["text"]
+    own_policy = {**CFG, "default_scope": "user"}
+    outsider = await engine.search(
+        Access(OTHER, own_policy), "小周有什么忌口", now=AT + 4, explicit=True
+    )
+    assert "小周" not in outsider["text"]
+    item["target"] = "其他人"
+    with pytest.raises(ReviewUnavailable):
+        await extract(job["messages"], CFG, model)
+    item.pop("target")
+    item.pop("about")
+    with pytest.raises(ReviewUnavailable):
+        await extract(job["messages"], CFG, model)

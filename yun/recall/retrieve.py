@@ -189,13 +189,17 @@ def primary(
                     index = " INDEXED BY " + (
                         "recall_audience_slot"
                         if attribute
+                        else "recall_plans"
+                        if kind == "plan"
                         else "recall_audience_kind"
                         if kind
                         else "recall_mentioned"
                         if query.mention
                         else "recall_audience_time"
                     )
-                if kind:
+                if kind == "plan":
+                    restrictions += " AND (m.plan_status<>'' OR m.kind='plan')"
+                elif kind:
                     restrictions += " AND m.kind=?"
                     params.append(kind)
                 if attribute:

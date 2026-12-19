@@ -301,9 +301,9 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         await dispatch(reply)
         await drain()
         only = await read("SELECT * FROM memories")
-        assert [r["text"] for r in only] == ["名字是晨星"] and not only[0]["pinned"], (
-            only
-        )
+        assert [r["text"] for r in only] == ["同名的名字是晨星"] and not only[0][
+            "pinned"
+        ], only
         assert (
             await read(
                 "SELECT reply_to FROM evidence WHERE reply_to='foreign' AND text='' AND processed=1"
@@ -347,14 +347,14 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
                 len(
                     await read(
                         "SELECT e.id FROM evidence e JOIN memory_evidence l ON l.evidence_id=e.id JOIN memories m ON m.id=l.memory_id WHERE e.text='' AND m.text=?",
-                        text.removeprefix("我"),
+                        "同名" + text.removeprefix("我"),
                     )
                 )
                 == 1
             )
             assert await read(
                 "SELECT reinforcements FROM memories WHERE text=?",
-                text.removeprefix("我"),
+                "同名" + text.removeprefix("我"),
             ) == [{"reinforcements": 0}]
         uncertain = incoming("我可能会喜欢帆船运动", group="A")
         await dispatch(uncertain)
@@ -371,7 +371,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         await drain()
         assert await read(
             "SELECT text,pinned FROM memories WHERE text LIKE '%桌游%'"
-        ) == [{"text": "喜欢玩桌游和DIY", "pinned": 0}]
+        ) == [{"text": "同名喜欢玩桌游和DIY", "pinned": 0}]
         reminder = incoming("请记住我叫星露", group="A")
         await asyncio.gather(dispatch(reminder), chat(reminder))
         await dispatch(
@@ -389,10 +389,10 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         await asyncio.wait_for(instance.intake.pending.join(), 5)
         await drain()
         assert await read(
-            "SELECT text,pinned FROM memories WHERE text IN ('我住在成都','喜欢吃荔枝') ORDER BY id"
+            "SELECT text,pinned FROM memories WHERE text IN ('我住在成都','同名喜欢吃荔枝') ORDER BY id"
         ) == [
             {"text": "我住在成都", "pinned": 1},
-            {"text": "喜欢吃荔枝", "pinned": 0},
+            {"text": "同名喜欢吃荔枝", "pinned": 0},
         ]
         print(
             "Host passive dispatch, peer routing, no wake, admission, cross-origin isolation and idempotence: OK"
@@ -520,7 +520,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         stranger = incoming("请给我看原话", user="other")
         await chat(stranger)
         personal = await instance.search_memory(stranger, "你还记得我吗？")
-        assert personal and "荔枝" in personal and "芒果" not in personal, personal
+        assert personal == "暂无可靠记忆", personal
         assert (
             await instance.search_memory(private_event, "芒果", other_sessions=True)
             == "暂无可靠记忆"
@@ -536,6 +536,44 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         )
         current = await instance.search_memory(another, "芒果")
         assert current and "芒果" in current and f"[{ref}]" in current
+        assert (
+            await instance.search_memory(stranger, "芒果", other_sessions=True)
+            == "暂无可靠记忆"
+        )
+        for invalid in (
+            {},
+            {"user_id": " "},
+            {"group_id": "*"},
+            {"user_id": "speaker", "limit": 21},
+        ):
+            try:
+                await instance.query_memories(stranger, **invalid)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Invalid plugin query accepted")
+        source = private.unified_msg_origin
+        [summary] = await instance.query_memories(
+            stranger, user_id="speaker", source_session_id=source, query="芒果"
+        )
+        assert summary["user_id"] == "speaker" and "芒果" in summary["text"]
+        assert "evidence" not in summary and "owner_id" not in summary
+        assert not await instance.query_memories(
+            stranger, user_id="speaker", group_id="A", query="芒果"
+        )
+        assert await instance.query_memories(stranger, group_id="A", query="普洱茶")
+        assert not await instance.query_memories(stranger, user_id="同名", query="芒果")
+        await set_policy(default_scope="session")
+        assert not await instance.query_memories(
+            stranger, user_id="speaker", query="芒果"
+        )
+        await set_policy(
+            default_scope="persona_user", shared_recall_whitelist=["other"]
+        )
+        stranger = incoming("请查一下芒果", user="other")
+        await chat(stranger)
+        personal = await instance.search_memory(stranger, "你还记得我吗？")
+        assert personal and "荔枝" in personal and "芒果" not in personal, personal
         cross = await instance.search_memory(stranger, "芒果", other_sessions=True)
         assert cross and "芒果" in cross and "其他用户" in cross, cross
         assert (
@@ -544,9 +582,25 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             )
             == "暂无可靠记忆"
         )
-        print(
-            "Host UMO and speaker filters remain independent across conversations: OK"
+        await set_policy(
+            shared_recall_mode="blacklist", shared_recall_blacklist=["other"]
         )
+        assert not await instance.search_memory(stranger, "杭州")
+        blocked = incoming("请查一下芒果", user="other")
+        assert not (await chat(blocked)).extra_user_content_parts
+        assert (
+            await instance.search_memory(blocked, "芒果", other_sessions=True)
+            == "暂无可靠记忆"
+        )
+        assert await instance.query_memories(blocked, user_id="speaker", query="芒果")
+        await set_policy(deny_users=["speaker"])
+        assert not await instance.query_memories(
+            incoming("查询芒果", user="other"), user_id="speaker", query="芒果"
+        )
+        await set_policy(
+            deny_users=[], shared_recall_mode="whitelist", shared_recall_whitelist=[]
+        )
+        print("Host UMO, requester lists, exact plugin targets and speaker filters: OK")
         # Simulate slow host authorization. Failures and no-result calls share the same budget.
         await set_policy(tool_ms=250)
         limited = incoming("请给我看看原话")
@@ -716,7 +770,9 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             await read("SELECT subject FROM memories WHERE source='assistant'")
         ) == [{"subject": "assistant"}]
         assert (
-            await read("SELECT subject FROM memories WHERE text='小蓝帮我调好琴弦'")
+            await read(
+                "SELECT subject FROM memories WHERE text='同名提到小蓝帮我调好琴弦'"
+            )
         ) == [{"subject": "reported"}]
         repeat = [r async for r in instance.yunjian(admin, "总结")]
         assert "没有待整理" in repeat[0].get_plain_text()
@@ -760,11 +816,13 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
                 )
             await dispatch(evt)
             source = await read(
-                "SELECT at,timezone FROM evidence WHERE message_id=?", obj.message_id
+                "SELECT at,timezone,clock_known FROM evidence WHERE message_id=?",
+                obj.message_id,
             )
             assert len(source) == 1 and source[0]["at"] == (
                 sent_at if expected else obj.timestamp
             ), source
+            assert bool(source[0]["clock_known"]) is expected
             assert source[0]["timezone"] == context.get_config(
                 evt.unified_msg_origin
             ).get("timezone", "")

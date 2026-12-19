@@ -31,6 +31,10 @@ The status ring opens the full list. Select a state to filter the list. The “o
 
 ### Search and inspect
 
+For a reported fact, the drawer shows the speaker (发言者) and the person described (当事人) separately. The account ID belongs to the speaker. The label next to the subject indicates that the person has not independently confirmed the report. Reports about different people must remain separate.
+
+Check the progress label before treating a plan as complete. The event date, the date of the message, a deadline and a planned action can all differ. Relative dates use the time zone of the original message when reliable.
+
 1. Use the default local keyword search. Open **筛选** to restrict results by persona, user, conversation, source session, platform, adapter instance, bot, group, type, state, scope, visibility, importance, event date or pin status. Dates include both endpoints. Apply with **应用筛选**.
 2. Sort by update time, creation time, event time or importance. **时间线** groups records by event date. Page sizes range from 10 to 100 records. Changing the page or query clears the selection.
 3. To run semantic search, enter a query, check **语义搜索** and confirm. Both search and pagination can incur embedding charges. Results use relevance order. The timeline and other sort options are unavailable in this mode. Watch for fallback notices. After edits the list switches to local search to avoid an automatic paid request. Press **停止等待** to stop waiting and run the same query locally. An already submitted model request may still be billed.
@@ -96,6 +100,8 @@ Under **记忆采集**, all presets enable **全量记忆**. Unaddressed group m
 Review **候选文本去向** for each provider. Applying a preset turns off **即时 LLM**. Enable it after choosing a preset to queue new messages individually. In busy groups, use windows to limit request volume. Turning off **启用自动模型处理** pauses extraction while retention limits still apply. Turning off **自动采集** stops both automatic paths. Wide screens use the category sidebar. Narrow screens use a single dropdown.
 
 Under **记忆范围与隐私 → 默认检索范围**, **同人格跨会话** shares memories across users, groups and private chats with the same persona. **会话** follows the AstrBot unified message origin. Opening a new conversation in that session keeps earlier memories available. **用户** follows the current account across groups and personas. Saving the setting changes retrieval for all ordinary memories without rewriting them
+
+**限制跨用户与跨群查询** limits who can use that sharing scope. It starts enabled with an empty allowlist. In groups, restricted users can recall their own records and events they participated in there. In private chats, they can recall their own private memories. Under **白名单**, add the requesters who may share. Under **黑名单**, add the requesters to restrict. Search recent users and choose **加入**, or enter one platform user ID per line. Switching modes preserves both lists. Turning off this restriction lets everyone use the configured scope
 
 The extraction model reads the full window and retells each event through the actions of its participants. It distinguishes a suggestion from a confirmed outcome. Separate topics can produce separate memories. The queue clears message text when processing finishes. Adjust the window size, time limits, extraction detail, memory cap and inclusion of your own replies. Immediate extraction increases request volume
 

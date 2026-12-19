@@ -85,6 +85,8 @@ _SCHEMA = (
         ON memories(audience,event_at DESC,id DESC)""",
     """CREATE INDEX IF NOT EXISTS recall_audience_kind
         ON memories(audience,kind,event_at DESC,id DESC)""",
+    """CREATE INDEX IF NOT EXISTS recall_plans
+        ON memories(audience,event_at DESC,id DESC) WHERE plan_status<>'' OR kind='plan'""",
     """CREATE INDEX IF NOT EXISTS recall_audience_slot
         ON memories(audience,attribute,event_at DESC,id DESC)""",
     # A matching second ORDER BY term here would force the SQLite planner

@@ -82,6 +82,7 @@ async function load(event: Event) {
     picked.value = eligible.map((row: Imported) => ({
       ...identityOf(row),
       subject: row.subject || 'self',
+      subject_name: row.subject_name || '',
       text: row.text,
       kind: row.kind,
       scope: row.scope,

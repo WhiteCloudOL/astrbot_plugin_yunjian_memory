@@ -44,7 +44,22 @@ const lists = computed({
   get: () => (Array.isArray(v.value) ? v.value.join('\n') : ''),
   set: (value: string) => (v.value = value.split(/\r?\n/)),
 })
-const session = ref('')
+const entry = ref('')
+const userList = computed(() =>
+  ['shared_recall_whitelist', 'shared_recall_blacklist', 'allow_users', 'deny_users'].includes(props.name),
+)
+const userOptions = computed(() => {
+  const users = new Map<string, Identity>()
+  for (const identity of overview.value?.identities ?? []) {
+    if (identity.user_id && !users.has(identity.user_id)) users.set(identity.user_id, identity)
+  }
+  return [...users].map(([value, identity]) => ({
+    value,
+    label: qqName(identity),
+    hint: [identity.platform_id, value].join(' · '),
+    identity,
+  }))
+})
 const sessionChoices = computed(() =>
   [
     ...new Set([
@@ -67,18 +82,18 @@ const sessionOptions = computed(() =>
     }
   }),
 )
-function addSession() {
-  if (!session.value) return
+function addEntry() {
+  if (!entry.value) return
   lists.value = [
     ...new Set([
       ...lists.value
         .split('\n')
         .map((s) => s.trim())
         .filter(Boolean),
-      session.value,
+      entry.value,
     ]),
   ].join('\n')
-  session.value = ''
+  entry.value = ''
 }
 const tag = ref(-1)
 const recipient = ref(-1)
@@ -249,16 +264,16 @@ function optionLabel(i: Identity) {
       </div>
       <div
         class="rule-builder input-line"
-        v-if="name === 'capture_sessions' || name === 'isolated_sessions'"
+        v-if="userList || name === 'capture_sessions' || name === 'isolated_sessions'"
       >
         <Choice
-          v-model="session"
-          :aria-label="'选择' + field.description + '会话'"
-          placeholder="从最近的会话中选择"
+          v-model="entry"
+          :aria-label="'选择' + field.description + (userList ? '用户' : '会话')"
+          :placeholder="userList ? '从最近的用户中选择' : '从最近的会话中选择'"
           searchable
-          :options="sessionOptions"
+          :options="userList ? userOptions : sessionOptions"
         />
-        <button type="button" class="btn" :disabled="!session" @click="addSession"><Plus />加入</button>
+        <button type="button" class="btn" :disabled="!entry" @click="addEntry"><Plus />加入</button>
       </div>
       <div
         v-if="['shared_bots', 'custom_rules'].includes(name) && overview?.identities.length"

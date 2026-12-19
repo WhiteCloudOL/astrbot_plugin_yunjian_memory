@@ -864,6 +864,40 @@ test('retrieval mode applies immediately while ordinary records keep a neutral s
   await expect(f.getByLabel('记忆范围')).toHaveAttribute('data-value', 'default')
 })
 
+test('shared recall is opt-in and keeps the two requester lists independent', async ({ host }) => {
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  await button(f, '记忆范围与隐私').click()
+  const setting = (name: string) => f.locator('[data-setting=shared_recall_' + name + ']')
+  const guard = setting('restricted').getByRole('switch')
+  const mode = setting('mode').getByRole('combobox')
+  await expect(guard).toBeChecked()
+  await expect(f.getByText(/共享查询白名单为空/)).toBeVisible()
+  await expect(setting('blacklist')).toHaveCount(0)
+  const white = setting('whitelist')
+  await pick(white.getByRole('combobox'), 'mori')
+  await white.getByRole('button', { name: '加入' }).click()
+  await pick(mode, 'blacklist')
+  await expect(white).toHaveCount(0)
+  await setting('blacklist').locator('textarea').fill('ayun')
+  await guard.uncheck()
+  await expect(mode).toHaveCount(0)
+  await guard.check()
+  await pick(mode, 'whitelist')
+  await expect(white.locator('textarea')).toHaveValue('mori')
+  await button(f, '检查并保存').click()
+  await expect(f.locator('dialog')).toContainText('仅白名单中的 1 位用户')
+  await button(f, '确认保存').click()
+  await expect(f.locator('dialog')).toHaveCount(0)
+  expect(host.settings.values).toMatchObject({
+    shared_recall_restricted: true,
+    shared_recall_mode: 'whitelist',
+    shared_recall_whitelist: ['mori'],
+    shared_recall_blacklist: ['ayun'],
+    deny_users: ['private-demo'],
+  })
+})
+
 test('activity logging can be changed without a model or access warning', async ({ host }) => {
   const f = await host.open()
   await navigate(f, '设置', '.config')
@@ -994,6 +1028,27 @@ test('one group window shows its speaker count and the members of an event', asy
   const members = f.locator('dialog .row').filter({ hasText: '事件关联成员' }).last()
   await expect(members).toContainText('river')
   await expect(members).toContainText('stone')
+})
+
+test('a reported subject is shown separately from the account that spoke', async ({ host }) => {
+  host.rows = [
+    {
+      ...sample(0),
+      platform_id: 'demo',
+      user_id: 'author-7',
+      subject: 'reported',
+      subject_name: '小周',
+      kind: 'episode',
+      text: '小林提到小周不吃辣',
+    },
+  ]
+  const f = await host.open()
+  await navigate(f, '记忆管理', '.entries')
+  await f.locator('article.entry').first().getByRole('button').first().click()
+  const dialog = f.locator('dialog')
+  await expect(dialog.locator('dt').filter({ hasText: '发言者' })).toBeVisible()
+  await expect(dialog.locator('dd').filter({ hasText: '未经本人确认' })).toContainText('小周')
+  await expect(dialog.locator('dd').filter({ hasText: 'author-7' }).first()).toBeVisible()
 })
 
 test('delivered replies stay separate from personal facts and organizing shows actual writes', async ({

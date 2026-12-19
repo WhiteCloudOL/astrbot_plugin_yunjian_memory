@@ -66,6 +66,7 @@ def source(
     provider: str = "",
     processed: bool = False,
     zone: str = "",
+    clock_known: bool = True,
     link: HostTurn | None = None,
 ) -> Message | None:
     """Persist a sanitized fragment once, even across redelivery or deletion.
@@ -80,6 +81,7 @@ def source(
         reply_to: Optional referenced platform message ID.
         provider: Resolved provider instance at capture time.
         zone: AstrBot calendar zone at admission, if available.
+        clock_known: Whether the source has a verified timestamp.
         processed: Whether this is an immediate manual record.
         link: Verified WebChat user history row for this source, if available.
 
@@ -120,6 +122,7 @@ def source(
             "text": "" if processed else text,
             "at": at,
             "timezone": zone,
+            "clock_known": int(clock_known),
             "role": role,
             "reply_to": reply_to[:256],
             "provider": provider[:256],
@@ -132,13 +135,33 @@ def source(
             (uid, link.history_id, link.origin_hash),
         )
     if role == "assistant":
-        return Message(ref, text, at, role, reply_to, provider, message_id, zone)
+        return Message(
+            ref,
+            text,
+            at,
+            role,
+            reply_to,
+            provider,
+            message_id,
+            zone,
+            clock_known=clock_known,
+        )
     conn.execute(
         "INSERT INTO activity_days VALUES(?,?,?,1,?) "
         "ON CONFLICT(owner_id,persona_id,day) DO UPDATE SET count=count+1,last_at=max(last_at,excluded.last_at)",
         (who.owner, who.persona_id, date.fromtimestamp(at).isoformat(), at),
     )
-    return Message(ref, text, at, role, reply_to, provider, message_id, zone)
+    return Message(
+        ref,
+        text,
+        at,
+        role,
+        reply_to,
+        provider,
+        message_id,
+        zone,
+        clock_known=clock_known,
+    )
 
 
 def present(row: Mapping[str, Any], config: Config, now: float | None = None) -> Row:
@@ -463,6 +486,7 @@ def remember(
                 "text": text,
                 "kind": draft.kind,
                 "subject": draft.subject,
+                "subject_name": draft.subject_name,
                 "attribute": draft.attribute,
                 "value": draft.value,
                 "polarity": draft.polarity,
