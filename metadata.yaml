@@ -1,6 +1,6 @@
 name: astrbot_plugin_yunjian_memory
 author: 清蒸云鸭
-version: "1.7.1"
+version: "1.7.2"
 desc: 按对话窗口提炼经历、偏好和约定，结合全文与向量检索召回相关记忆。支持按人格、会话或用户检索，以及记忆修订、自然遗忘和关系图谱
 display_name: 云笺记忆
 short_desc: 对话摘要、跨会话记忆、全文与向量检索、自然遗忘和关系图谱
