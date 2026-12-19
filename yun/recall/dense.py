@@ -14,8 +14,9 @@ if TYPE_CHECKING:
     import numpy as np
 
 _BITS = 12
-_EXACT_LIMIT = 512
+_EXACT_BYTES = 16 * 1024 * 1024
 _MAX_CANDIDATES = 1536
+_PROBES_PER_BAND = 96
 
 
 def normalize_batch(values: list[list[float]], expected: int) -> list[bytes]:
@@ -72,15 +73,43 @@ def _planes(dimension: int) -> np.ndarray:
     return rng.standard_normal((BANDS * _BITS, dimension), dtype=np.float32)
 
 
-def buckets(vectors: list[bytes]) -> list[tuple[int, ...]]:
-    """Hash float32 vectors into independent bands for indexed candidate lookup."""
+def _project(vectors: list[bytes]) -> tuple[np.ndarray, np.ndarray]:
+    """Share the on-disk bit layout between indexing and query probes."""
     import numpy as np
 
     matrix = np.frombuffer(b"".join(vectors), dtype="<f4").reshape(len(vectors), -1)
-    projection = np.einsum("ij,kj->ik", matrix, _planes(matrix.shape[1]))
-    bits = (projection >= 0).reshape(len(vectors), BANDS, _BITS)
-    codes = (bits << np.arange(_BITS)).sum(axis=2) + (np.arange(BANDS) << _BITS)
+    projections = np.einsum("ij,kj->ik", matrix, _planes(matrix.shape[1])).reshape(
+        len(vectors), BANDS, _BITS
+    )
+    codes = ((projections >= 0) << np.arange(_BITS)).sum(axis=2) + (
+        np.arange(BANDS) << _BITS
+    )
+    return codes, projections
+
+
+def buckets(vectors: list[bytes]) -> list[tuple[int, ...]]:
+    """Hash float32 vectors into independent bands for indexed candidate lookup."""
+    codes, _ = _project(vectors)
     return [tuple(map(int, row)) for row in codes]
+
+
+def _probes(query: bytes) -> np.ndarray:
+    """Visit nearby buckets first when several bits lie close to a boundary."""
+    import numpy as np
+
+    codes, projections = _project([query])
+    margins = np.abs(projections[0])
+    # Each bit flip costs the distance to its separating plane. Accumulate
+    # the subset sums in bit-mask order without materializing vector copies.
+    costs = np.zeros((BANDS, 1 << _BITS), dtype=np.float32)
+    for bit in range(_BITS):
+        width = 1 << bit
+        costs[:, width : 2 * width] = costs[:, :width] + margins[:, bit : bit + 1]
+    # Always include the exact and all one-bit buckets in the first pass.
+    costs[:, 0] = -2
+    costs[:, 1 << np.arange(_BITS)] = -1
+    masks = np.argsort(costs, axis=1, kind="stable")[:, :_PROBES_PER_BAND]
+    return codes[0] ^ masks.T
 
 
 def neighbors(
@@ -103,26 +132,29 @@ def neighbors(
     import numpy as np
 
     clause, args = where
+    # Preserve the small-scope guarantee even for unusually wide vectors.
+    # For typical dimensions, avoid an early switch to approximate search
+    # when an exact pass is still inexpensive. Each chunk is bounded below.
+    exact_limit = max(512, min(4096, _EXACT_BYTES // len(query)))
     ids = [
         row[0]
         for row in conn.execute(
             f"SELECT m.id FROM memories m WHERE {clause} LIMIT ?",
-            (*args, _EXACT_LIMIT + 1),
+            (*args, exact_limit + 1),
         )
     ]
-    if len(ids) > _EXACT_LIMIT:
-        codes = buckets([query])[0]
+    if len(ids) > exact_limit:
         counts: Counter[int] = Counter()
         sql = (
             "SELECT b.memory_id FROM recall_buckets b CROSS JOIN memories m "
             "ON m.id=b.memory_id WHERE b.generation=? AND b.code=? "
             f"AND {clause} ORDER BY b.memory_id DESC LIMIT 96"
         )
-        # Probe the exact buckets first, then each Hamming-distance-one bucket.
-        for mask in (0, *(1 << bit for bit in range(_BITS))):
+        for rank, codes in enumerate(_probes(query)):
+            weight = 4 if not rank else 2 if rank <= _BITS else 1
             for code in codes:
-                for (doc,) in conn.execute(sql, (generation, code ^ mask, *args)):
-                    counts[doc] += 1 if mask else 2
+                for (doc,) in conn.execute(sql, (generation, int(code), *args)):
+                    counts[doc] += weight
             if len(counts) > 3 * _MAX_CANDIDATES:
                 break
         ids = [doc for doc, _ in counts.most_common(_MAX_CANDIDATES)]

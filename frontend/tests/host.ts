@@ -168,6 +168,8 @@ export class Sandbox {
           ...state,
           default_scope: this.settings.values.default_scope,
           max_tokens: this.settings.values.max_tokens,
+          retrieval_mode: this.settings.values.mode,
+          rerank_enabled: Boolean(this.settings.values.rerank && this.settings.values.rerank_provider),
           window_sources: [identityOf(sample(0))],
           total: !this.rows.length ? 0 : this.large ? 100000 : 852,
           active: this.rows.length ? (this.large ? 99496 : 486) : 0,

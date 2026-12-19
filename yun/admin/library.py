@@ -29,16 +29,8 @@ from ..write.quality import speaker_label
 from . import forms as f
 
 
-def listing(
-    conn: sqlite3.Connection,
-    access: Access,
-    request: f.Filters,
-    config: Config,
-    *,
-    fts: bool,
-    semantic_ids: list[int] | None = None,
-) -> Row:
-    """Apply scope and metadata filters to either ranked IDs or a local term search."""
+def filters(access: Access, request: f.Filters) -> tuple[str, list]:
+    """Bind the same administrator filters before vector ranking and pagination."""
     clause, args = access.sql()
     conditions = [clause]
     for key in (*IDENTITY, "kind", "state", "scope", "visibility"):
@@ -61,15 +53,31 @@ def listing(
         if value is not None:
             conditions.append("m." + expr)
             args.append(value)
-    for ids in (request.ids, semantic_ids):
-        if ids is not None:
-            conditions.append(f"m.id IN ({','.join('?' for _ in ids) or 'NULL'})")
-            args.extend(ids)
-    if request.q and semantic_ids is None:
+    if request.ids is not None:
+        conditions.append(f"m.id IN ({','.join('?' for _ in request.ids) or 'NULL'})")
+        args.extend(request.ids)
+    return " AND ".join(conditions), args
+
+
+def listing(
+    conn: sqlite3.Connection,
+    access: Access,
+    request: f.Filters,
+    config: Config,
+    *,
+    fts: bool,
+    semantic_ids: list[int] | None = None,
+) -> Row:
+    """Reapply all filters to live rows, keeping exact hits during indexing."""
+    where, args = filters(access, request)
+    if request.q:
         match, params = match_text(request.q, fts)
-        conditions.append(match)
+        if semantic_ids:
+            marks = ",".join("?" for _ in semantic_ids)
+            match = f"(m.id IN ({marks}) OR {match})"
+            args.extend(semantic_ids)
+        where += " AND " + match
         args.extend(params)
-    where = " AND ".join(conditions)
     total = conn.execute(
         f"SELECT count(*) FROM memories m WHERE {where}", args
     ).fetchone()[0]
@@ -78,7 +86,8 @@ def listing(
         order = (
             "CASE m.id "
             + " ".join(f"WHEN ? THEN {i}" for i in range(len(semantic_ids)))
-            + " END"
+            + f" ELSE {len(semantic_ids)} END, "
+            + order
         )
         args.extend(semantic_ids)
     rows = conn.execute(

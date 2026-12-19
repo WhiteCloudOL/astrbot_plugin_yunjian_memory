@@ -628,7 +628,9 @@ class Memory:
             return {}
         if result.get("online_timeout"):
             self.activity.mark("online_timeout")
-        if result["degraded"]:
+        if result["degraded"] and not any(
+            "语义" in row["paths"] for row in result["selected"]
+        ):
             self.activity.mark("local_fallback" if result["selected"] else "miss")
         selected = result["selected"]
         found_version = self.db.version

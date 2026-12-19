@@ -1,17 +1,20 @@
 """Model-contract, durable rebuild, cache and concurrency failure scenarios."""
 
 import asyncio
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
 
 from yun.access import Access, Identity
+from yun.admin import forms, library
 from yun.config import DEFAULTS, PRESETS
 from yun.db import Database
 from yun.recall import RecallEngine, check_indexes
 from yun.recall.cache import Cache
-from yun.recall.dense import normalize_batch
+from yun.recall.dense import buckets, neighbors, normalize_batch
 from yun.recall.schema import index_memory
 from yun.records import erase, remember, source
 from yun.write import Draft
@@ -104,6 +107,37 @@ async def test_dense_group_search_and_cache_only_see_the_requested_authorized_gr
     assert not denied["selected"] and len(model.calls) == calls
 
 
+def test_large_filtered_scope_finds_a_neighbor_across_multiple_bit_boundaries():
+    np = pytest.importorskip("numpy")
+    a, b = np.random.default_rng(2).normal(size=(2, 32))
+    query, target = normalize_batch([a, b + a * 0.75], 2)
+    exact, nearby = buckets([query, target])
+    assert all((x ^ y).bit_count() >= 2 for x, y in zip(exact, nearby, strict=True))
+    # Simulate a partially indexed large scope. The closest match belongs to
+    # someone else. The only indexed visible neighbor requires multiple flips.
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript("""
+            CREATE TABLE memories(id INTEGER PRIMARY KEY);
+            CREATE TABLE recall_buckets(generation,code,memory_id);
+            CREATE TABLE recall_vectors(generation,memory_id,vector);
+        """)
+        conn.executemany("INSERT INTO memories VALUES (?)", ((i,) for i in range(4100)))
+        for mid, vector, codes in [(0, query, exact), (1, target, nearby)]:
+            conn.execute("INSERT INTO recall_vectors VALUES (1,?,?)", (mid, vector))
+            conn.executemany(
+                "INSERT INTO recall_buckets VALUES (1,?,?)",
+                ((code, mid) for code in codes),
+            )
+        hits = neighbors(conn, ("m.id>?", [0]), 1, query)
+        assert [mid for mid, _ in hits] == [1]
+        assert hits[0][1] == pytest.approx(
+            float(
+                a @ (b + a * 0.75) / np.linalg.norm(a) / np.linalg.norm(b + a * 0.75)
+            ),
+            abs=1e-6,
+        )
+
+
 async def test_vectors_keep_batch_order_and_exclude_unauthorized_neighbors(db):
     pytest.importorskip("numpy")
     model = AxisModel()
@@ -142,13 +176,107 @@ async def test_light_keeps_background_embeddings_and_upgraded_presets_reuse_them
         # Each record is encoded once. Switching a preset must not rebuild it.
         assert model.calls[-1] == (False, ("青竹手作" + name,), False)
         before = len(model.calls)
-        result = await engine.search(Access(ME, config), "你还记得青竹手作吗")
+        result = await engine.search(Access(ME, config), "青竹手作的工艺如何？")
         assert result["selected"]
         if name == "light":
             assert len(model.calls) == before
-        elif name == "deep":
-            assert any(query for query, _, _ in model.calls[before:])
+        else:
+            assert result["mode"] == ("hybrid" if name == "balanced" else "deep")
+            assert sum(query for query, _, _ in model.calls[before:]) == 1
+            assert result["paths"]["语义"]
+            assert not any("重排序" in warning for warning in result["degraded"])
     assert len([call for call in model.calls if not call[0]]) == 3
+
+
+async def test_semantic_paraphrase_survives_late_review_but_not_unsupported_fields(db):
+    pytest.importorskip("numpy")
+    target = "每天通勤骑自行车"
+    topic = "项目保存在 Git 仓库"
+    reviewed = asyncio.Event()
+
+    class Neighbors(AxisModel):
+        async def embed(self, texts, *, query, persona_id, lab=False):
+            if query:
+                if "许可证" in texts[0]:
+                    return [[0, 1, 0, 0]]
+                if "照明" in texts[0]:
+                    return [[0, 0, 1, 0]]
+                return [[1, 0, 0, 0]]
+            # Two distinct winners. The third axis is a uniform high baseline,
+            # not evidence that every record answers the lighting question.
+            scores = {target: (0.57, 0.12), topic: (0.12, 0.62)}
+            vectors = []
+            for text in texts:
+                x, y = scores.get(text, (0.31, 0.31))
+                vectors.append([x, y, 0.77, (1 - x**2 - y**2 - 0.77**2) ** 0.5])
+            return vectors
+
+        async def deep(self, prompt, *, persona_id, lab):
+            reviewed.set()
+            await asyncio.Event().wait()
+
+    engine = RecallEngine(db, Neighbors(), {**DEFAULTS, **PRESETS["deep"]})
+    ids = []
+    for item in (target, topic, "家里养猫", "午饭常吃面"):
+        ids.append(await db.write(lambda c, text=item: add(c, text, text)))
+    await engine.index_batch()
+    question = "详细回忆出门代步用的交通工具"
+    assert not (await engine.search(OWN, question, mode="keyword"))["selected"]
+    result = await engine.search(OWN, question, deadline=time.perf_counter() + 0.4)
+    assert reviewed.is_set() and result["online_timeout"]
+    assert [row["text"] for row in result["selected"]] == [target]
+    assert "语义" in result["selected"][0]["paths"]
+    single = await engine.search(
+        OWN,
+        "出门代步用什么交通工具？",
+        excluded=tuple(ids[1:]),
+        deadline=time.perf_counter() + 0.4,
+    )
+    assert [row["id"] for row in single["selected"]] == [ids[0]]
+    for query in ("项目用的是哪个开源许可证？", "室内照明用什么？"):
+        result = await engine.search(
+            OWN, query, mode="hybrid", deadline=time.perf_counter() + 0.4
+        )
+        assert result["paths"]["语义"] and not result["selected"]
+    await engine.stop()
+
+
+async def test_library_filters_before_top_k_and_keeps_fresh_matches_without_reembedding(
+    db,
+):
+    pytest.importorskip("numpy")
+    model = AxisModel()
+    engine = RecallEngine(db, model, DEFAULTS)
+    admin = Access(ME, DEFAULTS, admin=True)
+    request = forms.Filters(q="青竹", user_id=ME.user_id, semantic=True)
+    target = await db.write(lambda c: add(c, "target", "青竹书房"))
+    other = replace(ME, user_id="b")
+    await db.write(
+        lambda c: [add(c, str(i), f"青竹手作系列第{i}册", other) for i in range(35)]
+    )
+    for _ in range(36):
+        if (await engine.index_batch())["state"] == "ready":
+            break
+    assert (await engine.index_status())["indexed"] == 36
+    where = library.filters(admin, request)
+    with pytest.raises(PermissionError):
+        await engine.rank_library(OWN, request.q, where)
+    empty = library.filters(admin, forms.Filters(user_id="missing"))
+    assert await engine.rank_library(admin, "另一个查询", empty) == ([], [])
+    assert await engine.rank_library(admin, request.q, where) == ([target], [])
+    new = await db.write(lambda c: add(c, "pending", "青竹工坊"))
+    ranked, notices = await engine.rank_library(admin, request.q, where)
+    assert notices and ranked == [target]
+    page = await db.read(
+        lambda c: library.listing(
+            c, admin, request, DEFAULTS, fts=db.fts, semantic_ids=ranked
+        )
+    )
+    assert [item["id"] for item in page["items"]] == [target, new]
+    await engine.index_batch()
+    ranked, notices = await engine.rank_library(admin, request.q, where)
+    assert set(ranked) == {target, new} and not notices
+    assert sum(query for query, _, _ in model.calls) == 1
 
 
 async def test_same_dimension_switch_and_interrupted_rebuild_resume(db):

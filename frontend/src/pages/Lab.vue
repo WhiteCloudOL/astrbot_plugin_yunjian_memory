@@ -38,6 +38,14 @@ const alternate = ref<Mode>('auto')
 const compare = ref(false)
 const rerank = ref(false)
 const budget = ref(overview.value?.max_tokens ?? 2048)
+function useChatMode() {
+  const live = overview.value
+  if (!live) return
+  mode.value = live.retrieval_mode
+  rerank.value = live.rerank_enabled && mode.value !== 'keyword'
+  budget.value = live.max_tokens
+  if (alternate.value === mode.value) alternate.value = mode.value === 'keyword' ? 'hybrid' : 'keyword'
+}
 watch(
   () => overview.value?.max_tokens,
   (next, previous) => {
@@ -53,7 +61,7 @@ const results = computed(() => current.value?.output)
 const missReasons: Record<string, string> = {
   group_unresolved: '无法唯一确定来源群，请用群号重试，例如「我在 123456 群里说了什么」',
   no_matching_source: '当前身份在所查群聊和时间范围内没有可用记录，请核对共享权限和整理进度',
-  no_visible_memory: '当前身份没有可读记忆，请核对人格、检索范围和共享权限',
+  no_visible_memory: '当前身份及查询条件下没有可读记忆，请核对人物、日期和检索范围',
   no_candidates: '没有找到与问题匹配的候选，试试缩短话题或调整日期',
   filtered: '候选均未入选，展开下方条目查看排除原因',
 }
@@ -155,6 +163,22 @@ async function run() {
           </label>
           <IdentityFields v-model="identity" />
           <hr class="divider" />
+          <div v-if="overview?.retrieval_mode" class="chat-mode row between wrap">
+            <div>
+              <b>聊天 · {{ modes[overview.retrieval_mode] }}</b>
+              <small v-if="overview.retrieval_mode !== 'keyword'">
+                {{
+                  overview.index.state === 'ready'
+                    ? '向量已就绪'
+                    : overview.index.state === 'building'
+                      ? '向量构建中'
+                      : '向量暂不可用'
+                }}
+                <template v-if="overview.index.dimension"> · {{ overview.index.dimension }} 维</template>
+              </small>
+            </div>
+            <button class="link" type="button" @click="useChatMode">使用聊天策略</button>
+          </div>
           <div class="field-grid">
             <label class="field">检索策略<Choice v-model="mode" :options="modes" /></label>
             <label class="field"
@@ -377,6 +401,17 @@ async function run() {
   </div>
 </template>
 <style scoped>
+.chat-mode {
+  padding: 0.8rem 1rem;
+  background: var(--subtle);
+  border-radius: 12px;
+  font-size: 0.875rem;
+}
+.chat-mode small {
+  display: block;
+  margin-top: 0.2rem;
+  color: var(--muted);
+}
 .lab {
   grid-template-columns: clamp(355px, 31vw, 465px) minmax(0, 1fr);
   align-items: start;

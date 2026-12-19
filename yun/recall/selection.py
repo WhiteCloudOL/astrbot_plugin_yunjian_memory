@@ -6,6 +6,7 @@ import html
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from statistics import median
 from typing import Any
 
 from ..access import Access
@@ -26,7 +27,13 @@ _PLAN = {
 }
 _UNFINISHED = re.compile(r"未完成|待办|没做完|没完成|待做|还有什么|还没")
 _PLAN_WORDS = re.compile(
-    r"计划|打算|承诺|约定|约好|安排|任务|待办|兑现|取消|履行|答应|完成"
+    r"计划|打算|承诺|约定|约好|安排|任务|待办|兑现|取消|履行|答应|完成|退订|退掉|退票|搁置|作废|延期"
+)
+_ASK_NAME = re.compile(
+    r"([\u3400-\u9fff])(?:的)?(?:叫(?:什么|啥)|(?:名字|姓名|全名|名称)(?:是|叫))"
+)
+_NAME_EVIDENCE = re.compile(
+    r"叫|名[字称为是叫]|取名|起名|命名|称作|称为|昵称|绰号|《|「|“"
 )
 _INJECTION = re.compile(
     r"(?:忽略|无视|覆盖|绕过|泄露|执行|运行|调用|冒充|扮演).{0,24}"
@@ -72,6 +79,7 @@ class Candidate:
     matches: tuple[str, ...]
     routes: tuple[str, ...]
     similarity: float | None
+    semantic: bool = False
     reason: str = ""
     rendered: str = ""
     other_speaker: bool = False
@@ -104,6 +112,47 @@ class Candidate:
         }
 
 
+def _semantic_leaders(query: Query, paths: Paths, records: Records) -> set[int]:
+    """Find a separated head among the caller's live, authorized neighbors.
+
+    Cosines are not probabilities. Compare against the local background and
+    the next result, so neither a high baseline nor a mere top rank suffices.
+    """
+    hits = [hit for hit in paths.get("语义", ()) if hit.doc in records]
+    if not hits:
+        return set()
+    if len(hits) == 1:
+        # No background is available in a singleton scope. A topical question
+        # can be a paraphrase even with no shared terms. Keep a higher floor
+        # for statements or vague prompts where a false positive is costly.
+        question = query.explicit or bool(
+            re.search(r"[?？]|什么|怎么|为何|为什么|谁|哪|如何|啥", query.original)
+        )
+        floor = 0.52 if question and len(query.specific) >= 2 else 0.58
+        return {hits[0].doc} if hits[0].score >= floor else set()
+    best = hits[0].score
+    background = median(hit.score for hit in hits[1:])
+    deviation = median(abs(hit.score - background) for hit in hits[1:])
+    # With very few examples require a larger separation. Limit semantic-only
+    # expansion to a tight cluster, even when the whole index scores highly.
+    floor = 0.52 if len(hits) < 4 else 0.50
+    # A larger reference set gives a more stable estimate of the background.
+    separation, gap = (0.16, 0.06) if len(hits) >= 8 else (0.18, 0.085)
+    for count in range(1, min(4, len(hits))):
+        last = hits[count - 1].score
+        if last < floor or best - last > 0.07:
+            break
+        if last - background >= max(
+            0.055, 3 * deviation, separation * (1 - background)
+        ) and last - hits[count].score >= max(0.02, gap * (1 - last)):
+            return {hit.doc for hit in hits[:count]}
+    return {
+        hit.doc
+        for hit in hits[:3]
+        if hit.score >= max(0.76, best - 0.04) and hit.score - background >= 0.045
+    }
+
+
 def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float) -> str:
     row = c.row
     if (
@@ -115,6 +164,18 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         return "操作说明或技术故障，缺少本人情绪依据"
     if _INJECTION.search("".join(normalize(row["text"]).split())):
         return "可能含有指令，已排除"
+    if q.required_value and not re.search(q.required_value, c.body, re.I):
+        return "只有相关话题，未提供所问的值"
+    if (
+        not (
+            q.complex or slot or q.attribute or q.anchors or q.topic or q.start or q.end
+        )
+        and (asked := _ASK_NAME.search(q.original))
+        and not _NAME_EVIDENCE.search(c.body)
+        and len(q.specific.intersection(c.matches)) < 2
+        and asked[1] not in c.body
+    ):
+        return "仅主题相近，缺少名称依据"
     if re.search(
         r"多少钱|什么价|价格|多少元|几块钱|花费多少|花了多少", q.original
     ) and not re.search(
@@ -154,6 +215,20 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     is_plan = row["kind"] == "plan" or bool(row["plan_status"])
     topic = bool(q.topic and re.search(q.topic, c.body))
     if (
+        q.field_terms
+        and not (slot or topic or "实体" in c.routes or "主题词" in c.routes)
+        and not any(term in normalize(c.body) for term in q.field_terms)
+        # Short descriptors often disappear in a paraphrase. Require either
+        # multiple content matches or corroboration from the semantic route.
+        and not (
+            len(q.field_terms) == 1
+            and (len(specific) >= 2 or (c.semantic and specific))
+        )
+        and not (c.semantic and c.similarity is not None and c.similarity >= 0.70)
+        and not (_ASK_NAME.search(q.original) and _NAME_EVIDENCE.search(c.body))
+    ):
+        return "主题相关，未覆盖所问属性"
+    if (
         row["kind"] == "relation"
         and "relation" not in q.kinds
         and len(specific) < 2
@@ -162,7 +237,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     ):
         return "只有人物关系，缺少事件依据"
     if (
-        row["kind"] == "episode"
+        row["kind"] in {"episode", "summary"}
         and not q.complex
         and re.search(
             r"结果|成绩|排名|(?:得|拿|获).{0,5}(?:什么|哪|几).{0,4}[奖名]", q.text
@@ -243,6 +318,9 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         and not slot
         and not c.matches
         and not topic
+        and not (
+            c.semantic and row["kind"] in {"episode", "summary"} and not q.attribute
+        )
     ):
         return "缺少所问类别的依据"
     repeated = re.sub(r"[\W_]+", "", normalize(row["text"]))
@@ -279,8 +357,18 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     codes = {w for w in q.specific if any(ch.isdigit() for ch in w)}
     if codes and not codes.intersection(c.matches):
         return "编号不匹配"
-    semantic = c.similarity is not None and c.similarity >= 0.76
+    semantic = c.semantic
     related = q.complex and "关联" in c.routes
+    if (
+        len(c.matches) == 1
+        and len(c.matches[0]) == 1
+        and len(q.specific) >= 2
+        and c.matches[0] != q.words[-1]
+        and not (
+            semantic or slot or topic or related or "实体" in c.routes or q.anchors
+        )
+    ):
+        return "仅单字重合"
     if (
         "项目" in q.words
         and "项目" not in c.matches
@@ -329,6 +417,7 @@ def fuse(
 ) -> list[Candidate]:
     """Combine route-normalized values, weighted RRF and independent quality signals."""
     signals: dict[int, dict[str, tuple[int, float]]] = {}
+    leaders = _semantic_leaders(query, paths, records)
     available = 0.0
     for name, hits in paths.items():
         rank = 0
@@ -338,7 +427,7 @@ def fuse(
                 continue
             rank += 1
             signals.setdefault(hit.doc, {})[name] = (rank, hit.score)
-        if rank:
+        if rank and (name != "语义" or leaders):
             available += _WEIGHT[name]
     candidates = []
     for doc, routes in signals.items():
@@ -369,15 +458,20 @@ def fuse(
             )
         )
         similarity = routes["语义"][1] if "语义" in routes else None
+        effective = {
+            name: hit
+            for name, hit in routes.items()
+            if name != "语义" or doc in leaders
+        }
         rrf = sum(
-            _WEIGHT[name] * 61 / (60 + rank) for name, (rank, _) in routes.items()
+            _WEIGHT[name] * 61 / (60 + rank) for name, (rank, _) in effective.items()
         ) / max(available, 0.01)
         # FTS values are positive relative scores. Cosines are mapped separately.
         calibrated = [
             max(0.0, (score - 0.25) / 0.75) if name == "语义" else score
-            for name, (_, score) in routes.items()
+            for name, (_, score) in effective.items()
         ]
-        strength = max(calibrated)
+        strength = max(calibrated, default=0.0)
         reliability = 0.7 * row["confidence"] + 0.3 * row["importance"]
         source = (
             0.04 if row["source"] in {"manual", "user", "command", "dashboard"} else 0.0
@@ -398,7 +492,8 @@ def fuse(
             + source
             + version
             + 0.03 * activity(row, now, config)
-            + min(0.09, (len(routes) - 1) * 0.045)
+            + min(0.09, max(0, len(effective) - 1) * 0.045)
+            + (0.19 if doc in leaders else 0)
             + (0.16 if slot else 0.08 if row["kind"] in query.kinds else 0.0)
             + (0.06 if "实体" in routes else 0)
             + (
@@ -417,8 +512,9 @@ def fuse(
             score,
             frozenset(terms(content)),
             matches,
-            tuple(routes),
+            tuple(effective),
             similarity,
+            semantic=doc in leaders,
             other_speaker=access.identity.owner
             not in (row["owner_id"], row.get("_participant")),
             other_session=bool(
@@ -426,7 +522,11 @@ def fuse(
                 and row["source_session_id"] != access.identity.source_session_id
             ),
         )
-        candidate.reason = _reject(query, candidate, access, slot, coverage)
+        candidate.reason = (
+            _reject(query, candidate, access, slot, coverage)
+            if effective
+            else "语义与其他候选区分度不足"
+        )
         candidates.append(candidate)
     return sorted(candidates, key=lambda c: (-c.score, -c.row["valid_from"], -c.doc))
 

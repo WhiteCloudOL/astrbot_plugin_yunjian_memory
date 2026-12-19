@@ -257,6 +257,8 @@ def overview(
         # same read snapshot. Do not send identifiers to diagnostics.
         "default_scope": config["default_scope"],
         "max_tokens": config["max_tokens"],
+        "retrieval_mode": config["mode"],
+        "rerank_enabled": bool(config["rerank"] and config["rerank_provider"]),
         "window_sources": [
             dict(r)
             for r in conn.execute(

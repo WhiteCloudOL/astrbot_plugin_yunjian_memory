@@ -400,12 +400,9 @@ class Dashboard:
             ranked = None
             warnings = []
             if data.semantic and data.q:
-                trace = await mem.engine.search(
-                    access, data.q, mode="dense", lab=True, explicit=True, rerank=False
+                ranked, warnings = await mem.engine.rank_library(
+                    access, data.q, library.filters(access, data)
                 )
-                warnings = trace["degraded"]
-                if "语义" in trace["paths"]:
-                    ranked = [item["id"] for item in trace["paths"]["语义"]]
             result = await db.read(
                 lambda c: library.listing(
                     c, access, data, cfg, fts=db.fts, semantic_ids=ranked

@@ -86,6 +86,9 @@ class ActivityLog:
         summary = f"YunJian recall source={source} hits={selected}"
         if source == "chat":
             summary += f" injected_est_tokens={injected}"
+            if "mode" in result:
+                semantic = sum("语义" in item["paths"] for item in result["selected"])
+                summary += f" mode={result['mode']} semantic_hits={semantic}"
         if result.get("group_filter"):
             summary += " scope=group"
         if not selected and result.get("miss_reason"):
@@ -96,6 +99,7 @@ class ActivityLog:
             summary += (
                 f" candidates={len(result['candidates'])} budget={result['budget']}"
                 f" elapsed_ms={result['elapsed_ms']:.1f}"
+                f" vector_candidates={len(result.get('paths', {}).get('语义', ()))}"
             )
         logger.info(summary)
         stages, cache = result["stages"], result["cache"]

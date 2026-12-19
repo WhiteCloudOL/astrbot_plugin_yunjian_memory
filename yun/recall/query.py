@@ -135,6 +135,45 @@ _RELATION = re.compile(
     r"关系|家人|亲戚|搭档|伙伴|同事|同学|朋友|兄弟|姐妹|爸|妈|老婆|老公|"
     r"女友|男友|对象|队友|导师|是谁|认识|friend|partner|family"
 )
+# A close embedding can identify an event without supplying the requested
+# value. Only constrain unambiguous, single-field questions. Keep the value
+# patterns broad enough to cover alternate units and natural wording.
+_VALUE_HINTS = (
+    (
+        r"(?<![a-z])ip(?:v[46])?\s*(?:地址)?(?:是|为|多少|呢|[?？]|$)",
+        r"(?:\d{1,3}\.){3}\d{1,3}|(?:[\da-f]{0,4}:){2,}[\da-f:]+",
+    ),
+    (
+        r"(?:号码|编号|序列号|邮编|座位号|端口号?)(?:是|有|为|多少|几|呢|[?？]|$)",
+        r"\d|[零〇一二三四五六七八九十百]{2,}|号码|编号|序列号|邮编|座位|端口",
+    ),
+    (
+        r"(?:哪一?|几)(?:路(?:公交|巴士|车)|号线)",
+        r"公交|巴士|地铁|专线|快线|线路|[a-z\d一二三四五六七八九十百]+(?:路|号线)",
+    ),
+    (r"(?:几|多少)(?:公里|千米|米远)", r"米|公里|里程|km|英里|步数|\d\s*m\b"),
+    (r"(?:几|多少)(?:公斤|千克|斤)", r"公斤|千克|斤|重量|体重|kg|克|磅"),
+    (
+        r"(?:几|多少)岁|今年多大",
+        r"岁|年龄|出生|生于|年生|生辰|生日|后生|[零一二三四五六七八九\d]{2}后",
+    ),
+    (
+        r"什么颜色|什么色|哪个色系|哪种颜色",
+        r"色|红|橙|黄|绿|青|蓝|紫|白|黑|灰|粉|棕|褐|靛|金|银",
+    ),
+    (
+        r"(?:拿|得|获).{0,4}(?:什么奖|哪种奖|第几名)|排名第几|第几名",
+        r"奖|名次|排名|金牌|银牌|铜牌|冠[军亚]|亚军|季军|第一|第[二三四五六七八九十\d]+|落选|淘汰|未获",
+    ),
+)
+# Explicitly requested properties can be much narrower than the subject.
+# Keep this separate from quoted names and IDs, which are hard constraints.
+_FIELD = re.compile(
+    r"(?:(?:的是?|是|为)哪一?(?:家|个|款|种|所|位|台|条|本|门|支|部)\s*"
+    r"(?P<object>[\w +.-]{2,18}?)|的"
+    r"(?P<property>[\w +.-]{2,10}?)(?:是谁|是什么|是啥|叫什么(?:名字)?))"
+    r"(?:来着|呢|吗|呀|啊)?[?？。!！]*$"
+)
 _ATTRIBUTE = (
     (r"喝|饮品|饮料|奶茶|咖啡|果汁|drink|coffee|beverage", "preference.drink"),
     (r"吃|食物|饮食|口味|忌口|菜系|美食|烘焙|爱烤|food|meal", "preference.food"),
@@ -273,7 +312,7 @@ _GENERIC = frozenset(
     那个 名称 记忆 信息 详情 饮品 饮料 食物 生日 朋友 关系 颜色 昵称 介绍 工具
     聊天 故事 图片 照片 截图 图里 说法 说了 参加 完成 之前 当时 约好 安排 目前
     饮食 称呼 城市 开发 承诺 还没 待办 习惯 相关 还喝 编程 程语 语言
-    结果 名字 任务 打算 口味 现在 地方 一种 窗口 选 一杯 饮品 饮料""".split()
+    结果 名字 任务 打算 口味 现在 地方 一种 窗口 选 一杯 饮品 饮料 处理 办法 解决""".split()
 )
 
 
@@ -313,6 +352,8 @@ class Query:
     first_person: bool = False
     group_id: str = ""
     group_only: bool = False
+    required_value: str = ""
+    field_terms: tuple[str, ...] = ()
     topic_keys: tuple[tuple[bytes, str], ...] = ()
 
     def where(self, access: Access, now: float) -> tuple[str, list]:
@@ -665,7 +706,11 @@ def analyze(
     )
     explicit = explicit or bool(_HINT.search(value))
     raw = bool(_RAW.search(value))
-    complex_query = compare or bool(_MULTI.search(value) or _DETAIL.search(value))
+    complex_query = compare or bool(
+        _MULTI.search(value)
+        or _DETAIL.search(value)
+        or re.search(r"[?？][^?？]*\w[^?？]*[?？]", original)
+    )
     personal = explicit or history or bool(_PERSONAL.search(value))
     third_party = bool(_THIRD.search(value))
     named_subject = ""
@@ -858,6 +903,22 @@ def analyze(
         or (start is not None and end is not None and start >= end)
     ):
         intent, cap = "无需回忆", 0
+    field_terms: tuple[str, ...] = ()
+    required_value = ""
+    if not (complex_query or browse or recap or raw):
+        question_text = normalize(original)
+        required_value = next(
+            (pattern for ask, pattern in _VALUE_HINTS if re.search(ask, question_text)),
+            "",
+        )
+        if not (attribute or anchors or follow or required_value) and (
+            field := _FIELD.search(question_text)
+        ):
+            field_terms = tuple(
+                term
+                for term in terms(field["object"] or field["property"])
+                if len(term) > 1 and term not in _GENERIC and term not in _SKIP
+            )
     return Query(
         original=original,
         text=enhanced,
@@ -886,6 +947,8 @@ def analyze(
         other_sessions=other_sessions,
         group_id=group_id,
         group_only=group_only,
+        required_value=required_value,
+        field_terms=field_terms,
         topic_keys=probes(scrubbed, specific, anchors) if specific or anchors else (),
         own_reply=own_reply,
         zone=zone,

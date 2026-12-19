@@ -108,7 +108,7 @@ def recall_timeout(
         Overall upper bound in seconds. Individual provider requests are
         independently bounded, and unused stages never incur a wait.
     """
-    path = mode or config.get("mode", "auto")
+    path = mode or config.get("mode", DEFAULTS["mode"])
     use_ranker = config.get("rerank") if rerank is None else rerank
     local = (
         config.get("retrieval_ms", DEFAULTS["retrieval_ms"])

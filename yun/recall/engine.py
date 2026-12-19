@@ -106,6 +106,50 @@ class RecallEngine:
         """Suggest local same-owner, same-audience records for consolidation."""
         return await self._index.related(memory_id, limit)
 
+    async def rank_library(
+        self, access: Access, text: str, where: tuple[str, list[Any]]
+    ) -> tuple[list[int], list[str]]:
+        """Rank a filtered dashboard view without inferring a chat speaker.
+
+        Args:
+            access: Live dashboard administrator grant.
+            text: Literal search input after the user opted in to embedding.
+            where: Bound metadata filters produced by the library query builder.
+
+        Returns:
+            Ordered vector neighbors and any fallback notices. The caller
+            intersects them with the live grant again before displaying rows.
+        """
+        if not access.valid or not access.admin:
+            raise PermissionError
+        query = clean(text)[:500]
+        clause, args = where
+        if not query or not await self.db.read(
+            lambda c: c.execute(
+                f"SELECT 1 FROM memories m WHERE {clause} LIMIT 1", args
+            ).fetchone()
+        ):
+            return [], []
+        version = self.db.version
+        coverage: dict[str, bool] = {}
+        try:
+            async with asyncio.timeout(
+                recall_timeout(self.config, mode="dense", rerank=False)
+            ):
+                dense = await self._index.search(
+                    access, query, where, lab=True, cache={}, coverage=coverage
+                )
+        except TimeoutError:
+            return [], ["向量检索超时，已使用本地搜索"]
+        except Exception:
+            return [], ["向量模型或索引暂不可用，已使用本地搜索"]
+        if not access.valid or self.db.version != version:
+            return [], ["检索期间数据已更新，已使用最新的本地结果"]
+        notices = (
+            ["向量索引尚未追平，已补充本地搜索结果"] if coverage.get("lagging") else []
+        )
+        return [doc for doc, similarity in dense if similarity > 0], notices
+
     async def search(
         self,
         access: Access,
@@ -167,10 +211,13 @@ class RecallEngine:
         )
         if budget is not None:
             effective = min(effective, budget)
-        mode = mode or str(self.config.get("mode", "auto"))
+        mode = mode or str(self.config.get("mode", DEFAULTS["mode"]))
         if mode not in {"auto", "keyword", "dense", "hybrid", "deep"}:
             raise ValueError("未知检索模式")
-        rerank = bool(self.config.get("rerank", False)) if rerank is None else rerank
+        if rerank is None:
+            rerank = bool(
+                self.config.get("rerank") and self.config.get("rerank_provider")
+            )
         timeout = (
             int(self.config.get("retrieval_ms", 1200))
             if retrieval_ms is None
@@ -228,6 +275,7 @@ class RecallEngine:
         ):
             mode = "keyword"
         result: dict[str, Any] = {
+            "mode": mode,
             "intent": q.intent if source is not None else "待确认来源群",
             "query": q.text,
             "keywords": list(q.words),
@@ -305,7 +353,12 @@ class RecallEngine:
             version,
             mode,
             lab,
+            q.original,
             q.text,
+            q.words,
+            q.attribute,
+            q.kinds,
+            q.third_party,
             q.start,
             q.end,
             q.archive,
@@ -365,7 +418,7 @@ class RecallEngine:
                     task.cancel()
 
         def lexical(conn: sqlite3.Connection) -> Paths | None:
-            grant, params = where if q.group_only else access.sql()
+            grant, params = where
             if not conn.execute(
                 f"SELECT 1 FROM memories m WHERE {grant} LIMIT 1", params
             ).fetchone():
@@ -464,9 +517,17 @@ class RecallEngine:
             candidates = await self.db.read(lambda c: ranked(c, paths))
         stamp("权限与融合")
         available = [c for c in candidates if not c.reason]
+        close_semantic = (
+            mode == "deep"
+            and len(available) > 1
+            and available[0].semantic
+            and available[1].semantic
+            and available[0].score - available[1].score < 0.12
+        )
         risk = (
             q.raw
             or q.complex
+            or close_semantic
             or bool(conflicts(candidates))
             or (not available and (q.explicit or q.historical or bool(q.kinds)))
         )
@@ -511,9 +572,9 @@ class RecallEngine:
                 )
             except TimeoutError:
                 result["online_timeout"] = True
-                errors.append("重排序超时，保留本地候选")
+                errors.append("重排序超时，保留已完成的检索结果")
             except Exception:
-                errors.append("重排序不可用，保留本地融合结果")
+                errors.append("重排序不可用，保留已完成的检索结果")
             stamp("重排序")
         if (
             mode not in {"keyword", "dense"}
@@ -532,9 +593,9 @@ class RecallEngine:
                 )
             except TimeoutError:
                 result["online_timeout"] = True
-                errors.append("深度模型超时，保留本地证据判断")
+                errors.append("深度模型超时，保留已完成的检索结果")
             except Exception:
-                errors.append("深度模型校验不可用，保留本地证据判断")
+                errors.append("深度模型校验不可用，保留已完成的检索结果")
             stamp("模型校验")
         if not access.valid or epoch != self._local.epoch:
             errors.append("权限已变化，本轮未注入")
@@ -590,8 +651,8 @@ class RecallEngine:
             )
 
         def authorize(conn: sqlite3.Connection) -> _Selection:
-            if interactive and result.get("online_timeout") and reviewed is None:
-                return finish(conn, local_paths, local_candidates, {}, None)
+            # A late online stage cannot erase an earlier successful one. Only
+            # completed stages publish paths or scores. Reauthorize them all.
             final, chosen, rows = finish(conn, paths, candidates, scores, reviewed)
             if mode == "dense" and paths.get("语义") and not chosen:
                 fallback, chosen, local_rows = finish(

@@ -146,12 +146,12 @@ if permit["status"] != "ok" or not permit["send"]:
 
 ## 概览与记忆
 
-- `overview` {} → {total, active, fading, dormant, archived, people, today_new, today_hits, avg_tokens, max_tokens, latency_ms, cache_rate, db_bytes, index:Index, queue, jobs:Job[], models:Model[], providers:{extract_provider,embedding_provider,rerank_provider,deep_provider}, recent:Memory[], trend:[{day:"YYYY-MM-DD",new,recalls,hits,tokens}], warnings:string[], identities:Identity[], personas:string[]}。identities 最多返回近期 100 条来源身份，可手输其他身份。max_tokens 为本轮记忆注入与工具输出的总上限
+- `overview` {} → {total, active, fading, dormant, archived, people, today_new, today_hits, avg_tokens, max_tokens, retrieval_mode, rerank_enabled, latency_ms, cache_rate, db_bytes, index:Index, queue, jobs:Job[], models:Model[], providers:{extract_provider,embedding_provider,rerank_provider,deep_provider}, recent:Memory[], trend:[{day:"YYYY-MM-DD",new,recalls,hits,tokens}], warnings:string[], identities:Identity[], personas:string[]}。identities 最多返回近期 100 条来源身份，可手输其他身份。max_tokens 为本轮记忆注入与工具输出的总上限
   另含 `default_scope`、`window_counts`、`window_sources: Identity[]`。后者与抽样窗口按相同顺序排列，仅提供给已认证的管理概览
   `personas` 列出记忆标识，`persona_labels` 将标识映射为显示名。筛选、写入、清理、导入导出及自定义授权均使用稳定的 `persona_id`。显示名可变化、可重复
 - `personas` {} → {items:[{slot,name,active,version,memories,evidence,pending,profiles,linked}]}。slot 为稳定标识，name 为最近的宿主名称。只有 active 为真的记录可作目标。version 用于绑定时核对预览
 - `rebind_persona` {source,target,source_version,target_version,keep_separate,confirm:true} → {message}。source 和 target 使用不同的 slot。目标已有数据时需 keep_separate=true，目标旧数据保留为未绑定。权限、记忆和来源仍按原标识保存。预览失效需重新查询，确认只生效一次
-- `memories` Filters → {items:Memory[],total,page,size,degraded:string[]}。
+- `memories` Filters → {items:Memory[],total,page,size,degraded:string[]}。语义搜索先限定授权与筛选条件，再取最多 32 个向量近邻，合并符合相同条件的本地精确命中，去重后分页
 - `detail` {id} → {memory:Memory, participants:string[], speakers:[{user_id,label,said_at}], entities:[{name,kind,relation}], versions:Memory[], related:Memory[], reason:string}。来源会话、首位来源用户和群聊位于 memory 的身份字段。participants 为关联成员 ID 数组。speakers 仅列多人事件中核验过的署名、对应账号和该成员最后一条所选发言的 Unix 时间。未定位到具体发言时可以只有关联成员。两个数组仅在管理权限下返回数据
 - `save` {identity:Identity,text,kind,scope?,importance,pinned,event_at?,plan_status?,entities?:[{name,kind,relation}],confirm?} 新建，编辑时再传 id、revision，禁止修改来源身份。省略 scope 时新建采用当前默认值，编辑保留原记录的范围。跨人格或共享及更改旧范围需要 confirm，强制隔离来源只能选 session。返回 {memory:Memory}
 - `batch` {ids:number[], action: pin|unpin|archive|restore|delete|merge|scope|importance, confirm?, scope?, importance?, text?} → {count}。每批最多 100 条。delete/merge/scope 需确认，merge 限同归属同范围，首个 id 作为目标，需提供合并后的 text。restore 用于归档恢复，彻底删除不可撤回。
@@ -163,7 +163,7 @@ if permit["status"] != "ok" or not permit["send"]:
 
 ## 人物、图谱与实验
 
-`lab` 可额外返回 `group_filter: true` 表示已限定来源群聊。未命中时可返回 `miss_reason`，取值与[召回日志](TROUBLESHOOTING.md#召回为零)一致。实验使用输入身份的实际读取权限
+`overview.retrieval_mode` 为当前聊天检索策略，`rerank_enabled` 表示已开启重排且选择了重排实例。`lab.mode` 返回实际执行策略，纯时间线回顾可能只需 `keyword`。`lab` 可额外返回 `group_filter: true` 表示已限定来源群聊。未命中时可返回 `miss_reason`，取值与[召回日志](TROUBLESHOOTING.md#召回为零)一致。实验使用输入身份的实际读取权限
 
 聊天工具 `yunjian_search_memory` 的可选参数 `group_id` 只缩小可读来源，不使用插件间查询权限。可与 `current_speaker`、`other_sessions`、`start`、`end`、`exclude_seen` 同时使用。按群回顾时 `query` 可留空，有话题时只填写内容关键词
 
@@ -174,7 +174,7 @@ if permit["status"] != "ok" or not permit["send"]:
   - `participant` 和 `origin` 分别连接来源账号、群聊与记忆。实体和记录间的原有关联可只有 label
   - `coevent`、`appearance` 和 `shared` 分别表示共同事件、群内记录和两群共同参与者。count 为局部图的事件数、记录数或账号数。前两类最多返回 3 个 memory_ids
   - `shared` 的 via 最多返回 3 个人物节点 ID。第 i 位共同参与者的两个 memory_ids 位于 2i 和 2i+1，依次对应 source 群与 target 群，i 从 0 开始。所有编号均可回查当前图中的记忆节点
-- `lab` {identity:Identity,text,budget?:number,mode,rerank,start?,end?,recent?:string[],allow_models?:boolean} → {intent,query,keywords:string[],paths:Record<string,{id,text,score}[]>,stages:Record<string,number>,candidates:Candidate[],selected:Candidate[],text,tokens,estimated,budget,cache:Record<string,boolean>,elapsed_ms,degraded:string[]}。Candidate = {id,text,score,keywords:string[],similarity:number|null,paths:string[],reason,kind,event_at}。未传 budget 时沿用当前 max_tokens，显式预算只能收紧上限。主题词路径表示已命中来源核准的短名称。mode 取 auto/keyword/dense/hybrid/deep。默认 keyword 且关闭 rerank，完全本地。其余模式要求明确传 allow_models:true。
+- `lab` {identity:Identity,text,budget?:number,mode,rerank,start?,end?,recent?:string[],allow_models?:boolean} → {mode,intent,query,keywords:string[],paths:Record<string,{id,text,score}[]>,stages:Record<string,number>,candidates:Candidate[],selected:Candidate[],text,tokens,estimated,budget,cache:Record<string,boolean>,elapsed_ms,degraded:string[]}。Candidate = {id,text,score,keywords:string[],similarity:number|null,paths:string[],reason,kind,event_at}。未传 budget 时沿用当前 max_tokens，显式预算只能收紧上限。主题词路径表示已命中来源核准的短名称。mode 取 auto/keyword/dense/hybrid/deep。默认 keyword 且关闭 rerank，完全本地。其余模式要求明确传 allow_models:true。
 - `lifecycle` {days?:number} → {curves:[{kind,half_life,fading_days,dormant_days,archive_days}],upcoming:Memory[],protected:Memory[],jobs:Job[],forecast:{active,fading,dormant,archived}}。默认 30 天。公式为 2^(-天数/半衰期)，强化后用实际动态半衰期或本地模拟倍率，阈值 0.5/0.125/0.03125。
 - `usage` {start?,end?,persona_id?,model?,task?} → {input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep,cache_read:number|null,cache_miss:number|null,cache_rate,p50,p95,p99,queue,db_bytes,index_bytes,failures,degraded,calls,trend:[{day,input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep}],tasks:string[],models:string[]}。task 可选 recall/extract/embedding/rerank/deep/tool。只聚合插件任务，未知的供应商缓存统计为 null，旧聊天用量不进入聚合、筛选或趋势
   `hits`、`checks`、`cache_rate` 表示本地检索缓存。`cache_write` 是可空的供应商缓存创建量。`provider_cache_rate` 只用报告的命中与未命中输入 Token 计算。`sources` 分任务返回 task、input、output、cache_read、cache_miss、cache_write、reported、samples、provider_cache_rate。`estimate_source` 标明估算器

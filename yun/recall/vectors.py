@@ -459,7 +459,9 @@ class VectorIndex:
             return []
         if meta["fingerprint"] != _generation(model, meta["dimension"]):
             raise RuntimeError("Embedding index signature mismatch")
-        key = (access.key, self.db.version, meta["fingerprint"], digest(query), lab)
+        # A write changes the set of eligible rows, not the embedding of the
+        # same question. Keep the query scoped to this caller and model.
+        key = (access.key, meta["fingerprint"], digest(query), lab)
         epoch = self.queries.epoch
 
         async def embed() -> bytes:
@@ -495,7 +497,13 @@ class VectorIndex:
                 raise RuntimeError("Index changed during query")
             return neighbors(conn, where, meta["id"], vector)
 
-        result_key = (key, meta["id"], meta["indexed"], scope_key or digest(where))
+        result_key = (
+            key,
+            self.db.version,
+            meta["id"],
+            meta["indexed"],
+            scope_key or digest(where),
+        )
         hits = await self.results.resolve(
             result_key, lambda: self.db.read(lookup), cache, "向量候选"
         )

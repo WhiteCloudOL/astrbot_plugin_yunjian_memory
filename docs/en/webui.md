@@ -39,7 +39,7 @@ Check the progress label before treating a plan as complete. The event date, the
 
 1. Use the default local keyword search. Open **筛选** to restrict results by persona, user, conversation, source session, platform, adapter instance, bot, group, type, state, scope, visibility, importance, event date or pin status. Dates include both endpoints. Apply with **应用筛选**.
 2. Sort by update time, creation time, event time or importance. **时间线** groups records by event date. Page sizes range from 10 to 100 records. Changing the page or query clears the selection.
-3. To run semantic search, enter a query, check **语义搜索** and confirm. Both search and pagination can incur embedding charges. Results use relevance order. The timeline and other sort options are unavailable in this mode. Watch for fallback notices. After edits the list switches to local search to avoid an automatic paid request. Press **停止等待** to stop waiting and run the same query locally. An already submitted model request may still be billed.
+3. To run semantic search, enter a query, check **语义搜索** and confirm. Both search and pagination can incur embedding charges. The dashboard ranks vector neighbors within your filters and includes exact local matches while indexing catches up. Results use relevance order. The timeline and other sort options are unavailable in this mode. Watch for fallback notices. After edits the list switches to local search to avoid an automatic paid request. Press **停止等待** to stop waiting and run the same query locally. An already submitted model request may still be billed.
 4. Open a record to review its owner, validity, confidence, activity and recall details. Expand **来源与会话** for the verified session and participant IDs or **历史版本** to inspect revisions
 
 ### Create, update or remove
@@ -88,7 +88,7 @@ Drag a node to move it or the background to pan. Zoom with the wheel, pinch or p
 ## Recall lab · 召回实验室
 
 1. Enter a simulated message and select a recent conversation. Direct chats hide the group ID. Group chats fill it in automatically. Switching the type manually clears the group, conversation and source session IDs. Run the experiment again after changing identity. Optionally add a date range and up to four recent context lines of 256 characters each. The lab starts with the active memory budget. The light, balanced and enhanced presets allow 1,024, 2,048 and 4,096 tokens per turn. A custom value from 0 to 8,000 can only lower the active cap. The 主题词 path matches source-verified topic names that the summary omitted.
-2. The default **本地关键词** strategy runs locally with reranking off. Enable **对比策略** to compare two strategies. Automatic, dense, hybrid and deep retrieval or reranking may use paid services. Confirm before running. Press **停止等待** or leave the page to prevent the next comparison request. Completed results remain visible while you stay in the lab. An in-flight request may still finish and incur charges.
+2. The default **本地关键词** strategy runs locally with reranking off. Check the chat strategy and vector index status above the selector. Choose **使用聊天策略** to copy the current chat mode, reranking setting and token limit without contacting a model. Enable **对比策略** to compare two strategies. Automatic, dense, hybrid and deep retrieval or reranking may use paid services. Confirm before running. Press **停止等待** or leave the page to prevent the next comparison request. Completed results remain visible while you stay in the lab. An in-flight request may still finish and incur charges.
 3. Review intent, expanded query, retrieval paths and results. Expand candidates for fusion scores, keyword matches, vector similarity and filtering reasons. The output includes selected evidence, the injection preview, token usage, timings and cache status. These experiments leave reinforcement, access popularity and normal recall statistics unchanged.
 4. To replay a question from a direct chat about a group, keep the direct chat identity and enter “我在 123456 群里说了什么”. The **按来源群筛选** badge indicates a group filter. An empty preview explains why no memory was selected. To try a follow-up, move the first question to recent context and enter “读书群呢” as the new message.
 
@@ -133,8 +133,8 @@ The ↺ icon appears beside each non-default setting, including saved overrides.
 | Preset | Typical use | Effect |
 | --- | --- | --- |
 | Light · 轻量 | Fewer calls | 100 messages, 8,000 characters or 2 idle hours. Up to 6 writes. Keyword lookup within 800 ms |
-| Balanced · 均衡 | Everyday use | 50 messages, 6,000 characters or 1 idle hour. Up to 8 writes. Intent-based lookup within 2,000 ms |
-| Enhanced · 增强 | More detail | 30 messages, 4,000 characters or 30 idle minutes. Up to 10 writes. Reranking and verification within 3,200 ms |
+| Balanced · 均衡 | Everyday use | 50 messages, 6,000 characters or 1 idle hour. Up to 8 writes. Hybrid semantic, full-text and attribute lookup within 2,000 ms |
+| Enhanced · 增强 | More detail | 30 messages, 4,000 characters or 30 idle minutes. Up to 10 writes. Hybrid lookup with optional reranking and verification within 3,200 ms |
 
 When an embedding provider is configured, all presets build vectors in the background. Automatic summaries count toward the window cap. Manual notes are independent.
 

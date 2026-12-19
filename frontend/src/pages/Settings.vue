@@ -67,8 +67,8 @@ function idleLabel(seconds: number) {
 }
 const presets = {
   light: { name: '轻量', lookup: '本地检索', icon: Leaf },
-  balanced: { name: '均衡', lookup: '按需检索', icon: Cloud },
-  deep: { name: '增强', lookup: '深度检索', icon: Brain },
+  balanced: { name: '均衡', lookup: '语义 + 全文', icon: Cloud },
+  deep: { name: '增强', lookup: '混合 + 复核', icon: Brain },
 }
 const keys = computed(() => Object.keys(settings.value?.schema ?? {}))
 const matching = computed(() => {
@@ -106,6 +106,13 @@ const changedKeys = computed(() =>
   ),
 )
 const backgroundSlots = computed(() => Math.max(1, Number(draft.value.model_concurrency) - 1))
+const needsEncoder = computed(
+  () =>
+    draft.value.mode !== 'keyword' &&
+    !data.value.models.some(
+      (item) => item.type === 'embedding' && item.id === draft.value.embedding_provider,
+    ),
+)
 const sharing = computed(() => {
   const open = '所有人都可在现有检索范围内跨用户、跨群查询'
   if (!draft.value.shared_recall_restricted) return '查询限制已关闭，' + open
@@ -370,14 +377,19 @@ async function toggle(value: boolean) {
       <section class="panel presets">
         <div class="intro">
           <h2 class="row"><SlidersHorizontal class="accent" />策略预设</h2>
-          <p class="hint">轻量节省调用，均衡适合日常，增强会复核复杂问题</p>
+          <p class="hint">均衡同时查语义和关键词，增强会复核难以区分的候选</p>
+          <button v-if="needsEncoder" class="link" type="button" @click="focusField('embedding_provider')">
+            当前仅本地检索 · 选择向量模型
+          </button>
           <details class="preset-info">
             <summary>预设会修改哪些设置？</summary>
             <p class="hint">
               三档都会调整整理窗口和检索预算，开启全量记忆，关闭采集白名单开关和即时
               LLM，保留名单内容、模型、提示词、访问规则和保留期
             </p>
-            <p class="hint">选用向量模型后，后台向量化可能产生费用。保存前可预览每项修改</p>
+            <p class="hint">
+              向量模型会接收记忆摘要和检索问题，建库与查询可能产生费用。保存前可预览每项修改
+            </p>
           </details>
         </div>
         <div class="choices">

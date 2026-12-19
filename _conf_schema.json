@@ -320,8 +320,8 @@
       "mode": {
         "description": "检索策略",
         "type": "string",
-        "default": "auto",
-        "hint": "auto 按需使用向量。keyword 聊天仅本地检索，已配置的后台向量化仍继续。dense 优先向量，hybrid 混合，deep 对复杂问题复核",
+        "default": "hybrid",
+        "hint": "均衡 hybrid 合并语义向量、全文和属性，增强 deep 可再重排和复核。需先选择向量模型，未配置时使用本地检索。keyword 只查本地，auto 按需使用向量，dense 优先向量",
         "options": [
           "auto",
           "keyword",

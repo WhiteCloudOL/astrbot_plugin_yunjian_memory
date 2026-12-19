@@ -97,7 +97,7 @@ export const providerSlots = {
 export const modes = {
   keyword: '本地关键词',
   auto: '自动选择',
-  dense: '仅语义',
+  dense: '语义优先',
   hybrid: '混合检索',
   deep: '深度回忆',
 } as const
@@ -258,6 +258,8 @@ export interface Overview extends Counts {
   window_counts: Diagnostics['window_counts']
   default_scope: 'persona_user' | 'session' | 'user'
   max_tokens: number
+  retrieval_mode: Mode
+  rerank_enabled: boolean
   window_sources: Identity[]
   total: number
   people: number

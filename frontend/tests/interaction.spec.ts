@@ -661,6 +661,10 @@ test('local lab stays offline, comparing model strategies needs approval, and a 
     text: '我喜欢喝什么？',
     identity: identityOf(sample(0)),
   })
+  await button(f, '使用聊天策略').click()
+  await expect(f.getByLabel('检索策略')).toHaveAttribute('data-value', 'hybrid')
+  expect(host.requests('lab')).toHaveLength(1)
+  await pick(f.getByLabel('检索策略'), 'keyword')
   await f.getByLabel('对比策略').check()
   await pick(f.getByLabel('对照策略'), 'hybrid')
   await f.getByLabel('启用重排序').check()
