@@ -11,13 +11,13 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..access import Access, Identity, digest
-from ..config import recall_timeout
+from ..config import DEFAULTS, recall_timeout
 from ..prompts import context_header, verification_prompt
 from ..write import clean
 from ..write.dates import local_time
 from .cache import Cache
 from .groups import group_query
-from .query import Query, analyze
+from .query import _CALENDAR, Query, analyze, date_followup
 from .retrieve import Hit, Paths, hydrate, primary, secondary
 from .selection import Candidate, conflicts, fuse, select
 from .text import count_tokens, truncate_tokens
@@ -159,7 +159,7 @@ class RecallEngine:
         """
         began = time.perf_counter()
         effective = (
-            int(self.config.get("max_tokens", 1200))
+            int(self.config.get("max_tokens", DEFAULTS["max_tokens"]))
             if max_tokens is None
             else max_tokens
         )
@@ -175,6 +175,9 @@ class RecallEngine:
             else retrieval_ms
         )
         when = time.time() if now is None else now
+        follow = date_followup(question or text, recent) if recent else None
+        if follow:
+            text, question = follow[0], ""
         source = ("", text, "")
         if (
             access.valid
@@ -191,6 +194,14 @@ class RecallEngine:
                 other_sessions=other_sessions,
             )
         target, topic, user_question = source or ("", "", "")
+        if follow and source and topic:
+            # Resolve a possible group-only switch first, then replace the old
+            # calendar window instead of concatenating two conflicting dates.
+            topic = (
+                _CALENDAR.sub(follow[1], topic, count=1)
+                if _CALENDAR.search(topic)
+                else follow[1] + " " + topic
+            )
         q = analyze(
             topic if access.valid else "",
             recent=recent,
@@ -562,6 +573,7 @@ class RecallEngine:
                     }
                     for hit in hits
                     if hit.doc in rows
+                    and (name != "主题词" or rows[hit.doc].get("_topics"))
                 ]
                 for name, hits in paths.items()
             }
@@ -621,7 +633,18 @@ class RecallEngine:
         fingerprint = self.provider.rerank_fingerprint()
         if not fingerprint:
             raise RuntimeError("No reranker")
-        texts = [truncate_tokens(c.body, 900) for c in candidates]
+        texts = [
+            truncate_tokens(
+                (
+                    "相关话题 " + "、".join(c.row["_topics"]) + "\n"
+                    if c.row.get("_topics")
+                    else ""
+                )
+                + c.body,
+                900,
+            )
+            for c in candidates
+        ]
         key = digest(access.key, self.db.version, fingerprint, lab, q.text, texts)
 
         async def rerank() -> tuple[float, ...]:
@@ -651,9 +674,15 @@ class RecallEngine:
             {
                 "i": i,
                 "claim": truncate_tokens(c.row["text"], 360),
+                **({"topics": c.row["_topics"]} if c.row.get("_topics") else {}),
                 "subject": c.row["subject"],
                 "subject_name": c.row.get("subject_name", ""),
                 "current_speaker": not c.other_speaker,
+                **(
+                    {"speaker_in_scene": c.row["_speaker"]}
+                    if c.row.get("_speaker")
+                    else {}
+                ),
                 "current_session": not c.other_session,
                 "state": c.row["state"],
                 "kind": c.row["kind"],
@@ -661,9 +690,9 @@ class RecallEngine:
                 "event_at": local_time(c.row["event_at"], q.zone).isoformat(
                     timespec="seconds"
                 ),
-                "said_at": local_time(c.row["valid_from"], q.zone).isoformat(
-                    timespec="seconds"
-                ),
+                "said_at": local_time(
+                    c.row.get("_speaker_at", c.row["valid_from"]), q.zone
+                ).isoformat(timespec="seconds"),
                 "polarity": c.row["polarity"],
             }
             for i, c in enumerate(candidates)

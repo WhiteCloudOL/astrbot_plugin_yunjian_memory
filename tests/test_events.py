@@ -75,11 +75,22 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
     async def model(prompt):
         rows = json.loads(prompt.splitlines()[-1])
         calls.append(rows)
-        assert [r["speaker"] for r in rows] == ["群友A", "群友B", "群友A", "群友C"]
-        assert rows[0]["to"] == "群友C" and rows[-1]["reply_to"] == 1
+        assert [r["sender_id"] for r in rows] == ["u-1", "u-3", "u-1", "u-2"]
+        assert {r["group_id"] for r in rows} == {ASK.group_id}
+        assert [datetime.fromisoformat(r["date"]).timestamp() for r in rows] == [
+            AT + i for i in range(4)
+        ]
+        assert rows[0]["to"] == HELP.user_id and rows[-1]["reply_to"] == 1
         assert all(
             name not in prompt
-            for name in ("小蕾", "小夏", "阿远", HELP.user_id, ASK.source_session_id)
+            for name in (
+                "小蕾",
+                "小夏",
+                "阿远",
+                "群友A",
+                ASK.source_session_id,
+                ASK.bot_id,
+            )
         )
         return json.dumps(
             {
@@ -87,7 +98,7 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
                     {"kind": "episode", "note": "上传日志发出来了", "evidence": [3]},
                     {
                         "kind": "summary",
-                        "note": "群友A在群里请群友C排查相册故障，C看过日志后给出了处理建议",
+                        "note": "@{u-1}在群里请@{u-2}排查相册故障，@{u-2}看过日志后给出了处理建议",
                         "evidence": [4, 1, 3],
                     },
                     {
@@ -121,10 +132,16 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
         assert personal["attribute"] == "preference.like"
         assert not c.execute("SELECT 1 FROM window_inputs").fetchone()
         assert not c.execute("SELECT 1 FROM evidence WHERE text<>''").fetchone()
-        assert library.detail(c, admin, event["id"], CFG)["participants"] == [
+        detail = library.detail(c, admin, event["id"], CFG)
+        assert detail["participants"] == [
             ASK.user_id,
             HELP.user_id,
         ]
+        assert detail["speakers"] == [
+            {"user_id": ASK.user_id, "label": "小蕾", "said_at": AT + 2},
+            {"user_id": HELP.user_id, "label": "阿远", "said_at": AT + 3},
+        ]
+        assert not library.detail(c, Access(ASK, CFG), event["id"], CFG)["speakers"]
         return event["id"], c.execute(
             "SELECT uid FROM evidence WHERE message_id='answer'"
         ).fetchone()[0]
@@ -149,6 +166,12 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
     )
     assert [r["id"] for r in scoped["selected"]] == [mid]
     assert "当前用户参与" in scoped["text"] and "乌龙茶" not in scoped["text"]
+    assert "当前用户参与，文中的「阿远」是当前用户" in scoped["text"]
+    asker = await engine.search(Access(ASK, own), "我说了什么", now=AT + 6)
+    assert (
+        "「小蕾」是当前用户" in asker["text"]
+        and "「阿远」是当前用户" not in asker["text"]
+    )
     for principal, policy in (
         (OTHER, own),
         (ASK, {**CFG, "deny_users": [HELP.user_id]}),
@@ -166,11 +189,18 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
     with pytest.raises(ValueError):
         await db.read(lambda c: checked(c, Access(ASK, CFG), mid))
     await db.write(lambda c: c.execute("DELETE FROM evidence").rowcount)
+    assert (
+        len((await db.read(lambda c: library.detail(c, admin, mid, CFG)))["speakers"])
+        == 2
+    )
     preview = await db.write(
         lambda c: library.purge(c, admin, forms.Purge(user_id=HELP.user_id))
     )
     assert preview["count"] == 1 and preview["evidence_count"] == 0
     assert await db.write(lambda c: revoke(c, [uid])) == 1
+    assert not await db.read(
+        lambda c: c.execute("SELECT 1 FROM event_speakers").fetchall()
+    )
     assert (
         await db.read(
             lambda c: c.execute("SELECT user_id FROM memories").fetchall()[0][0]
@@ -220,16 +250,267 @@ async def test_one_speaker_cannot_invent_a_second_or_borrow_their_name():
             {"events": [{"note": note, "evidence": [1, 2], "kind": "summary"}]}
         )
 
-    note = "群友B向群友A求助修音箱，群友A给出了维修建议"
-    with pytest.raises(ReviewUnavailable):
-        await extract(rows, CFG, model)
-    note = "群友A看过音箱照片后在群里给出了维修建议"
+    for invalid in (
+        "@{u-2}向@{u-1}求助修音箱，@{u-1}给出了维修建议",
+        "群友A看过音箱照片后在群里给出了维修建议",
+        "用户（999999）看过音箱照片后在群里给出了维修建议",
+        "@{u-1}看过音箱照片后向@{u-99}给出了维修建议",
+    ):
+        note = invalid
+        with pytest.raises(ReviewUnavailable):
+            await extract(rows, CFG, model)
+    note = "@{u-1}看过音箱照片后在群里给出了维修建议"
     [event] = await extract(rows, CFG, model)
     assert event.text == "小满看过音箱照片后在群里给出了维修建议"
     rows[1] = replace(rows[1], identity=HELP)
-    note = "群友A发来音箱照片，群友B给出了维修建议"
+    note = "@{u-1}发来音箱照片，@{u-2}给出了维修建议"
     [event] = await extract(rows, CFG, model)
-    assert event.text == note
+    assert event.text == "用户（u-1）发来音箱照片，用户（u-2）给出了维修建议"
+    rows[1] = replace(rows[1], identity=replace(HELP, user_id="00023456"), label="小宇")
+    note = "【sender_id：u-1】发来音箱照片，用户（00023456）给出了维修建议"
+    [event] = await extract(rows, CFG, model)
+    assert event.text == "小满发来音箱照片，小宇给出了维修建议"
+
+
+async def test_scene_can_paraphrase_short_turns_without_copying_any_bigram():
+    messages = [
+        Message(1, "卡死了", AT, identity=ASK, label="小禾"),
+        Message(2, "重开试试", AT + 1, identity=HELP, label="小宇"),
+    ]
+    scene = {
+        "scene": "@{u-1}遇到程序无响应，@{u-2}建议重新启动",
+        "evidence": [{"n": "1"}, {"n": 2}],
+        "sender_id": ASK.user_id,
+        "group_id": ASK.group_id,
+        "time": datetime.fromtimestamp(AT).isoformat(),
+        "keywords": None,
+    }
+
+    async def decide(_):
+        return "整理结果\n" + json.dumps(
+            {"events": [scene], "facts": None}, ensure_ascii=False
+        )
+
+    [item] = await extract(messages, CFG, decide)
+    assert item.text == "小禾遇到程序无响应，小宇建议重新启动"
+    assert item.evidence_ids == (1, 2)
+    scene["sender_id"] = OTHER.user_id
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, CFG, decide)
+    scene.update(sender_id=ASK.user_id, group_id="foreign")
+    with pytest.raises(ReviewUnavailable):
+        await extract(messages, CFG, decide)
+    scene.update(group_id=ASK.group_id, evidence=[], time=None)
+    [item] = await extract(messages, CFG, decide)
+    assert item.window_ids == (1, 2) and not item.evidence_ids
+
+
+async def test_malformed_optional_facts_cannot_discard_an_independent_scene():
+    rows = [
+        Message(1, "Blender 又卡死了", AT, identity=ASK, label="小禾"),
+        Message(2, "重开试试", AT + 1, identity=HELP, label="小宇"),
+        Message(3, "下午约球吗", AT + 2, identity=OTHER),
+    ]
+    scene = {"scene": "@{u-1}遇到程序无响应，@{u-2}建议重新启动", "evidence": [1, 2]}
+    response = {
+        "events": [scene],
+        "facts": [
+            {"kind": "plan", "value": "约球", "evidence": [3]},
+            {
+                "kind": "preference",
+                "note": "喜欢排球",
+                "rating": "other",
+                "evidence": [3],
+            },
+            {
+                "kind": "episode",
+                "note": "约球",
+                "evidence": [3],
+                "confidence": "unknown",
+            },
+            {
+                "kind": "episode",
+                "note": "约球",
+                "evidence": [3],
+                "entities": [{"label": "field"}],
+            },
+        ],
+    }
+
+    async def model(_):
+        return json.dumps(response)
+
+    [event] = await extract(rows, CFG, model)
+    assert event.text == "小禾遇到程序无响应，小宇建议重新启动"
+    assert event.evidence_ids == (1, 2)
+    original = response
+    response = {
+        "事件": [{**scene, "speaker_id": ASK.user_id}],
+        "事实": [{"note": "约球", "confidence": 10**400, "evidence": [3]}],
+    }
+    assert await extract(rows, CFG, model) == [event]
+    response = original
+    response["events"] = []
+    with pytest.raises(ReviewUnavailable) as error:
+        await extract(rows, CFG, model)
+    assert error.value.detail and "约球" not in str(error.value)
+    response["events"] = [scene]
+    response["skip"] = [1]
+    with pytest.raises(ReviewUnavailable):
+        await extract(rows, CFG, model)
+
+
+async def test_private_reply_preserves_the_actual_sender_and_does_not_expose_profile():
+    private = replace(
+        ASK,
+        bot_id="self%40example@profile",
+        group_id="",
+        source_session_id="adapter:FriendMessage:u-1",
+    )
+    rows = [
+        Message(
+            1, "我的相册打不开了", AT, key="private-key", identity=private, label="小禾"
+        ),
+        Message(
+            2,
+            "我帮你查一下",
+            AT + 1,
+            "assistant",
+            reply_to="private-key",
+            identity=private,
+        ),
+    ]
+
+    async def model(prompt):
+        user, reply = json.loads(prompt.splitlines()[-1])
+        assert (
+            user["sender_id"] == private.user_id
+            and reply["sender_id"] == "self@example"
+        )
+        assert user["group_id"] == reply["group_id"] == ""
+        assert reply["reply_to"] == user["n"] and "private-key" not in prompt
+        assert private.bot_id not in prompt and private.source_session_id not in prompt
+        return json.dumps(
+            {
+                "events": [
+                    {
+                        "scene": "@{u-1}遇到相册打不开的问题，@{self@example}答应帮忙检查",
+                        "evidence": [1, 2],
+                    }
+                ]
+            }
+        )
+
+    [draft] = await extract(rows, CFG, model)
+    assert (
+        draft.subject == "dialogue"
+        and draft.text == "小禾遇到相册打不开的问题，我答应帮忙检查"
+    )
+
+
+async def test_short_summary_is_searchable_by_verified_topic_and_each_speakers_day(db):
+    midnight = datetime(2026, 5, 14, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+
+    def start(c):
+        for i, (who, label, text) in enumerate(
+            (
+                (ASK, "小禾", "Blender 的模型在星河工坊导出失败，有人能看看吗"),
+                (OTHER, "小杨", "我在用 Houdini 做流体效果"),
+                (HELP, "小何", "试试先清理一下缓存吧"),
+            )
+        ):
+            # The source window is one UTC day. The requester later views it
+            # across local midnight in a different timezone.
+            assert queue.capture(
+                c, who, str(i), text, midnight - 1 + i, CFG, label=label, zone="UTC"
+            )
+        assert queue.schedule(c, ASK.window, midnight + 2, CFG, force=True)
+        return queue.claim(c, extraction=True, now=midnight + 2, config=CFG)
+
+    job = await db.write(start)
+    calls = []
+
+    async def model(prompt):
+        calls.append(prompt)
+        return json.dumps(
+            {
+                "events": [
+                    {
+                        "scene": "@{u-1}求助排查模型导出故障，@{u-2}建议清理缓存",
+                        "evidence": [1, 3],
+                        "keywords": [
+                            "Blender",
+                            "星河工坊",
+                            "Houdini",
+                            "Maya",
+                            "12345678",
+                        ],
+                    }
+                ]
+            }
+        )
+
+    drafts = await extract(job["messages"], CFG, model)
+    assert len(calls) == 1 and len(drafts) == 1
+    assert (
+        await db.write(
+            lambda c: queue.commit_batch(c, job, drafts, CFG, now=midnight + 3)
+        )
+        == 1
+    )
+
+    def inspect(c):
+        text = c.execute("SELECT text FROM memories").fetchone()[0]
+        assert "Blender" not in text and "星河工坊" not in text
+        assert not c.execute("SELECT 1 FROM evidence WHERE text<>''").fetchone()
+        assert (
+            c.execute(
+                "SELECT COUNT(*) FROM memory_topics WHERE typeof(token)='blob'"
+            ).fetchone()[0]
+            == 2
+        )
+        return c.execute("SELECT uid FROM evidence WHERE message_id='0'").fetchone()[0]
+
+    uid = await db.read(inspect)
+    engine = RecallEngine(db, SimpleNamespace(fingerprint=lambda: ""), CFG)
+
+    async def lookup(question, who=ASK, **options):
+        return await engine.search(
+            Access(who, CFG, zone="Asia/Shanghai"),
+            question,
+            now=midnight + 120,
+            explicit=True,
+            **options,
+        )
+
+    for question in ("上次 BLENDER 怎么了", "星河工坊怎么了"):
+        result = await lookup(question)
+        assert "清理缓存" in result["text"] and "主题词" in result["paths"]
+    assert (await lookup("昨天我提过 Blender 吗"))["selected"]
+    assert not (await lookup("昨天我在群里说了什么", HELP))["selected"]
+    assert (await lookup("今天我在群里说了什么", HELP))["selected"]
+    for question in (
+        "Houdini 怎么了",
+        "Maya 怎么了",
+        "Blender 价格多少",
+        "Blender 工单 5080",
+        "BlenderPlus 怎么了",
+    ):
+        assert not (await lookup(question))["selected"]
+    assert not (await lookup("Blender 怎么了", OTHER))["selected"]
+    assert not (
+        await lookup(
+            "Blender 怎么了",
+            replace(
+                ASK, group_id="other", source_session_id="adapter:GroupMessage:other"
+            ),
+        )
+    )["selected"]
+    await db.write(lambda c: revoke(c, [uid]))
+    assert not await db.read(
+        lambda c: c.execute("SELECT 1 FROM memory_topics").fetchall()
+    )
+    assert not (await lookup("上次 BLENDER 怎么了"))["selected"]
 
 
 async def test_standalone_event_survives_overlapping_plan_without_double_counting():
@@ -240,7 +521,7 @@ async def test_standalone_event_survives_overlapping_plan_without_double_countin
         identity=OTHER,
         label="小夏",
     )
-    scene = "群友A提议周日公园野餐改到下午三点，因上午场地维护"
+    scene = "@{u-3}提议周日公园野餐改到下午三点，因上午场地维护"
 
     async def reply(_):
         return json.dumps(
@@ -259,7 +540,7 @@ async def test_standalone_event_survives_overlapping_plan_without_double_countin
 
     note = "周日公园野餐改到下午四点，上午场地维护"
     [result] = await extract([message], CFG, reply)
-    assert result.text == scene.replace("群友A", "小夏") and result.kind == "episode"
+    assert result.text == scene.replace("@{u-3}", "小夏") and result.kind == "episode"
     note = "周日公园野餐改到下午三点，上午场地维护，尚待确认"
     [result] = await extract([message], CFG, reply)
     assert result.kind == "plan" and result.evidence_ids == (3,)
@@ -287,7 +568,7 @@ async def test_one_deadline_change_keeps_the_plan_and_only_anchors_reliable_days
                         "kind": "plan",
                         "time": "周日",
                         "plan_status": "pending",
-                        "note": "群友A的报告截止日由周五延至下周一，计划周日写完，尚未确认完成",
+                        "note": "@{u-1}的报告截止日由周五延至下周一，计划周日写完，尚未确认完成",
                     }
                 ]
             }
@@ -299,11 +580,13 @@ async def test_one_deadline_change_keeps_the_plan_and_only_anchors_reliable_days
         == "云的报告截止日由2026-12-18延至2026-12-21，计划2026-12-20写完，尚未确认完成"
     )
     assert draft.subject_name == "云" and draft.plan_status == "pending"
+    assert draft.target_time == ("day", "Asia/Shanghai")
     assert draft.event_at == datetime(2026, 12, 20, tzinfo=zone).timestamp()
     for uncertain in (replace(msg, clock_known=False), replace(msg, zone="invalid")):
         [relative] = await extract([uncertain], CFG, model)
         assert "周五延至下周一" in relative.text and "计划周日写完" in relative.text
         assert relative.event_at == at
+        assert relative.target_time is None
 
 
 async def test_distinct_facts_on_one_source_keep_habit_separate_from_exception(db):
@@ -382,7 +665,7 @@ async def test_a_pending_scene_is_searchable_but_not_a_completed_task(db):
 
     job = await db.write(start)
     candidate = {
-        "scene": "群友A明天已完成报告",
+        "scene": "@{u-1}明天已完成报告",
         "evidence": [1],
         "plan_status": "completed",
     }
@@ -392,7 +675,9 @@ async def test_a_pending_scene_is_searchable_but_not_a_completed_task(db):
 
     with pytest.raises(ReviewUnavailable):
         await extract(job["messages"], CFG, model)
-    candidate.update(scene="群友A计划明天写完报告，目前还没写完", plan_status="pending")
+    candidate.update(
+        scene="@{u-1}计划明天写完报告，目前还没写完", plan_status="pending"
+    )
     [draft] = await extract(job["messages"], CFG, model)
     assert draft.subject_name == "云" and draft.text.endswith("尚未确认完成")
     assert (

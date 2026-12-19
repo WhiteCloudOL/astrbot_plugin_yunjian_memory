@@ -24,7 +24,7 @@ async def probe(memory) -> None:
             "type": "openai_chat_completion",
             "key": ["example"],
             "api_base": "https://mock.invalid/v1",
-            "model": "chat",
+            "model": "deepseek-v4.1-flash",
             "custom_extra_body": {"max_tokens": 9000},
         },
         {},
@@ -84,6 +84,12 @@ async def probe(memory) -> None:
             )
         seen.append(payload["max_tokens"])
         truncated = payload["max_tokens"] == 1700
+        if truncated:
+            assert payload["thinking"] == {"type": "enabled"}
+        elif payload["max_tokens"] == 8192:
+            assert payload["thinking"] == {"type": "disabled"}
+        else:
+            assert "thinking" not in payload
         return httpx.Response(
             200,
             json={
@@ -147,7 +153,8 @@ async def probe(memory) -> None:
             ) == [0.3, 0.9]
         assert seen == [8192, 768, "embedding", "embedding", "rank"], seen
         assert chat.provider_config["custom_extra_body"] == {"max_tokens": 9000}
-        chat.provider_config["custom_extra_body"] = {"max_tokens": 1700}
+        custom = {"max_tokens": 1700, "thinking": {"type": "enabled"}}
+        chat.provider_config["custom_extra_body"] = custom.copy()
         try:
             await service.complete("test", persona_id="demo", lab=True)
         except RuntimeError as exc:
@@ -155,7 +162,7 @@ async def probe(memory) -> None:
         else:
             raise AssertionError("Accepted a truncated reasoning-only response")
         assert seen[-1] == 1700
-        assert chat.provider_config["custom_extra_body"] == {"max_tokens": 1700}
+        assert chat.provider_config["custom_extra_body"] == custom
         assert (
             ranker.client.timeout.total
             == chat.client.timeout

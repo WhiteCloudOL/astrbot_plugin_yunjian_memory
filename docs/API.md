@@ -2,25 +2,116 @@
 
 ## 插件间查询
 
-在同一 AstrBot 进程中，通过已启用的云笺实例调用 `query_memories`。传入当前真实消息事件，插件会解析发起者、人格和平台。这个方法只供 Python 插件直接调用，不注册为 Agent 工具、聊天命令或 Web 路由
+先在 **设置 → 记忆范围与隐私 → 受信任的同进程插件** 选择调用插件并保存。名单默认为空。下列接口只供同一 AstrBot 进程内的插件使用。每次传入 `caller=self`，云笺核对注册表中的对象身份、启用状态和当前会话的插件开关。字符串插件名没有调用权。同进程 Python 缺乏强隔离，请审核接入插件，避免将这些方法直接转交聊天模型、HTTP 客户端或用户脚本
+
+### 能力探测
 
 ```python
-plugin = self.context.get_registered_star("astrbot_plugin_yunjian_memory")
-if plugin and plugin.activated and plugin.star_cls:
-    records = await plugin.star_cls.query_memories(
-        event,
-        user_id="1001",
-        group_id="2002",
-        query="报告",
-        limit=5,
+def memory_api(self):
+    entry = self.context.get_registered_star("astrbot_plugin_yunjian_memory")
+    api = entry.star_cls if entry and entry.activated else None
+    if not api or not hasattr(api, "capabilities"):
+        return None
+    try:
+        caps = api.capabilities(caller=self)
+    except PermissionError:
+        return None
+    return api if caps["contract_version"] == 1 else None
+```
+
+`capabilities` 是同步方法，返回 `methods`、`source`、`filters`、`kinds`、`subjects`、`plan_status`、`purposes`、`limits`、`offline_recheck` 和 `followup`。其他接口均使用 `await`。热重载后重新从宿主获取实例并探测，无法核实时停止依赖记忆的动作
+
+`offline_recheck=true` 表示已授权跟进可以在没有新消息时复核。云笺和宿主必须正在运行，复核仍会读本地数据库、会话和当前人格。所有接口都不调用模型、不自动发送消息、不强化记录
+
+### 查询与续页
+
+```python
+api = self.memory_api()
+if api is None:
+    return
+source = {"user_id": event.get_sender_id(), "source_session_id": str(event.unified_msg_origin)}
+filters = {
+    "plan_status": "pending",
+    "include_participation": True,
+    "include_timing": True,
+}
+page = await api.query_memories(
+    event, caller=self, source=source, filters=filters, limit=5, purpose="followup"
+)
+if page["status"] != "ok":
+    return
+refs = [item["ref"] for item in page["items"]]
+if page["next_cursor"]:
+    following = await api.query_memories(
+        event, caller=self, source=source, filters=filters, cursor=page["next_cursor"],
+        limit=5, purpose="followup",
     )
 ```
 
-- 至少传入一个非空字符串标识。`user_id` 精确匹配记忆的来源账号，`group_id` 匹配来源群，`source_session_id` 匹配完整 UMO，`conversation_id` 匹配对话窗口。多项同时满足。昵称、转述中的当事人和自由文本都不能代替这些标识
-- `query` 可省略，按摘要正文做字面包含匹配，最多 256 字。`limit` 为 1–20 的整数，默认 5。按生效时间倒序返回。缺少标识、格式无效或事件身份无法核实时抛出 `ValueError`
-- 返回字典列表，各项包含 `id`、`revision`、`text`、`kind`、`subject`、`subject_name`、`plan_status`、四个来源标识、`scope`、`event_at`、`valid_from` 和 `valid_to`。时间为 Unix 秒。无匹配或无权访问时返回空列表
-- 本接口只跳过**共享查询名单**，调用者仍受默认检索范围、固定授权、暂停、准入和强制隔离约束。结果必须来自同一平台、适配器、Bot 配置和人格。示例中，若范围为「用户」，其他账号不能借此读取 1001 的个人记录
-- 仅读取有效摘要，不调用模型，不注入聊天，不强化记忆。只将可信业务逻辑确认的 ID 用作参数，避免把接口直接转发给聊天模型
+- `source` 必填，至少指定一个精确标识。`user_id` 匹配来源账号，`group_id` 匹配来源群，`source_session_id` 匹配完整 UMO，`conversation_id` 匹配对话窗口。多项取交集，昵称、被转述的人和通配符都不能代替来源标识
+- 只跳过共享查询名单。人格、平台、适配器、Bot 配置、默认检索范围、单条授权、暂停、允许与拒绝名单、强制隔离仍生效。`purpose` 取 `recall`（默认）或 `followup`，引用不能跨用途使用
+- 授权、有效期、休眠判断和筛选先于分页。按事件时间和记录 ID 降序，每页 1–20 条，默认 5 条。游标绑定调用方、请求身份、目标、用途和过滤条件，有效期 15 分钟。后续新增的记录不会插进当前序列
+- 参数错误抛出 `ValueError`，插件未授权抛出 `PermissionError`。没有可见结果时 `items` 为空，版本持续变化无法稳定读取时 `status` 为 `unavailable`
+
+| `filters` 字段 | 含义 |
+| --- | --- |
+| `query` | 摘要正文包含指定字面文本，最多 256 字 |
+| `kinds`、`subjects` | 记忆类型和内容主体类型的非空列表，可用值见能力探测 |
+| `plan_status` | 字符串或列表，支持 `pending`、`completed`、`cancelled`、`unknown` 和未设状态的空字符串 |
+| `event_at` | `{"start": 1800000000, "end": 1800086400}`，起点包含，终点不包含，允许单边范围。时间统一使用 Unix 秒 |
+| `ids` | 1–100 个正整数记录 ID，仍需提供精确来源 |
+| `include_dormant` | 默认关闭，开启时可包含授权范围内的休眠记录。过期、归档和被替换的版本始终排除 |
+| `include_participation` | 返回请求者自己的 `participation`，含 `is_owner`、`is_participant` 和可核实的发言时间 `said_at` |
+| `include_timing` | 返回 `time_precision` 和 `target_time`。可确认的计划给出 `{at, precision, timezone}`。`day` 只代表那一天，`minute` 表示具体时刻。缺少可靠时间时为 `unknown` 和 `null`，不要拿事件索引时间当提醒时间 |
+
+每条包含 `id`、`revision`、`ref`、`text`、`kind`、`subject`、`subject_name`、`plan_status`、四个来源标识、`scope`、`event_at`、`valid_from` 和 `valid_to`。返回值仅包含已授权摘要和元数据
+
+### 批量复核与失效通知
+
+```python
+if refs:
+    fresh = await api.resolve_refs(event, caller=self, refs=refs, purpose="followup")
+    usable = fresh["items"]
+    changes = await api.poll_invalidations(None, caller=self, binding=page["binding"])
+    cursor = changes["next_cursor"]
+```
+
+`resolve_refs` 每次核对 1–20 条，建议保留完整 `ref={id, revision, binding}`。只给 ID 和版本时也必须由同一插件在当前请求者、同一用途下实际取得过。返回的 `items` 仅包括依然可见且来源与版本一致的记录，缺项应视为不可用，不能自动换成修改后的约定
+
+每个非空页面对应一个 `binding`。首次轮询传 `None`，之后传该绑定自己的 `next_cursor`。`items` 只含失效的引用，没有正文、失效原因或全库变更。`reset=true` 时清空该绑定的派生数据。轮询按需检查，无法替代临发复核。普通引用和轮询绑定保留 1 小时，每个插件最多保留 256 个页面，超出时淘汰最早页面
+
+### 单次私聊跟进
+
+```python
+request = {
+    "refs": [refs[0]], "purpose": "followup", "audience": "private",
+    "due_window": {"start": starts_at, "end": ends_at},
+}
+result = await api.bind_followup(event, caller=self, **request)
+# Display result["prompt"] only in the originating private chat.
+# On the new confirmation event, supply exactly the same request.
+confirmed = await api.bind_followup(confirmation_event, caller=self, **request)
+if confirmed["status"] != "ok":
+    return
+handle = confirmed["handle"]
+
+# At job execution, obtain the active API instance again.
+before = await api.resolve_followup(handle, caller=self, phase="generate", job_id=job_id)
+if before["status"] != "ok":
+    return
+# Prepare the message from before["item"] and check the job is still active.
+permit = await api.resolve_followup(handle, caller=self, phase="send", job_id=job_id)
+if permit["status"] != "ok" or not permit["send"]:
+    return
+# Deliver once to permit["audience"] using the host transport.
+```
+
+1. 只为本人在当前真实私聊中的一条可见记录申请。群聊、跨会话、其他账号、转述、图片及已完成或取消的计划不开放。`due_window` 由业务方和用户约定，必须在未来 7 天内结束
+2. 首次返回 `consent_required` 时，调用方需在该私聊完整展示 `prompt`，其中包含插件名、事项、允许字段、时段与一次性确认语。用户在 5 分钟内单独发送确认语后，将这条新的真实消息作为 `confirmation_event` 再次调用。转发、引用、旧事件、布尔标记无法代替同意
+3. 成功后返回不透明 `handle` 和 `expires_at`。有效期内仅可绑定一个 `job_id`。`generate` 只返回摘要、计划状态、事件时间，`send` 再次检查同意、来源、当前身份、权限、版本和任务状态。首次许可返回 `send=true` 和原私聊 UMO，同任务重试返回 `send=false`。调用方须保证发送幂等，处理实际投递失败
+4. 用户取消时调用 `await api.cancel_followup(handle, caller=self)`，同时取消本方排程。账号暂停、改约、撤权、删除或身份不符时停止执行。任何 `unavailable` 都应停止本次跟进。每个调用方最多持有 128 项待确认请求和 128 个限时任务
+
+引用、游标和跟进凭据保存在本次运行的内存里。插件重载、进程重启、恢复备份或信任名单变更后，需要重新获取引用并取得同意。不要记录确认语或任务凭据，也不要把它们放进提示词
 
 ## 管理页接口
 
@@ -41,13 +132,13 @@ if plugin and plugin.activated and plugin.star_cls:
 
 ## 概览与记忆
 
-- `overview` {} → {total, active, fading, dormant, archived, people, today_new, today_hits, avg_tokens, latency_ms, cache_rate, db_bytes, index:Index, queue, jobs:Job[], models:Model[], providers:{extract_provider,embedding_provider,rerank_provider,deep_provider}, recent:Memory[], trend:[{day:"YYYY-MM-DD",new,recalls,hits,tokens}], warnings:string[], identities:Identity[], personas:string[]}。identities 最多返回近期 100 条来源身份，可手输其他身份。
+- `overview` {} → {total, active, fading, dormant, archived, people, today_new, today_hits, avg_tokens, max_tokens, latency_ms, cache_rate, db_bytes, index:Index, queue, jobs:Job[], models:Model[], providers:{extract_provider,embedding_provider,rerank_provider,deep_provider}, recent:Memory[], trend:[{day:"YYYY-MM-DD",new,recalls,hits,tokens}], warnings:string[], identities:Identity[], personas:string[]}。identities 最多返回近期 100 条来源身份，可手输其他身份。max_tokens 为本轮记忆注入与工具输出的总上限
   另含 `default_scope`、`window_counts`、`window_sources: Identity[]`。后者与抽样窗口按相同顺序排列，仅提供给已认证的管理概览
   `personas` 列出记忆标识，`persona_labels` 将标识映射为显示名。筛选、写入、清理、导入导出及自定义授权均使用稳定的 `persona_id`。显示名可变化、可重复
 - `personas` {} → {items:[{slot,name,active,version,memories,evidence,pending,profiles,linked}]}。slot 为稳定标识，name 为最近的宿主名称。只有 active 为真的记录可作目标。version 用于绑定时核对预览
 - `rebind_persona` {source,target,source_version,target_version,keep_separate,confirm:true} → {message}。source 和 target 使用不同的 slot。目标已有数据时需 keep_separate=true，目标旧数据保留为未绑定。权限、记忆和来源仍按原标识保存。预览失效需重新查询，确认只生效一次
 - `memories` Filters → {items:Memory[],total,page,size,degraded:string[]}。
-- `detail` {id} → {memory:Memory, participants:string[], entities:[{name,kind,relation}], versions:Memory[], related:Memory[], reason:string}。来源会话、首位来源用户和群聊位于 memory 的身份字段。participants 为关联成员 ID 数组，省略编号的多人概述关联整个窗口
+- `detail` {id} → {memory:Memory, participants:string[], speakers:[{user_id,label,said_at}], entities:[{name,kind,relation}], versions:Memory[], related:Memory[], reason:string}。来源会话、首位来源用户和群聊位于 memory 的身份字段。participants 为关联成员 ID 数组。speakers 仅列多人事件中核验过的署名、对应账号和该成员最后一条所选发言的 Unix 时间。未定位到具体发言时可以只有关联成员。两个数组仅在管理权限下返回数据
 - `save` {identity:Identity,text,kind,scope?,importance,pinned,event_at?,plan_status?,entities?:[{name,kind,relation}],confirm?} 新建，编辑时再传 id、revision，禁止修改来源身份。省略 scope 时新建采用当前默认值，编辑保留原记录的范围。跨人格或共享及更改旧范围需要 confirm，强制隔离来源只能选 session。返回 {memory:Memory}
 - `batch` {ids:number[], action: pin|unpin|archive|restore|delete|merge|scope|importance, confirm?, scope?, importance?, text?} → {count}。每批最多 100 条。delete/merge/scope 需确认，merge 限同归属同范围，首个 id 作为目标，需提供合并后的 text。restore 用于归档恢复，彻底删除不可撤回。
 - `purge_options` 接受 `{field,filters?,q?,after?}`。字段限定为 platform_id、adapter_id、bot_id、persona_id、user_id、source_session_id。其他字段按精确 ID 联动，返回 `{items:[{value,identity?}],more}`，每页最多 60 条。前端可搜索已加载的名称，后端仅查 ID
@@ -66,7 +157,7 @@ if plugin and plugin.activated and plugin.star_cls:
 - `person` {identity:Identity} → {person:Person,memories:Memory[],relations:[{name,kind,relation,memory_id}],history:[{day,count}]}。
 - `profile` {identity:Identity,name,aliases:string[],binding,confirm:true} → {person:Person}，绑定变更影响权限。
 - `graph` {q?,kind?,focus?:string,limit?:number,persona_id?,user_id?} → {nodes:[{id:string,label,kind,memory_id:number|null,detail:string}],edges:[{source:string,target:string,label:string}],truncated:boolean}。kind 取 person/event/place/project/topic/relation/memory，focus 为节点 id。前端做邻接与路径查找。
-- `lab` {identity:Identity,text,budget,mode,rerank,start?,end?,recent?:string[],allow_models?:boolean} → {intent,query,keywords:string[],paths:Record<string,{id,text,score}[]>,stages:Record<string,number>,candidates:Candidate[],selected:Candidate[],text,tokens,estimated,budget,cache:Record<string,boolean>,elapsed_ms,degraded:string[]}。Candidate = {id,text,score,keywords:string[],similarity:number|null,paths:string[],reason,kind,event_at}。mode 取 auto/keyword/dense/hybrid/deep。默认 keyword 且关闭 rerank，完全本地。其余模式要求明确传 allow_models:true。
+- `lab` {identity:Identity,text,budget?:number,mode,rerank,start?,end?,recent?:string[],allow_models?:boolean} → {intent,query,keywords:string[],paths:Record<string,{id,text,score}[]>,stages:Record<string,number>,candidates:Candidate[],selected:Candidate[],text,tokens,estimated,budget,cache:Record<string,boolean>,elapsed_ms,degraded:string[]}。Candidate = {id,text,score,keywords:string[],similarity:number|null,paths:string[],reason,kind,event_at}。未传 budget 时沿用当前 max_tokens，显式预算只能收紧上限。主题词路径表示已命中来源核准的短名称。mode 取 auto/keyword/dense/hybrid/deep。默认 keyword 且关闭 rerank，完全本地。其余模式要求明确传 allow_models:true。
 - `lifecycle` {days?:number} → {curves:[{kind,half_life,fading_days,dormant_days,archive_days}],upcoming:Memory[],protected:Memory[],jobs:Job[],forecast:{active,fading,dormant,archived}}。默认 30 天。公式为 2^(-天数/半衰期)，强化后用实际动态半衰期或本地模拟倍率，阈值 0.5/0.125/0.03125。
 - `usage` {start?,end?,persona_id?,model?,task?} → {input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep,cache_read:number|null,cache_miss:number|null,cache_rate,p50,p95,p99,queue,db_bytes,index_bytes,failures,degraded,calls,trend:[{day,input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep}],tasks:string[],models:string[]}。task 可选 recall/extract/embedding/rerank/deep/tool。只聚合插件任务，未知的供应商缓存统计为 null，旧聊天用量不进入聚合、筛选或趋势
   `hits`、`checks`、`cache_rate` 表示本地检索缓存。`cache_write` 是可空的供应商缓存创建量。`provider_cache_rate` 只用报告的命中与未命中输入 Token 计算。`sources` 分任务返回 task、input、output、cache_read、cache_miss、cache_write、reported、samples、provider_cache_rate。`estimate_source` 标明估算器
@@ -77,7 +168,7 @@ if plugin and plugin.activated and plugin.star_cls:
 - `max_window_seconds` 限制首条消息等待时间，0 跟随 `idle_seconds`。`extract_max_tokens` 限制单次提取输出，`ReviewTruncated` 表示模型报告输出截断。`extract_retries` 是首次失败后的自动重试次数，默认 2，范围 0–8。任务 `attempts` 包含首次尝试，`ready_at` 是任务最早可执行的时间戳
 
 - 设置接口中的 `commands_enabled` 是布尔值，默认 `true`。仅 AstrBot 管理员可以使用聊天命令及别名，关闭后云笺对命令保持静默。切换预设时保留当前值
-- `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围
+- `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],plugins:[{value,label,hint}],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。plugins 提供其他已启用插件的注册名和显示名。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围
 - `auto_capture` 控制两条自动路径。`full_capture`、`capture_whitelist_enabled`、`capture_sessions`、`capture_replies`、`instant_llm` 分别控制全量采集、白名单启用、会话标识、已送达回复与即时提取。`extract_detail` 和 `extract_limit` 控制提取侧重和每窗写入上限。`default_scope` 决定普通记忆的当前检索范围，切换后对已入库的普通记忆生效
 - `shared_recall_restricted` 默认开启，`shared_recall_mode` 为 `whitelist` 或 `blacklist`，默认前者。`shared_recall_whitelist` 和 `shared_recall_blacklist` 各存一份发起查询的用户 ID 列表。白名单为空时所有人受限，黑名单为空时所有人可按原权限查询
 - `preview_prompt` {field,values} → {text,estimated_tokens,counter}。仅管理员可用。接受提示词及提取相关的 `auto_summary`、`capture_replies`、`extract_detail`、`extract_limit`、`model_min_confidence`。使用虚构示例，优先用 AstrBot 估算。不读取真实聊天、不保存、不调用模型

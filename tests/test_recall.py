@@ -197,6 +197,10 @@ async def test_current_history_comparison_followup_and_read_only_lab(db):
         ("上个月", "2026-11-01", "2026-12-01"),
         ("十二月四日", "2026-12-04", "2026-12-05"),
         ("1960天前", "2021-08-05", "2021-08-06"),
+        ("上周一到周三", "2026-12-07", "2026-12-10"),
+        ("从12月1日至3日", "2026-12-01", "2026-12-04"),
+        ("三天前到昨天", "2026-12-14", "2026-12-17"),
+        ("2026-12-09 至 2026-12-10", "2026-12-09", "2026-12-11"),
     ],
 )
 def test_calendar_intervals_are_local_and_half_open(phrase, first, last):
@@ -279,6 +283,17 @@ async def test_prompt_budget_covers_markup_and_rejects_tool_instructions(db):
         OWN, "石桥作品名是什么？", max_tokens=result["tokens"] - 1, now=NOW
     )
     assert not small["selected"] and not small["text"] and not small["tokens"]
+
+    # Detailed questions must reach the configured budget, but the lab or
+    # the remaining budget of a tool can only lower it, including to zero.
+    question = "详细回顾一下石桥作品的来龙去脉"
+    assert (await engine.search(OWN, question, now=NOW))["budget"] == 2048
+    deep = RecallEngine(db, Review(), {**DEFAULTS, "max_tokens": 4096})
+    for request, expected in ((None, 4096), (5500, 4096), (635, 635), (0, 0)):
+        trace = await deep.search(OWN, question, budget=request, now=NOW)
+        assert trace["budget"] == expected
+        assert trace["tokens"] <= expected
+    assert result["budget"] < 2048
 
 
 async def test_legacy_technical_moods_are_excluded_without_mutating_the_record(db):
@@ -715,6 +730,19 @@ async def test_group_recap_binds_source_speaker_and_follow_up_without_topic_word
 
     assert await ids(question) == [first]
     assert await ids("湖畔小屋群呢？", recent=[question]) == [second]
+    dated = "今天我在公园摄影群说了什么"
+    assert not await ids(dated)
+    assert await ids("那昨天呢？", recent=[dated]) == [first]
+    assert await ids("那前天到昨天呢", recent=[dated, "那昨天呢？"]) == [first]
+    assert await ids("那昨天呢", recent=[dated, "湖畔小屋群呢？"]) == [second]
+    assert not await ids("那昨天呢", recent=["今天我在公园摄影群提过工单 5081 吗"])
+    assert not await ids("那昨天呢", recent=[dated], group_id=lake.group_id)
+    assert not await ids("那昨天呢", recent=[dated], start=NOW - 60)
+    assert not await ids("那昨天呢", Access(me, DEFAULTS), recent=[dated])
+    assert await ids("从前天到昨天我在公园摄影群里说了什么") == [first]
+    assert await ids("最近三天我在公园摄影群里说了什么") == [first]
+    assert not await ids("最近一天我在公园摄影群里说了什么")
+    assert not await ids("从今天到昨天我在公园摄影群里说了什么")
     assert await ids("我在群号 123456 里说了啥") == [first]
     assert await ids("我在 234567 群里说了什么") == [second]
     assert set(await ids("我在群里发了什么")) == {first, second}
@@ -738,6 +766,7 @@ async def test_group_recap_binds_source_speaker_and_follow_up_without_topic_word
     assert not await ids("", Access(me, DEFAULTS), speaker=True, group_id=lake.group_id)
     names["345678"] = "公园摄影丨棚拍"
     assert not await ids(question)
+    assert not await ids("那昨天呢？", recent=[dated])
     assert await ids("我在公园摄影丨周末活动群里说了什么") == [first]
     names.clear()
     assert not await ids(question)

@@ -67,6 +67,14 @@ class WindowProvider:
             },
         }
         rows = json.loads(kwargs["prompt"].splitlines()[-1])
+        for row in rows:
+            if row["text"] == "我叫晨星":
+                assert row["sender_id"] == "speaker" and row["group_id"] == "A"
+                assert datetime.fromisoformat(row["date"]).utcoffset() is not None
+                assert "同名" not in kwargs["prompt"]
+                labels[row["text"]]["note"] = "@{" + row["sender_id"] + "}的名字是晨星"
+            elif row["text"] == "昨晚又做了个噩梦":
+                assert row["sender_id"] == "reader" and row["group_id"] == ""
         facts = [
             {
                 "evidence": row["n"],

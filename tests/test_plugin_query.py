@@ -1,0 +1,127 @@
+"""Integration query boundaries against real SQLite lifecycle and source rows."""
+
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from yun.access import Access, Identity
+from yun.config import DEFAULTS
+from yun.ledger import Ledger
+from yun.plugin_query import Filters, read_page
+from yun.records import erase, remember, source
+from yun.write import Draft
+
+
+async def test_exact_source_and_dynamic_lifecycle_precede_keyset_pagination(
+    db, monkeypatch
+):
+    now = int(time.time()) - 10
+    who = Identity(
+        "test", "demo", "self", "rain", "u1", "", "c1", "demo:FriendMessage:u1"
+    )
+    other = replace(who, user_id="u2", source_session_id="demo:FriendMessage:u2")
+    access = Access(who, DEFAULTS, target={"user_id": who.user_id})
+    service = SimpleNamespace(
+        db=db, config=DEFAULTS, ledger=Ledger(None, db, lambda: None)
+    )
+
+    def add(c, owner, body, age=1):
+        at = now - age * 86400
+        item = source(c, owner, body, body, at, processed=True)
+        assert item is not None
+        draft = Draft(
+            body,
+            "plan",
+            (item.id,),
+            event_at=now + 86400,
+            plan_status="pending",
+            model_reviewed=True,
+            target_time=("day", "Asia/Shanghai"),
+        )
+        return remember(c, owner, draft, DEFAULTS, now=at)
+
+    def setup(c):
+        first = add(c, who, "计划给朋友制作相框")
+        second = add(c, who, "准备周末去爬山")
+        age = int(DEFAULTS.get("half_plan") or 30) * 4
+        sleeping = add(c, who, "打算补习外语", age)
+        add(c, other, "计划写一篇日记")
+        return first, second, sleeping
+
+    first, second, sleeping = await db.write(setup)
+    options = {
+        "kinds": ["plan"],
+        "subjects": ["self"],
+        "plan_status": "pending",
+        "event_at": {"start": now + 86400, "end": now + 86401},
+        "include_timing": True,
+    }
+    spec = Filters.parse(options)
+    head, cursor = await read_page(service, access, spec, "a", 1)
+    assert cursor and [r.item["id"] for r in head] == [second]
+    assert head[0].item["target_time"] == {
+        "at": now + 86400,
+        "precision": "day",
+        "timezone": "Asia/Shanghai",
+    }
+    await db.write(lambda c: add(c, who, "决定报名绘画课"))
+    tail, end = await read_page(service, access, spec, "a", 1, cursor)
+    assert not end and [r.item["id"] for r in tail] == [first]
+    here = Filters.parse(
+        {**options, "include_dormant": True, "ids": [first, second, sleeping]}
+    )
+    all_rows, _ = await read_page(service, access, here, "b", 5)
+    assert [r.item["id"] for r in all_rows] == [sleeping, second, first]
+    for restriction in [
+        {"kinds": ["profile"]},
+        {"plan_status": ["completed", "cancelled"]},
+        {"subjects": ["reported"]},
+        {"event_at": {"end": now + 86400}},
+    ]:
+        items, _ = await read_page(
+            service, access, Filters.parse(options | restriction), "c", 5
+        )
+        assert not items
+
+    # If a WebChat source cannot be confirmed, the next eligible row must
+    # still fill this page. A stale turn must not suppress unrelated records.
+    async def unavailable(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr("yun.ledger.history_status", unavailable)
+    await db.write(
+        lambda c: (
+            c.execute(
+                "INSERT INTO turn_links(uid,history_id,origin_hash) SELECT uid,41,'test' FROM memory_sources WHERE memory_id=?",
+                (second,),
+            ).rowcount
+        )
+    )
+    service.ledger.enabled = True
+    visible, more = await read_page(
+        service, access, Filters.parse({"ids": [first, second]}), "d", 1
+    )
+    assert [r.item["id"] for r in visible] == [first] and more is None
+    await db.write(lambda c: erase(c, [first]))
+    assert not await db.read(
+        lambda c: c.execute(
+            "SELECT 1 FROM memory_targets WHERE memory_id=?", (first,)
+        ).fetchone()
+    )
+
+
+def test_reject_ambiguous_plugin_filters():
+    for filters in [
+        {"ids": [True]},
+        {"ids": []},
+        {"kinds": ["typo"]},
+        {"event_at": {"start": 9, "end": 9}},
+        {"event_at": {"start": float("nan")}},
+        {"include_dormant": 1},
+        {"scope": "bot"},
+        {"plan_status": "scheduled"},
+    ]:
+        with pytest.raises(ValueError):
+            Filters.parse(filters)

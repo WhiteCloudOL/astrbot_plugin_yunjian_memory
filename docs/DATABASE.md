@@ -10,6 +10,9 @@
 | `evidence`、`memory_evidence` | 队列暂存消息、平台 ID、发言时间、时区、角色和处理状态。`clock_known` 标识能否使用发言时间换算日期。完成即清空消息正文，可选的消息引用只关联编号 |
 | `window_inputs`、`pending_window` | 分窗键和暂存的发言者称呼、提及标记。处理完成后随消息正文清理 |
 | `event_participants` | 多人事件的账号标识，用于成员查询、权限复核和清理，随记忆删除 |
+| `event_speakers` | 已核实成员在摘要中的署名位置及该成员最后一条所选发言的时间，随成员关联删除 |
+| `memory_topics` | 提取时已核对的短名指纹和来源标识，依赖 `memory_sources`，移除来源即删除关联索引 |
+| `memory_targets` | 可核实的待办目标时间精度和时区，配合事件时间使用，随记忆删除。无法确认日期时不填充 |
 | `profiles`、`entities`、`connections` | 人物标签、人工绑定、按记忆归属的实体与关系边。昵称和实体不作为授权依据 |
 | `jobs`、`job_reports`、`buffers`、`maintenance` | 有界任务、消息与产出计数、窗口起止时间、线程缓冲、租约、重试和维护游标 |
 | `turn_links`、`memory_sources` | 已核实的 WebChat 轮次、记忆的来源标识和撤销关系 |

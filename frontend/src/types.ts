@@ -166,6 +166,7 @@ export interface Entity {
 export interface Detail {
   memory: Memory
   participants?: string[]
+  speakers?: { user_id: string; label: string; said_at: number }[]
   entities: Entity[]
   versions: Memory[]
   related: Memory[]
@@ -241,6 +242,7 @@ export interface Counts {
 export interface Overview extends Counts {
   window_counts: Diagnostics['window_counts']
   default_scope: 'persona_user' | 'session' | 'user'
+  max_tokens: number
   window_sources: Identity[]
   total: number
   people: number
@@ -402,6 +404,7 @@ export interface Field {
 export type Preset = 'light' | 'balanced' | 'deep'
 export interface Settings {
   sessions: string[]
+  plugins: { value: string; label: string; hint: string }[]
   presets: Record<Preset, Values>
   schema: Record<string, Field>
   values: Values

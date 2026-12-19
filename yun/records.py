@@ -9,6 +9,7 @@ from datetime import date
 from typing import Any
 from urllib.parse import unquote
 
+from . import topics
 from .access import Access, Identity, digest, participant_sql, visibility
 from .origin import HostTurn
 from .recall.schema import index_memory
@@ -397,7 +398,34 @@ def remember(
     draft = replace(draft, text=text, valid_from=effective, event_at=event_at)
     key = dedup_key(draft, zone=zone)
     if members:
-        key = digest(key, sorted(members))
+        owners = {r["id"]: r["owner_id"] for r in refs}
+        labels = sorted(
+            (owners[eid], start, stop)
+            for eid, start, stop in draft.speaker_spans
+            if eid in owners
+        )
+        key = (
+            digest(key, sorted(members), labels)
+            if labels
+            else digest(key, sorted(members))
+        )
+    topic_sources: dict[bytes, str] = {}
+    if (
+        draft.topic_links
+        and draft.model_reviewed
+        and not previous
+        and source_kind in {"auto", "summary", "assistant"}
+    ):
+        verified = {
+            r["id"]: r
+            for r in refs
+            if not r["processed"] and r["role"] in {"user", "assistant"}
+        }
+        for eid, term in draft.topic_links[:3]:
+            if (ref := verified.get(eid)) and topics.contains(ref["text"], term):
+                topic_sources[topics.fingerprint(term)] = ref["uid"]
+        if topic_sources:
+            key = digest(key, sorted(token.hex() for token in topic_sources))
     turn = turn or digest(who.thread, sorted(origin))
     obsolete, duplicate, related = [], None, []
     end = draft.valid_to
@@ -508,11 +536,51 @@ def remember(
             },
         )
         index_memory(conn, mid, text)
+        if (
+            draft.target_time
+            and draft.plan_status == "pending"
+            and draft.model_reviewed
+            and draft.evidence_ids
+            and not previous
+        ):
+            conn.execute(
+                "INSERT INTO memory_targets(memory_id,precision,zone) VALUES (?,?,?)",
+                (mid, *draft.target_time),
+            )
     if members:
         conn.executemany(
             "INSERT OR IGNORE INTO event_participants(memory_id,owner_id,user_id) VALUES (?,?,?)",
             ((mid, owner, user) for owner, user in members),
         )
+        if (
+            joint_window
+            and source_kind == "summary"
+            and draft.speaker_spans
+            and not duplicate
+        ):
+            # The model can reference a speaker, but only the admitted source
+            # can bind an account to a particular part of this summary.
+            speakers = {r["id"]: r for r in refs if r["role"] == "user"}
+            labels = dict(
+                conn.execute(
+                    f"SELECT evidence_id,label FROM window_inputs WHERE evidence_id IN ({','.join('?' for _ in origin)})",
+                    origin,
+                )
+            )
+            for eid, start, stop in draft.speaker_spans:
+                ref = speakers.get(eid)
+                if not ref or not 0 <= start < stop <= len(text):
+                    continue
+                if text[start:stop] not in (
+                    labels.get(eid),
+                    f"用户（{ref['user_id']}）",
+                ):
+                    continue
+                conn.execute(
+                    "INSERT OR IGNORE INTO event_speakers(memory_id,owner_id,pos,width,said_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (mid, ref["owner_id"], start, stop - start, ref["at"]),
+                )
     conn.executemany(
         "INSERT OR IGNORE INTO memory_evidence(memory_id,evidence_id) VALUES (?,?)",
         ((mid, eid) for eid in draft.evidence_ids),
@@ -521,6 +589,11 @@ def remember(
         "INSERT OR IGNORE INTO memory_sources(memory_id,uid) VALUES (?,?)",
         ((mid, row["uid"]) for row in refs),
     )
+    if topic_sources:
+        conn.executemany(
+            "INSERT OR IGNORE INTO memory_topics(token,memory_id,uid) VALUES (?,?,?)",
+            ((token, mid, uid) for token, uid in topic_sources.items()),
+        )
     conn.executemany(
         "INSERT OR IGNORE INTO entities VALUES (?,?,?,?)",
         (

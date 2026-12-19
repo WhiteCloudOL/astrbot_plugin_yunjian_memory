@@ -138,7 +138,12 @@ class Scheduler:
                 self.provider.warn(
                     "worker-"
                     + name
-                    + ("-" + category if category in queue.REVIEW_ERRORS else ""),
+                    + ("-" + category if category in queue.REVIEW_ERRORS else "")
+                    + (
+                        "-" + exc.detail
+                        if isinstance(exc, ReviewUnavailable) and exc.detail
+                        else ""
+                    ),
                     exc,
                 )
                 self.activity.mark("failed")
@@ -194,9 +199,15 @@ class Scheduler:
                 }:
                     prefix, sep, rows = prompt.rpartition("\n")
                     if job["error"] == "ReviewEvidence":
-                        hint = "上次提炼的内容无法从原话核实。通读全窗，将同一件事中各方的行动和进展合写为一条。编号不确定时用 evidence=[]。"
+                        hint = "上次提炼的内容无法从原话核实。按 sender_id 标注发言者，按事件改写，编号不确定可用 evidence=[]。"
                     elif job["error"] == "ReviewTruncated":
                         hint = "上次输出被截断。先保留证据最充分的几件事，只写必要字段，省略解释、空字段与跳过清单，确保 JSON 完整。"
+                    elif (
+                        job["error"] in {"ReviewJSON", "ReviewSchema"}
+                        and self.config["auto_summary"]
+                        and len(job["messages"]) > 1
+                    ):
+                        hint = '这次只给简洁事件，格式 {"events":[{"scene":"一句话概括","evidence":[1,2]}],"facts":[]}。请用本窗的 @{发言者ID} 和编号。'
                     else:
                         hint = "只输出符合格式的 JSON 对象，不要输出解释或代码围栏。"
                     prompt = (
@@ -211,6 +222,7 @@ class Scheduler:
                     persona_id=who.persona_id,
                     provider=job["provider"],
                     authorized=authorized,
+                    native_options=job["error"] == "ReviewProvider",
                 )
 
             if (
@@ -221,8 +233,20 @@ class Scheduler:
                 self.activity.mark("revoked")
                 return
             try:
+                settings = self.config
+                if job["error"] == "ReviewTruncated":
+                    # Keep the full context, reduce output on the next
+                    # scheduled attempt and never fan out into extra calls.
+                    settings = {
+                        **settings,
+                        "extract_limit": max(
+                            1,
+                            settings["extract_limit"]
+                            // (2 ** min(job["attempts"] - 1, 3)),
+                        ),
+                    }
                 proposals = await extract(
-                    job["messages"], self.config, generate, stats=stats
+                    job["messages"], settings, generate, stats=stats
                 )
             except Exception as exc:
                 if isinstance(exc.__cause__, ProviderBackoff):

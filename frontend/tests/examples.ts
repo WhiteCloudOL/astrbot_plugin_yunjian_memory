@@ -258,6 +258,7 @@ export function demoSettings(): Settings {
   const balanced = Object.fromEntries(keys.map((k) => [k, values[k]]))
   return {
     sessions: ['qq:GroupMessage:1000', 'qq:FriendMessage:2000'],
+    plugins: [{ value: 'astrbot_plugin_fixture', label: '日程助手', hint: 'astrbot_plugin_fixture' }],
     schema: fields,
     values,
     bounds,
@@ -275,7 +276,7 @@ export function demoSettings(): Settings {
         extract_limit: 6,
         batch_chars: 8000,
         idle_seconds: 7200,
-        max_tokens: 480,
+        max_tokens: 1024,
         retrieval_ms: 250,
       },
       deep: {
@@ -287,7 +288,7 @@ export function demoSettings(): Settings {
         batch_chars: 4000,
         batch_messages: 30,
         extract_limit: 10,
-        max_tokens: 2000,
+        max_tokens: 4096,
         retrieval_ms: 4000,
         rerank: true,
         deep_llm: true,

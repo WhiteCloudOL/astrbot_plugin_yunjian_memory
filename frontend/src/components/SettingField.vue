@@ -45,6 +45,7 @@ const lists = computed({
   set: (value: string) => (v.value = value.split(/\r?\n/)),
 })
 const entry = ref('')
+const pluginList = computed(() => props.name === 'trusted_plugins')
 const userList = computed(() =>
   ['shared_recall_whitelist', 'shared_recall_blacklist', 'allow_users', 'deny_users'].includes(props.name),
 )
@@ -264,14 +265,18 @@ function optionLabel(i: Identity) {
       </div>
       <div
         class="rule-builder input-line"
-        v-if="userList || name === 'capture_sessions' || name === 'isolated_sessions'"
+        v-if="pluginList || userList || name === 'capture_sessions' || name === 'isolated_sessions'"
       >
         <Choice
           v-model="entry"
-          :aria-label="'选择' + field.description + (userList ? '用户' : '会话')"
-          :placeholder="userList ? '从最近的用户中选择' : '从最近的会话中选择'"
+          :aria-label="
+            pluginList ? '选择受信任插件' : '选择' + field.description + (userList ? '用户' : '会话')
+          "
+          :placeholder="
+            pluginList ? '搜索已启用的插件' : userList ? '从最近的用户中选择' : '从最近的会话中选择'
+          "
           searchable
-          :options="userList ? userOptions : sessionOptions"
+          :options="pluginList ? settings.plugins : userList ? userOptions : sessionOptions"
         />
         <button type="button" class="btn" :disabled="!entry" @click="addEntry"><Plus />加入</button>
       </div>

@@ -27,7 +27,8 @@ const destinations = computed(() => {
       content:
         ['当前消息', v.capture_replies && '已发送的自身回复', v.image_captions && '已有图片描述']
           .filter(Boolean)
-          .join('、') + '。单条消息也可能在空闲后发送',
+          .join('、') +
+        '。每条附发言者 ID、发言时间、群聊 ID（私聊留空）和可确认的回复、提及关系。单条消息也可能在空闲后发送',
     })
   if (v.embedding_provider)
     targets.push({

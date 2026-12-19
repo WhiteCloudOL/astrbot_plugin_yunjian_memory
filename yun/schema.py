@@ -184,6 +184,30 @@ def install_windows(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS event_owner ON event_participants(owner_id,memory_id)"
     )
+    # A location inside the approved summary, never a second copy of user text.
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS event_speakers("
+        "memory_id INTEGER NOT NULL, owner_id TEXT NOT NULL, "
+        "pos INTEGER NOT NULL CHECK(pos>=0), width INTEGER NOT NULL CHECK(width>0), "
+        "said_at REAL NOT NULL, PRIMARY KEY(memory_id,owner_id), "
+        "FOREIGN KEY(memory_id,owner_id) REFERENCES event_participants(memory_id,owner_id) "
+        "ON DELETE CASCADE) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS memory_topics("
+        "token BLOB NOT NULL, memory_id INTEGER NOT NULL, uid TEXT NOT NULL, "
+        "PRIMARY KEY(token,memory_id,uid), "
+        "FOREIGN KEY(memory_id,uid) REFERENCES memory_sources(memory_id,uid) "
+        "ON DELETE CASCADE) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS topic_source ON memory_topics(memory_id,uid)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS memory_targets("
+        "memory_id INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,"
+        "precision TEXT NOT NULL CHECK(precision IN ('day','minute')),zone TEXT NOT NULL)"
+    )
 
 
 def create(conn: sqlite3.Connection) -> None:

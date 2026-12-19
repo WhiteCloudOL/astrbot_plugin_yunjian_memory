@@ -1200,24 +1200,46 @@ async def test_low_confidence_proposals_never_trigger_retries_or_bypass_schema()
 
 async def test_prompt_examples_are_valid_evidence_bound_outputs():
     """Every worked example should pass the exact same checks as a live window."""
+    from yun.access import Identity
     from yun.prompts import extraction_prompt
 
     checked = set()
-    for roles in (["user", "assistant"], ["assistant"], ["user"]):
-        prompt = extraction_prompt(DEFAULTS, [{"role": role} for role in roles])
+    for roles in (
+        ["user", "assistant"],
+        ["assistant"],
+        ["user"],
+        ["user", "user"],
+        ["user", "user", "user"],
+    ):
+        group = "group" if len(roles) == 3 else ""
+        prompt = extraction_prompt(
+            DEFAULTS,
+            [
+                {
+                    "role": role,
+                    "group_id": group,
+                    "sender_id": str(i) if group else "10001",
+                }
+                for i, role in enumerate(roles)
+            ],
+        )
         for line, result in re.findall(r"^输入 (.+)\n输出 (.+)$", prompt, re.M):
             messages = [
                 Message(
                     int(n),
                     value,
                     AT + int(n),
-                    role,
+                    "assistant" if role == "assistant" else "user",
                     "user-id" if role == "assistant" else "",
+                    identity=Identity(
+                        "demo", "adapter", "bot", "persona", uid or "10001", group
+                    ),
                 )
-                for n, role, value in re.findall(
-                    r"(\d+) (user|assistant)“([^”]+)”", line
+                for n, role, uid, value in re.findall(
+                    r"(\d+) (sender_id=(\d+)|assistant)“([^”]+)”", line
                 )
             ]
+            assert messages
 
             async def decide(_, result=result):
                 return result

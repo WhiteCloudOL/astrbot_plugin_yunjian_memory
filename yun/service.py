@@ -4,14 +4,14 @@ import asyncio
 import sqlite3
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
 
 from . import queue
-from .access import Access, Identity, digest, participant_sql
+from .access import Access, Identity, digest
 from .backup import Backups
 from .config import nested, validate, version
 from .db import Database
@@ -34,7 +34,6 @@ from .records import (
 )
 from .scheduler import Scheduler
 from .write import clean, collectible, manual
-from .write.lifecycle import lifecycle
 
 
 class Memory:
@@ -47,6 +46,8 @@ class Memory:
         self.db = Database(directory)
         self.qq = QQDirectory(context)
         self.epoch = 0
+        self.integration_generation = 0
+        self.on_pause: Callable[[str], None] | None = None
         self.intake_epoch = 0
         self.ready = False
         self._lock = asyncio.Lock()
@@ -253,6 +254,8 @@ class Memory:
                     self.activity.level = updated["activity_log"]
                 else:
                     self.config = updated
+                    if old["trusted_plugins"] != updated["trusted_plugins"]:
+                        self.integration_generation += 1
             except BaseException:
                 self.native.update(nested(old))
                 raise
@@ -276,6 +279,7 @@ class Memory:
                 raise ValueError("插件未就绪")
             await self._stop()
             try:
+                self.integration_generation += 1
                 await self.backups.restore(name)
                 await self.ledger.load()
                 await self._load_personas()
@@ -337,81 +341,6 @@ class Memory:
             ),
         )
 
-    async def query_memories(
-        self, who: Identity, target: Mapping[str, str], query: str, limit: int
-    ) -> list[Row]:
-        """Read current summaries for an exact plugin target without involving a model.
-
-        Args:
-            who: Requester resolved from the host event.
-            target: Exact source identifiers, combined by intersection.
-            query: Optional literal substring of the summary.
-            limit: Maximum number of summaries, up to 20.
-
-        Returns:
-            Newest authorized records or an empty list for stale or revoked access.
-
-        Raises:
-            ValueError: A required selector is missing or an argument is invalid.
-        """
-        if type(limit) is not int or not 1 <= limit <= 20:
-            raise ValueError("查询数量应为 1 至 20")
-        if not isinstance(query, str) or len(query) > 256 or "\0" in query:
-            raise ValueError("查询词应为不超过 256 字的文本")
-        if not target:
-            raise ValueError("请提供至少一个精确的来源标识")
-        access = await self.access(who, target=target)
-        if not access.valid:
-            return []
-        version = self.db.version
-
-        def select(conn: sqlite3.Connection) -> list[Row]:
-            now = time.time()
-            clause, args = access.sql()
-            if query.strip():
-                clause += " AND instr(lower(m.text), lower(?))>0"
-                args.append(query.strip())
-            rows = conn.execute(
-                f"SELECT m.*,{participant_sql()} AS _participant FROM memories m "
-                f"WHERE {clause} AND m.state IN ('active','fading','dormant') "
-                "AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?) "
-                "ORDER BY m.valid_from DESC,m.id DESC LIMIT ?",
-                [who.owner, *args, now, now, limit],
-            )
-            fields = (
-                "id",
-                "revision",
-                "text",
-                "kind",
-                "subject",
-                "subject_name",
-                "plan_status",
-                "user_id",
-                "group_id",
-                "source_session_id",
-                "conversation_id",
-                "scope",
-                "event_at",
-                "valid_from",
-                "valid_to",
-            )
-            return [
-                {key: row[key] for key in fields}
-                for row in map(dict, rows)
-                if access.allows(row)
-                and lifecycle(row, now, self.config) in {"active", "fading", "dormant"}
-            ]
-
-        results = await self.db.read(select)
-        if not results or not await self.ledger.verify(
-            memories=tuple(r["id"] for r in results)
-        ):
-            return []
-        if not access.valid or self.db.version != version:
-            return []
-        now = time.time()
-        return [r for r in results if r["valid_to"] is None or r["valid_to"] > now]
-
     async def pause(self, who: Identity, paused: bool) -> None:
         """Persist one account's opt-out and discard any unprocessed evidence."""
 
@@ -434,6 +363,8 @@ class Memory:
                 conn.execute("DELETE FROM pauses WHERE owner_id=?", (who.owner,))
 
         await self.db.write(apply)
+        if paused and self.on_pause:
+            self.on_pause(who.owner)
         self.invalidate()
 
     async def capture(

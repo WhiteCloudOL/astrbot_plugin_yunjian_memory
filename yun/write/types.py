@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import unquote
 
 from ..access import Identity
 
@@ -65,6 +66,15 @@ class Message:
     actor: str = ""
     clock_known: bool = True
 
+    @property
+    def sender_id(self) -> str:
+        """Return the actual sender, independent of the conversation owner."""
+        if not self.identity:
+            return ""
+        if self.role == "assistant":
+            return unquote(self.identity.bot_id.partition("@")[0])
+        return self.identity.user_id
+
 
 @dataclass(slots=True, frozen=True)
 class Draft:
@@ -95,6 +105,12 @@ class Draft:
     window_ids: tuple[int, ...] = ()
     # A display label, never an account selector or an access grant.
     subject_name: str = ""
+    # Source row and half-open span of the speaker in the final summary.
+    speaker_spans: tuple[tuple[int, int, int], ...] = ()
+    # Short, verified terms in source fragments, not part of the summary.
+    topic_links: tuple[tuple[int, str], ...] = ()
+    # Precision and IANA zone for an unambiguous, source-anchored plan.
+    target_time: tuple[str, str] | None = None
 
     @property
     def origin_ids(self) -> tuple[int, ...]:

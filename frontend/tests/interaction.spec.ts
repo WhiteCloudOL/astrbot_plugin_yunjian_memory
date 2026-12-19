@@ -508,6 +508,7 @@ test('graph highlights real paths, follows links and bounds a large neighborhood
 })
 
 test('recent lab identities switch both the chat form and the submitted scope', async ({ host }) => {
+  host.settings.values.max_tokens = 4096
   const dm = sample(0)
   const room = {
     ...dm,
@@ -518,6 +519,7 @@ test('recent lab identities switch both the chat form and the submitted scope', 
   host.rows = [room, dm]
   const f = await host.open()
   await navigate(f, '召回实验室', '.controls')
+  await expect(f.getByLabel('Token 预算')).toHaveValue('4096')
   await f.getByLabel('模拟消息').fill('上次聊过什么？')
   const recent = f.getByLabel('从近期会话选择')
   const group = f.getByLabel('群聊 ID')
@@ -555,7 +557,7 @@ test('local lab stays offline, comparing model strategies needs approval, and a 
     mode: 'keyword',
     allow_models: false,
     rerank: false,
-    budget: 600,
+    budget: 2048,
     text: '我喜欢喝什么？',
     identity: identityOf(sample(0)),
   })
@@ -684,7 +686,7 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   await choose('轻量').click()
   await expect(choose('轻量')).toHaveAttribute('aria-pressed', 'true')
   await review.click()
-  await expect(f.locator('dialog')).toContainText('480')
+  await expect(f.locator('dialog')).toContainText('1024')
   await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多消息数' })).toContainText('100')
   await expect(f.locator('dialog .diff').filter({ hasText: '每个窗口最多写入记忆数' })).toContainText('6')
   await button(f, '返回编辑').click()
@@ -697,7 +699,7 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   await button(f, '取消').click()
   await review.click()
   await expect(f.locator('dialog')).toContainText('可能增加模型调用费用')
-  await expect(f.locator('dialog')).toContainText('2000')
+  await expect(f.locator('dialog')).toContainText('4096')
   await expect(f.locator('dialog .diff').filter({ hasText: '即时 LLM' })).toHaveCount(0)
   await expect(f.locator('dialog')).toContainText('候选文本去向')
   expect(host.requests('configure')).toHaveLength(0)
@@ -837,6 +839,23 @@ test('capture scope and instant writes can be tuned independently with exact ses
     capture_sessions: ['qq:GroupMessage:1000', 'qq:FriendMessage:2000'],
     deny_users: ['private-demo'],
   })
+})
+
+test('plugin trust starts empty and the administrator approves the exact registered name', async ({
+  host,
+}) => {
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  await f.getByLabel('查找设置').fill('trusted_plugins')
+  const field = f.locator('[data-setting=trusted_plugins]')
+  await expect(field.locator('textarea')).toHaveValue('')
+  await pick(f.getByLabel('选择受信任插件'), 'astrbot_plugin_fixture')
+  await field.getByRole('button', { name: '加入' }).click()
+  await expect(field.locator('textarea')).toHaveValue('astrbot_plugin_fixture')
+  await button(f, '检查并保存').click()
+  await expect(f.locator('dialog')).toContainText('跳过共享查询名单')
+  await button(f, '确认保存').click()
+  await expect.poll(() => host.settings.values.trusted_plugins).toEqual(['astrbot_plugin_fixture'])
 })
 
 test('retrieval mode applies immediately while ordinary records keep a neutral scope', async ({ host }) => {
@@ -1013,6 +1032,7 @@ test('only one settings navigator is reachable across the responsive breakpoint'
 
 test('one group window shows its speaker count and the members of an event', async ({ host }) => {
   host.participants = ['river', 'stone']
+  host.speakers = [{ user_id: 'stone', label: '小禾', said_at: 1773701200 }]
   host.rows = [
     {
       ...sample(0),
@@ -1031,6 +1051,8 @@ test('one group window shows its speaker count and the members of an event', asy
   const members = f.locator('dialog .row').filter({ hasText: '事件关联成员' }).last()
   await expect(members).toContainText('river')
   await expect(members).toContainText('stone')
+  await expect(members.locator('.stack').filter({ hasText: 'stone' })).toContainText('文中为「小禾」')
+  await expect(members.locator('.stack').filter({ hasText: 'river' })).not.toContainText('小禾')
 })
 
 test('a reported subject is shown separately from the account that spoke', async ({ host }) => {

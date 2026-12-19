@@ -2,7 +2,7 @@ import { readFileSync, existsSync } from 'node:fs'
 import { extname, resolve, sep } from 'node:path'
 import { expect, type Page, type Frame, type Locator } from '@playwright/test'
 import { identityOf } from '../src/format'
-import type { Memory, Model, Routes } from '../src/types'
+import type { Detail, Memory, Model, Routes } from '../src/types'
 import { demoSettings, exampleGraph, jobs, labResult, models, person, sample, trend } from './examples'
 
 export async function pick(trigger: Locator, value: string) {
@@ -94,6 +94,7 @@ export class Sandbox {
   photoPeak = 0
   mockQQ = false
   participants: string[] = []
+  speakers: Detail['speakers'] = []
   rebound = false
   controlClock = false
   settings = demoSettings()
@@ -164,6 +165,7 @@ export class Sandbox {
         return {
           ...state,
           default_scope: this.settings.values.default_scope,
+          max_tokens: this.settings.values.max_tokens,
           window_sources: [identityOf(sample(0))],
           total: !this.rows.length ? 0 : this.large ? 100000 : 852,
           active: this.rows.length ? (this.large ? 99496 : 486) : 0,
@@ -285,6 +287,7 @@ export class Sandbox {
         return {
           memory: m,
           participants: this.participants,
+          speakers: this.speakers,
           entities: [{ name: '乌龙茶', kind: 'topic', relation: '喜欢' }],
           versions: [],
           related: this.rows.slice(1, 4),

@@ -131,17 +131,24 @@ def detail(conn: sqlite3.Connection, access: Access, mid: int, config: Config) -
         )
         if access.allows(r)
     ]
+    members = (
+        conn.execute(
+            "SELECT p.user_id,s.pos,s.width,s.said_at FROM event_participants p "
+            "LEFT JOIN event_speakers s USING(memory_id,owner_id) "
+            "WHERE p.memory_id=? ORDER BY p.user_id",
+            (mid,),
+        ).fetchall()
+        if access.admin
+        else []
+    )
     return {
         "memory": present(record, config),
-        "participants": [
-            r[0]
-            for r in conn.execute(
-                "SELECT user_id FROM event_participants WHERE memory_id=? ORDER BY user_id",
-                (mid,),
-            )
-        ]
-        if access.admin
-        else [],
+        "participants": [member[0] for member in members],
+        "speakers": [
+            {"user_id": uid, "label": record["text"][pos : pos + width], "said_at": ts}
+            for uid, pos, width, ts in members
+            if pos is not None
+        ],
         "versions": versions,
         "related": related,
         "reason": record["reason"],

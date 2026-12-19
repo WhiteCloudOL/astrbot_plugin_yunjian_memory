@@ -474,7 +474,15 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             rows = await read("SELECT text FROM evidence WHERE role='image'")
             assert rows == ([{"text": "河岸边的三棵柳树和一座石桥"}] if keep else [])
         print("Custom wake prefix, explicit command, existing captions and refusal: OK")
+        caller = context.get_registered_star(peer_name).star_cls
+        try:
+            instance.capabilities(caller=caller)
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError("Untrusted plugin was accepted")
         await set_policy(
+            trusted_plugins=[peer_name],
             auto_capture=False,
             tool_search=True,
             tool_calls=3,
@@ -540,6 +548,17 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             await instance.search_memory(stranger, "芒果", other_sessions=True)
             == "暂无可靠记忆"
         )
+
+        async def lookup(event, *, query="", limit=5, **source):
+            page = await instance.query_memories(
+                event,
+                caller=caller,
+                source=source,
+                filters={"query": query},
+                limit=limit,
+            )
+            return page["items"]
+
         for invalid in (
             {},
             {"user_id": " "},
@@ -547,32 +566,28 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             {"user_id": "speaker", "limit": 21},
         ):
             try:
-                await instance.query_memories(stranger, **invalid)
+                await lookup(stranger, **invalid)
             except ValueError:
                 pass
             else:
                 raise AssertionError("Invalid plugin query accepted")
         source = private.unified_msg_origin
-        [summary] = await instance.query_memories(
+        [summary] = await lookup(
             stranger, user_id="speaker", source_session_id=source, query="芒果"
         )
         assert summary["user_id"] == "speaker" and "芒果" in summary["text"]
         assert "evidence" not in summary and "owner_id" not in summary
-        assert not await instance.query_memories(
-            stranger, user_id="speaker", group_id="A", query="芒果"
-        )
-        assert await instance.query_memories(stranger, group_id="A", query="普洱茶")
+        assert not await lookup(stranger, user_id="speaker", group_id="A", query="芒果")
+        assert await lookup(stranger, group_id="A", query="普洱茶")
         denied = incoming("只查这个来源的普洱茶", user="other")
         await chat(denied)
         assert (
             await instance.search_memory(denied, "普洱茶", group_id="A")
             == "暂无可靠记忆"
         )
-        assert not await instance.query_memories(stranger, user_id="同名", query="芒果")
+        assert not await lookup(stranger, user_id="同名", query="芒果")
         await set_policy(default_scope="session")
-        assert not await instance.query_memories(
-            stranger, user_id="speaker", query="芒果"
-        )
+        assert not await lookup(stranger, user_id="speaker", query="芒果")
         await set_policy(
             default_scope="persona_user", shared_recall_whitelist=["other"]
         )
@@ -612,13 +627,18 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             await instance.search_memory(blocked, "芒果", other_sessions=True)
             == "暂无可靠记忆"
         )
-        assert await instance.query_memories(blocked, user_id="speaker", query="芒果")
+        assert await lookup(blocked, user_id="speaker", query="芒果")
         await set_policy(deny_users=["speaker"])
-        assert not await instance.query_memories(
+        assert not await lookup(
             incoming("查询芒果", user="other"), user_id="speaker", query="芒果"
         )
         await set_policy(
             deny_users=[], shared_recall_mode="whitelist", shared_recall_whitelist=[]
+        )
+        from partners import check_partners
+
+        await check_partners(
+            instance, caller, incoming, dispatch, set_policy, peer_name, post
         )
         print("Host UMO, requester lists, exact plugin targets and speaker filters: OK")
         # Simulate slow host authorization. Failures and no-result calls share the same budget.

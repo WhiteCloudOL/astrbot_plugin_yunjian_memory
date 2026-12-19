@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import math
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
@@ -544,6 +545,7 @@ class Providers:
         task: str = "extract",
         lab: bool = False,
         authorized: Callable[[], Awaitable[bool]] | None = None,
+        native_options: bool = False,
     ) -> str:
         """Request a bounded JSON response without a chat session, tools or history."""
         pid = (
@@ -583,6 +585,25 @@ class Providers:
                 timeout=float(self.config["model_timeout"]), max_retries=0
             )
             extra = dict(raw.get("custom_extra_body") or {})
+            # DeepSeek V4 defaults to high reasoning. A window can exhaust
+            # the entire allowance before emitting any JSON. Only optimize
+            # this private request copy, and respect explicit host options.
+            if (
+                task == "extract"
+                and not native_options
+                and re.fullmatch(
+                    r"(?:.*/)?deepseek-(?:v4(?:\.\d+)?-(?:flash|pro)|flash)(?:-\d{4,8})?",
+                    model,
+                    re.I,
+                )
+                and not {
+                    "thinking",
+                    "reasoning",
+                    "reasoning_effort",
+                    "enable_thinking",
+                }.intersection(extra.keys() | raw.keys())
+            ):
+                extra["thinking"] = {"type": "disabled"}
             field = (
                 "max_completion_tokens"
                 if "max_completion_tokens" in extra

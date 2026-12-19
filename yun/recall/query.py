@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from ..access import Access, participant_sql
+from ..topics import probes
 from ..write import clean, event_time
 from ..write.dates import calendar_zone
 from ..write.quality import casual
@@ -224,7 +225,7 @@ _GENERAL_OBJECT = re.compile(
     r"哪|谁|什么|怎么|怎样|那里|那个|这个|上次|以前|新的|最早|过去|"
     r"饮料|饮品|食物|口味|咖啡|面条|零食|编程语言|软件|工具|编辑器|喜欢"
 )
-_CALENDAR = re.compile(
+_DATE_TOKEN = (
     rf"(?<!\d)(?:19|20)\d{{2}}\.\d{{1,2}}\.\d{{1,2}}(?!\d)"
     rf"|(?<!\d)(?:(?:{_YEAR}|(?:19|20)\d{{2}}[-/])\s*)?{_NUM}\s*(?:月|[-/])\s*{_NUM}\s*[日号]?(?!\d)"
     r"|(?:上上|上|这|本|下下|下)个?(?:星期|周|礼拜)[一二三四五六日天末1-7]?"
@@ -234,6 +235,14 @@ _CALENDAR = re.compile(
     rf"|(?<!\d)(?:{_YEAR})?{_MONTH}(?:{_MONTH_END})?"
     rf"|{_YEAR}|大前天|前天|昨天|昨日|昨晚|昨夜|今天|今日|今早|"
     r"今晚|明天|明日|明晚|后天|yesterday|today|tomorrow|last night|this morning"
+)
+_CALENDAR = re.compile(
+    rf"(?:最近|近|过去)(?P<days>{_NUM})天(?:内)?"
+    rf"|(?:从\s*)?(?P<first>{_DATE_TOKEN})"
+    rf"(?:\s*(?:至|到|~|—)\s*(?P<last>{_DATE_TOKEN}|{_NUM}[日号]))?"
+)
+_DATE_FOLLOW = re.compile(
+    rf"(?:那|那么|换成|再看看)?\s*(?P<period>{_CALENDAR.pattern})\s*(?:呢|呐|如何|怎么样)?[?！!。]*"
 )
 _FILLER = re.compile(
     r"我之前说过什么|记不记得|能不能|可不可以|还记得|记得|想不起来|记忆里|帮我|请问|"
@@ -304,6 +313,7 @@ class Query:
     first_person: bool = False
     group_id: str = ""
     group_only: bool = False
+    topic_keys: tuple[tuple[bytes, str], ...] = ()
 
     def where(self, access: Access, now: float) -> tuple[str, list]:
         """Produce one parameterized visibility filter shared by all retrieval paths."""
@@ -375,26 +385,33 @@ class Query:
             args.append(now)
         if not self.archive:
             clauses.append("m.state<>'archived'")
-        clock = "m.valid_from" if self.mention else "m.event_at"
-        if self.start is not None:
-            clauses.append(f"{clock}>=?")
-            args.append(self.start)
-        if self.end is not None:
-            clauses.append(f"{clock}<?")
-            args.append(self.end)
+        for op, bound in ((">=", self.start), ("<", self.end)):
+            if bound is None:
+                continue
+            clock = "m.valid_from" if self.mention else "m.event_at"
+            if (
+                self.mention
+                and (self.first_person or self.speaker)
+                and not self.own_reply
+            ):
+                # An exchange can span midnight. For a first-person question the
+                # last speaker in the exchange is not necessarily the requester.
+                clock = (
+                    "COALESCE((SELECT s.said_at FROM event_speakers s "
+                    "WHERE s.memory_id=m.id AND s.owner_id=?),m.valid_from)"
+                )
+                args.append(access.identity.owner)
+            clauses.append(f"{clock}{op}?")
+            args.append(bound)
         return " AND ".join(clauses), args
 
 
-def _interval(text: str, now: float, zone: str) -> tuple[float, float] | None:
-    found = _CALENDAR.search(text)
-    if not found:
-        return None
-    token = found[0]
+def _period(token: str, now: float, zone: str, future: bool) -> tuple[float, float]:
     try:
         stamp = event_time(
             token,
             now,
-            future=bool(_PLAN.search(text) and not _PAST.search(text)),
+            future=future,
             zone=zone,
         )
         first = datetime.fromtimestamp(stamp, calendar_zone(zone))
@@ -425,6 +442,68 @@ def _interval(text: str, now: float, zone: str) -> tuple[float, float] | None:
         return first.timestamp(), last.timestamp()
     except (ValueError, OverflowError, OSError):
         return now, now
+
+
+def _interval(text: str, now: float, zone: str) -> tuple[float, float] | None:
+    found = _CALENDAR.search(text)
+    if not found:
+        return None
+    if days := found["days"]:
+        # Include today and do calendar arithmetic in the conversation zone.
+        before = event_time(days + "天前", now, zone=zone)
+        tz = calendar_zone(zone)
+        today = datetime.fromtimestamp(now, tz).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        if before >= today.timestamp():
+            return now, now
+        first = datetime.fromtimestamp(before, tz) + timedelta(days=1)
+        return first.timestamp(), (today + timedelta(days=1)).timestamp()
+    future = bool(_PLAN.search(text) and not _PAST.search(text))
+    left, right = found["first"], found["last"]
+    first, stop = _period(left, now, zone, future)
+    if not right or first >= stop:
+        return first, stop
+    if re.fullmatch(rf"{_NUM}[日号]", right):
+        if "月" not in left:
+            return now, now
+        right = left.partition("月")[0] + "月" + right
+    elif re.fullmatch(r"(?:周|星期|礼拜)[一二三四五六日天末1-7]", right):
+        if shift := re.match(r"(上上|上|本|这|下下|下)个?(?:周|星期|礼拜)", left):
+            right = shift[1] + right
+    last, end = _period(right, now, zone, future)
+    return (first, end) if last < end and first < end else (now, now)
+
+
+def date_followup(text: str, recent: Sequence[str]) -> tuple[str, str] | None:
+    """Recover a question and replacement date before resolving its group.
+
+    Args:
+        text: Current user turn, before any tool-generated keywords.
+        recent: Previous turns from the same speaker and thread.
+
+    Returns:
+        A prior question and its replacement period, or None for a new topic.
+    """
+    match = _DATE_FOLLOW.fullmatch(normalize(clean(text)[:180]).strip())
+    if not match:
+        return None
+    for raw in reversed(recent[-4:]):
+        prior = clean(raw)[:240]
+        value = normalize(prior).strip()
+        if _DATE_FOLLOW.fullmatch(value):
+            continue
+        if (
+            not value
+            or len(_CALENDAR.findall(value)) > 1
+            or not (
+                _HINT.search(value)
+                or re.search(r"说了|聊了|做了|发生|讨论|群|[?]", value)
+            )
+        ):
+            return None
+        return prior, match["period"]
+    return None
 
 
 def analyze(
@@ -484,9 +563,8 @@ def analyze(
             compact,
         )
     )
-    own_reply = (
-        bool(_REPLY.search(_CALENDAR.sub("", compact))) and not speaker and not myself
-    )
+    short = re.sub(r"[\W_]+", "", _CALENDAR.sub("", normalize(original)))
+    own_reply = bool(_REPLY.search(short)) and not speaker and not myself
     speaker = (
         speaker
         or myself
@@ -501,7 +579,6 @@ def analyze(
     if browse:
         explicit = True
         skip = False
-    short = _CALENDAR.sub("", compact)
     open_recap = bool(_OPEN_RECAP.fullmatch(short)) and (
         bool(group_id)
         or bool(_PERSONAL.search(compact))
@@ -709,11 +786,11 @@ def analyze(
     if timed or history:
         cap = max(680, cap)
     if explicit:
-        cap = max(cap, 1000)
+        cap = max(cap, 2048)
         if intent in {"普通交流", "简短交流"}:
             intent = "主动回忆"
     if complex_query:
-        intent, cap = ("今昔比较" if compare else "多条线索"), 1600
+        intent, cap = ("今昔比较" if compare else "多条线索"), limit
     if follow:
         intent, cap = "短句追问", max(cap, 500)
     scrubbed = _FILLER.sub(" ", value if literal_time else _CALENDAR.sub(" ", value))
@@ -755,7 +832,7 @@ def analyze(
         if recap or re.fullmatch(
             r"(?:还记得|记得|你还记得)?(?:之前|上次|当时|刚才|最近|上回|那天)?你(?:自己)?(?:之前|上次|当时|刚才|最近|上回|那天|怎么|都|还|跟我|对我|给我|是){0,4}"
             r"(?:说|讲|回|回复|回答|答应|承诺)(?:了|过|我|的|些){0,4}(?:什么|啥|哪句话|怎么说)?(?:来着|吗|呢|呀)?",
-            _CALENDAR.sub("", compact),
+            short,
         ):
             words, specific, anchors = (), frozenset(), ()
             if re.search(r"答应|承诺", compact):
@@ -767,7 +844,7 @@ def analyze(
         words, specific = (), frozenset()
         intent, cap, mention = (
             "群聊回顾" if group_only else "发言回顾",
-            max(680, cap),
+            limit,
             True,
         )
         if first_person:
@@ -809,6 +886,7 @@ def analyze(
         other_sessions=other_sessions,
         group_id=group_id,
         group_only=group_only,
+        topic_keys=probes(scrubbed, specific, anchors) if specific or anchors else (),
         own_reply=own_reply,
         zone=zone,
         excluded=excluded,

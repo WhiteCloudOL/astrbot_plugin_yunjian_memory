@@ -229,7 +229,7 @@ class Graph(Form):
 
 class Lab(Window, Person):
     text: Annotated[str, Field(min_length=1, max_length=768)]
-    budget: int = Field(1200, ge=0, le=8000)
+    budget: int | None = Field(None, ge=0, le=8000)
     mode: Literal["auto", "keyword", "dense", "hybrid", "deep"] = "keyword"
     rerank: bool = False
     recent: list[Short] = Field(default_factory=list, max_length=4)

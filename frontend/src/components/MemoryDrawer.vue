@@ -42,6 +42,10 @@ import TrendChart from './TrendChart.vue'
 const props = defineProps<{ source: { id?: number; identity?: Identity } }>()
 const detail = useLoad(() => post('detail', { id: props.source.id! }), !!props.source.id)
 const memory = computed(() => detail.value?.memory)
+const members = computed(() => {
+  const byId = new Map(detail.value?.speakers?.map((s) => [s.user_id, s]))
+  return detail.value?.participants?.map((user_id) => ({ user_id, speaker: byId.get(user_id) }))
+})
 const editing = ref(!props.source.id)
 const dirty = ref(false)
 const title = computed(() => (editing.value ? (props.source.id ? '编辑记忆' : '新建记忆') : '记忆详情'))
@@ -281,12 +285,15 @@ async function apply(action: BatchAction) {
       <details class="fold" open>
         <summary><MessageSquareText /> 来源与会话</summary>
         <div class="stack">
-          <div v-if="detail.value.participants?.length" class="row wrap">
+          <div v-if="members?.length" class="row wrap">
             <span class="muted">{{ memory.source === 'window' ? '窗口关联成员' : '事件关联成员' }}</span>
-            <template v-for="user_id in detail.value.participants" :key="user_id">
+            <div v-for="{ user_id, speaker } in members" :key="user_id" class="stack tight">
               <QQBadge v-if="isQQ(memory)" :identity="{ ...memory, user_id }" show-id />
               <span v-else class="badge">{{ user_id }}</span>
-            </template>
+              <small v-if="speaker" class="hint"
+                >文中为「{{ speaker.label }}」 · {{ stamp(speaker.said_at) }} 发言</small
+              >
+            </div>
           </div>
           <dl class="kv">
             <template v-for="(name, k) in identityFields" :key="k"

@@ -1,0 +1,809 @@
+"""Plugin-only API. No registration as an agent tool, command or HTTP endpoint."""
+
+import asyncio
+import secrets
+import time
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
+from typing import Any
+
+from astrbot.api.event import AstrMessageEvent
+from astrbot.api.message_components import Plain
+
+from . import PLUGIN
+from .access import Identity, digest
+from .intake import CONFIRM, Arrival, Intake, require_host_access
+from .origin import HostTurn
+from .plugin_query import (
+    MAX_PAGE,
+    PURPOSES,
+    Filters,
+    Position,
+    Range,
+    Result,
+    StaleRead,
+    read_page,
+)
+from .recall.cache import Cache
+from .records import PLAN_STATES, Row
+from .service import Memory
+from .write.dates import calendar_zone
+from .write.types import KINDS
+
+_WEEK = 7 * 86400
+_REF_TTL = 3600
+_CONFIRM_TTL = 300
+_MAX_BINDINGS = 256
+_MAX_TASKS = 128
+
+
+@dataclass(slots=True)
+class _Binding:
+    """One page of receipts. Never cache summary text or host event objects."""
+
+    token: str
+    origin: Arrival
+    requester: Identity
+    source: dict[str, str]
+    purpose: str
+    policy: Filters
+    versions: dict[int, tuple[int, str]]
+    until: float
+    invalid: list[int] = field(default_factory=list)
+
+    def ref(self, ident: int) -> Row:
+        """Return a copy safe for mutation by a consuming plugin."""
+        return {"id": ident, "revision": self.versions[ident][0], "binding": self.token}
+
+
+@dataclass(slots=True)
+class _Challenge:
+    binding: str
+    ident: int
+    start: float
+    end: float
+    message: str
+    created: float
+
+
+@dataclass(slots=True)
+class _Task:
+    grant: _Binding
+    ident: int
+    start: float
+    end: float
+    adapter: Any
+    consent_turn: HostTurn | None
+    job: str = ""
+    sent: bool = False
+
+
+@dataclass(slots=True)
+class _Partner:
+    name: str
+    instance: Any
+    generation: int
+    cursors: Cache = field(default_factory=lambda: Cache(256, 900))
+    grants: OrderedDict[str, _Binding] = field(default_factory=OrderedDict)
+    challenges: dict[str, _Challenge] = field(default_factory=dict)
+    tasks: dict[str, _Task] = field(default_factory=dict)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def prune(self) -> None:
+        """Expire only integration-local references, never the underlying memory."""
+        now = time.time()
+        for token, grant in list(self.grants.items()):
+            if grant.until <= now:
+                del self.grants[token]
+        for code, challenge in list(self.challenges.items()):
+            if challenge.created + _CONFIRM_TTL <= now:
+                del self.challenges[code]
+        for token, task in list(self.tasks.items()):
+            if task.end <= now:
+                del self.tasks[token]
+
+
+def _purpose(value: str) -> None:
+    if value not in PURPOSES:
+        raise ValueError("不支持的记忆用途")
+
+
+def _allowed(context: Any, peer: _Partner, umo: str) -> None:
+    config = context.get_config(umo)
+    enabled = config.get("plugin_set", ["*"])
+    if peer.name in config.get("disabled_plugins", []) or (
+        "*" not in enabled and peer.name not in enabled
+    ):
+        raise PermissionError("当前会话未启用调用插件")
+
+
+def _refs(refs: Sequence[Mapping[str, Any]]) -> list[tuple[str, int, int]]:
+    if not isinstance(refs, (list, tuple)) or not 1 <= len(refs) <= MAX_PAGE:
+        raise ValueError("请提供 1 至 20 个记忆引用")
+    output = []
+    for ref in refs:
+        if not isinstance(ref, Mapping):
+            raise ValueError("无效的记忆引用")
+        binding = ref.get("binding", "")
+        ident, rev = ref.get("id"), ref.get("revision")
+        if (
+            not isinstance(binding, str)
+            or len(binding) > 64
+            or type(ident) is not int
+            or not 1 <= ident < 2**63
+            or type(rev) is not int
+            or not 1 <= rev < 2**63
+        ):
+            raise ValueError("无效的记忆引用")
+        output.append((binding, ident, rev))
+    return list(dict.fromkeys(output))
+
+
+class PluginAPI:
+    """Calls must present the active, administrator-approved Star instance."""
+
+    memory: Memory
+    intake: Intake
+    _partners: dict[str, _Partner]
+
+    def _revoke_private(self, owner: str) -> None:
+        # An opt-out followed by a resume between the two phases must still
+        # cancel the original consent, even if no poll ran in between.
+        for peer in self._partners.values():
+            for page in peer.grants.values():
+                if page.requester.owner == owner:
+                    page.invalid.extend(
+                        i for i in page.versions if i not in page.invalid
+                    )
+            for handle, task in list(peer.tasks.items()):
+                if task.grant.requester.owner == owner:
+                    del peer.tasks[handle]
+
+    def _partner(self, caller: Any) -> _Partner:
+        mem = self.memory
+        for name, peer in list(self._partners.items()):
+            if (
+                peer.generation != mem.integration_generation
+                or name not in mem.config["trusted_plugins"]
+            ):
+                del self._partners[name]
+        if mem.ready and caller is not None and caller is not self:
+            registered = mem.context.get_registered_star(PLUGIN)
+            if registered and registered.activated and registered.star_cls is self:
+                for name in mem.config["trusted_plugins"]:
+                    meta = mem.context.get_registered_star(name)
+                    if not (meta and meta.activated and meta.star_cls is caller):
+                        continue
+                    state = self._partners.get(name)
+                    if (
+                        state is None
+                        or state.instance is not caller
+                        or state.generation != mem.integration_generation
+                    ):
+                        state = _Partner(name, caller, mem.integration_generation)
+                        self._partners[name] = state
+                    state.prune()
+                    return state
+        raise PermissionError("调用插件未获授权或已重载")
+
+    def _still_live(self, peer: _Partner, umo: str) -> None:
+        if self._partner(peer.instance) is not peer:
+            raise PermissionError("已失效的插件授权")
+        _allowed(self.memory.context, peer, umo)
+
+    def capabilities(self, *, caller: Any) -> Row:
+        """Describe the current plugin contract without inspecting user data.
+
+        Args:
+            caller: Live plugin instance registered with this AstrBot context.
+
+        Returns:
+            Capabilities of this activation, including time units and limits.
+
+        Raises:
+            PermissionError: Caller is not authorized or no longer active.
+        """
+        self._partner(caller)
+        return {
+            "contract_version": 1,
+            "methods": [
+                "query_memories",
+                "resolve_refs",
+                "bind_followup",
+                "resolve_followup",
+                "cancel_followup",
+                "poll_invalidations",
+            ],
+            "source": ["user_id", "group_id", "source_session_id", "conversation_id"],
+            "filters": list(Filters.model_fields),
+            "kinds": list(KINDS),
+            "subjects": [
+                "self",
+                "context",
+                "interaction",
+                "image",
+                "reported",
+                "assistant",
+                "dialogue",
+            ],
+            "plan_status": list(PLAN_STATES),
+            "purposes": list(PURPOSES),
+            "offline_recheck": True,
+            "limits": {
+                "page": MAX_PAGE,
+                "refs": MAX_PAGE,
+                "reference_seconds": _REF_TTL,
+                "followup_seconds": _WEEK,
+                "confirmation_seconds": _CONFIRM_TTL,
+            },
+            "time_unit": "unix_seconds",
+            "lifetime": "activation",
+            "followup": {
+                "audience": "private",
+                "phases": ["generate", "send"],
+                "max_sends": 1,
+                "max_refs": 1,
+            },
+        }
+
+    async def _event(
+        self, peer: _Partner, event: AstrMessageEvent
+    ) -> tuple[Arrival, Identity]:
+        if not isinstance(event, AstrMessageEvent):
+            raise ValueError("需要当前 AstrBot 消息事件")
+        origin = Arrival.read(self.memory, event)
+        _allowed(self.memory.context, peer, origin.umo)
+        who = await origin.identify(self.memory)
+        self._still_live(peer, origin.umo)
+        return origin, who
+
+    async def _read(
+        self,
+        peer: _Partner,
+        who: Identity,
+        source: dict[str, str],
+        filters: Filters,
+        key: str,
+        limit: int,
+        position: Position | None = None,
+    ) -> tuple[list[Result], Position | None]:
+        for _ in range(2):
+            access = await self.memory.access(who, target=source)
+            try:
+                records, after = await read_page(
+                    self.memory, access, filters, key, limit, position
+                )
+            except StaleRead:
+                continue
+            self._still_live(peer, who.source_session_id)
+            if not access.valid:
+                return [], None
+            return records, after
+        raise StaleRead
+
+    async def query_memories(
+        self,
+        event: AstrMessageEvent,
+        *,
+        caller: Any,
+        source: Mapping[str, str],
+        filters: Mapping[str, Any] | None = None,
+        cursor: str | None = None,
+        limit: int = 5,
+        purpose: str = "recall",
+    ) -> Row:
+        """List authorized summaries, ordered by event time and record ID.
+
+        Args:
+            event: Current host event, never a caller-supplied identity.
+            caller: Active, explicitly trusted Star instance.
+            source: At least one exact source ID, combined by intersection.
+            filters: Restrictions and optional participation or target-time fields.
+            cursor: Opaque continuation from an identical query.
+            limit: Page length in the range 1 through 20.
+            purpose: Either recall or followup.
+
+        Returns:
+            Items, their binding, and the next cursor if one exists.
+
+        Raises:
+            ValueError: Missing source, invalid filter or mismatched cursor.
+            PermissionError: Unapproved plugin.
+        """
+        peer = self._partner(caller)
+        _purpose(purpose)
+        if (
+            not isinstance(source, Mapping)
+            or not source
+            or any(
+                not isinstance(k, str) or not isinstance(v, str)
+                for k, v in source.items()
+            )
+        ):
+            raise ValueError("请提供至少一个精确的来源标识")
+        target = dict(source)
+        if type(limit) is not int or not 1 <= limit <= MAX_PAGE:
+            raise ValueError("查询数量应为 1 至 20")
+        if filters is not None and not isinstance(filters, Mapping):
+            raise ValueError("无效的记忆查询条件")
+        spec = Filters.parse(filters)
+        origin, who = await self._event(peer, event)
+        key = digest(who.thread, sorted(target.items()), spec.model_dump(), purpose)
+        position = None
+        if cursor is not None:
+            if (
+                not isinstance(cursor, str)
+                or not (position := peer.cursors.get(cursor))
+                or position.key != key
+            ):
+                raise ValueError("请使用本次查询返回的有效游标")
+        try:
+            rows, after = await self._read(
+                peer, who, target, spec, key, limit, position
+            )
+        except StaleRead:
+            return {
+                "items": [],
+                "next_cursor": None,
+                "binding": None,
+                "status": "unavailable",
+            }
+        if not rows:
+            return {"items": [], "next_cursor": None, "binding": None, "status": "ok"}
+        token = secrets.token_urlsafe(24)
+        grant = _Binding(
+            token,
+            replace(
+                origin,
+                source=replace(origin.source, consent=""),
+                text="",
+                sender_label="",
+                group_label="",
+                reply="",
+                mention="",
+                provider="",
+                web=None,
+            ),
+            who,
+            target,
+            purpose,
+            Filters(
+                include_dormant=spec.include_dormant,
+                include_participation=spec.include_participation,
+                include_timing=spec.include_timing,
+            ),
+            {r.item["id"]: (r.item["revision"], r.signature) for r in rows},
+            time.time() + _REF_TTL,
+        )
+        if len(peer.grants) >= _MAX_BINDINGS:
+            peer.grants.popitem(last=False)
+        peer.grants[token] = grant
+        continuation = None
+        if after:
+            continuation = secrets.token_urlsafe(24)
+            peer.cursors.put(continuation, after)
+        return {
+            "items": [{**r.item, "ref": grant.ref(r.item["id"])} for r in rows],
+            "next_cursor": continuation,
+            "binding": token,
+            "status": "ok",
+        }
+
+    def _grant(
+        self, peer: _Partner, who: Identity, purpose: str, ref: tuple[str, int, int]
+    ) -> _Binding | None:
+        token, ident, revision = ref
+        # Bare ID/revision pairs are accepted only after this integration
+        # has actually received the record in this exact requesting context.
+        grants = [peer.grants.get(token)] if token else reversed(peer.grants.values())
+        for grant in grants:
+            if (
+                grant
+                and grant.requester == who
+                and grant.purpose == purpose
+                and ident in grant.versions
+                and grant.versions[ident][0] == revision
+                and grant.until > time.time()
+                and ident not in grant.invalid
+            ):
+                return grant
+        return None
+
+    async def _current(
+        self, peer: _Partner, grant: _Binding, ids: list[int], *, offline: bool = False
+    ) -> dict[int, Result]:
+        who = grant.requester
+        valid = grant.until > time.time()
+        if offline and valid:
+            # No fabricated AstrBot event and no background sender lookup.
+            # Re-evaluate the host's current assignment for the original UMO.
+            saved = grant.origin
+            try:
+                cfg = self.memory.context.get_config(saved.umo)
+                require_host_access(cfg, saved.umo, saved.platform, saved.group)
+                active = replace(
+                    saved,
+                    source=replace(saved.source, intake_epoch=self.memory.intake_epoch),
+                )
+                valid = await active.identify(self.memory) == who
+                self._still_live(peer, who.source_session_id)
+            except ValueError:
+                valid = False
+        candidates = {}
+        if valid:
+            spec = grant.policy.model_copy(update={"ids": ids})
+            records, _ = await self._read(peer, who, grant.source, spec, "", len(ids))
+            candidates = {row.item["id"]: row for row in records}
+        found = {}
+        for ident in ids:
+            row = candidates.get(ident)
+            if ident in grant.invalid:
+                continue
+            if (
+                row
+                and grant.until > time.time()
+                and (row.item["revision"], row.signature) == grant.versions[ident]
+            ):
+                found[ident] = row
+            else:
+                grant.invalid.append(ident)
+        return found
+
+    async def resolve_refs(
+        self,
+        event: AstrMessageEvent,
+        *,
+        caller: Any,
+        refs: Sequence[Mapping[str, Any]],
+        purpose: str,
+    ) -> Row:
+        """Revalidate issued revisions without widening their source selection.
+
+        Args:
+            event: Current requester event.
+            caller: Trusted plugin instance.
+            refs: Previously received IDs and revisions, preferably with binding.
+            purpose: Same purpose as the initial query.
+
+        Returns:
+            Only still-visible versions. Invalid, revoked or unknown references
+            are omitted without disclosing the reason.
+        """
+        peer = self._partner(caller)
+        _purpose(purpose)
+        requested = _refs(refs)
+        async with peer.lock:
+            try:
+                _, who = await self._event(peer, event)
+                batches: dict[str, list[int]] = {}
+                for ref in requested:
+                    if grant := self._grant(peer, who, purpose, ref):
+                        batch = batches.setdefault(grant.token, [])
+                        if ref[1] not in batch:
+                            batch.append(ref[1])
+                epoch = self.memory.epoch
+                version = self.memory.db.version
+                resolved = {}
+                for token, ids in batches.items():
+                    page = peer.grants.get(token)
+                    if not page:
+                        continue
+                    for ident, record in (await self._current(peer, page, ids)).items():
+                        resolved[ident] = {**record.item, "ref": page.ref(ident)}
+                self._still_live(peer, who.source_session_id)
+                if epoch != self.memory.epoch or version != self.memory.db.version:
+                    return {"items": []}
+                now = time.time()
+                return {
+                    "items": [
+                        item
+                        for item in resolved.values()
+                        if (item["valid_to"] is None or item["valid_to"] > now)
+                        and item["ref"]["binding"] in peer.grants
+                    ]
+                }
+            except (StaleRead, ValueError):
+                return {"items": []}
+
+    async def poll_invalidations(
+        self, cursor: str | None = None, *, caller: Any, binding: str
+    ) -> Row:
+        """Return withdrawn references for one page of the calling integration.
+
+        Args:
+            cursor: Last returned position in this binding, or None initially.
+            caller: Trusted plugin instance.
+            binding: Receipt for a previously returned page.
+
+        Returns:
+            Just invalidated references, a new cursor and a reset flag. A reset
+            requires discarding everything cached under that binding.
+        """
+        peer = self._partner(caller)
+        reset = {"items": [], "next_cursor": None, "reset": True}
+        async with peer.lock:
+            if not isinstance(binding, str) or len(binding) > 64:
+                return reset
+            page = peer.grants.get(binding)
+            if not page:
+                return reset
+            offset = 0
+            if cursor is not None:
+                if (
+                    not isinstance(cursor, str)
+                    or len(cursor) > 70
+                    or not cursor.startswith(binding + ".")
+                ):
+                    return reset
+                tail = cursor[len(binding) + 1 :]
+                if (
+                    not tail.isascii()
+                    or not tail.isdigit()
+                    or int(tail) > len(page.invalid)
+                ):
+                    return reset
+                offset = int(tail)
+            remaining = [ident for ident in page.versions if ident not in page.invalid]
+            if remaining:
+                try:
+                    await self._current(peer, page, remaining, offline=True)
+                except (StaleRead, PermissionError):
+                    return reset
+            if peer.grants.get(binding) is not page:
+                return reset
+            return {
+                "items": [page.ref(i) for i in page.invalid[offset:]],
+                "next_cursor": f"{binding}.{len(page.invalid)}",
+                "reset": False,
+            }
+
+    def _adapter(self, origin: Arrival) -> Any:
+        if getattr(self.memory.context, "platform_manager", None) is None:
+            return None
+        adapter = self.memory.context.get_platform_inst(origin.adapter)
+        observed = self.intake.accounts.get(origin.adapter)
+        if (
+            not adapter
+            or not observed
+            or observed[0] is not adapter
+            or observed[1] != origin.bot
+        ):
+            return None
+        meta = adapter.meta()
+        if meta.name != origin.platform or meta.id != origin.adapter:
+            return None
+        return adapter
+
+    async def bind_followup(
+        self,
+        event: AstrMessageEvent,
+        *,
+        caller: Any,
+        refs: Sequence[Mapping[str, Any]],
+        due_window: Mapping[str, float],
+        purpose: str,
+        audience: str,
+    ) -> Row:
+        """Request or redeem private, one-off consent for a single verified memory.
+
+        Args:
+            event: Actual private host event. Confirmation requires a new message.
+            caller: Trusted plugin instance.
+            refs: One currently visible reference queried for followup.
+            due_window: Start (inclusive) and end (exclusive) in Unix seconds.
+            purpose: Must be followup.
+            audience: Must be private. The recipient comes only from the event.
+
+        Returns:
+            A prompt for explicit consent, a short-lived opaque handle, or
+            unavailable. This method does not send a message or create a job.
+        """
+        peer = self._partner(caller)
+        unavailable = {"status": "unavailable"}
+        async with peer.lock:
+            try:
+                requested = _refs(refs)
+                window = Range.model_validate(dict(due_window))
+                start, end = window.start, window.end
+                now = time.time()
+                if (
+                    len(requested) != 1
+                    or purpose != "followup"
+                    or audience != "private"
+                    or start is None
+                    or end is None
+                    or not start < end
+                    or end <= now
+                    or end - start > _WEEK
+                    or end > now + _WEEK
+                ):
+                    return unavailable
+                arrival, who = await self._event(peer, event)
+                if (
+                    who.group_id
+                    or not who.source_session_id
+                    or (arrival.platform == "webchat" and not arrival.web)
+                    or not (adapter := self._adapter(arrival))
+                ):
+                    return unavailable
+                consent_turn = (
+                    await arrival.web.bind(self.memory.context) if arrival.web else None
+                )
+                ref = requested[0]
+                ident = ref[1]
+                page = self._grant(peer, who, purpose, ref)
+                if not page:
+                    return unavailable
+                current = await self._current(peer, page, [ident])
+                row = current.get(ident)
+                if (
+                    not row
+                    or row.owner != who.owner
+                    or row.item["group_id"]
+                    or row.item["source_session_id"] != who.source_session_id
+                    or row.item["subject"] in {"reported", "context", "image"}
+                    or row.item["plan_status"] in {"cancelled", "completed"}
+                    or self._adapter(arrival) is not adapter
+                    or page.until <= time.time()
+                    or end <= time.time()
+                ):
+                    return unavailable
+                components = event.get_messages()
+                text = (
+                    components[0].text.strip()
+                    if len(components) == 1 and isinstance(components[0], Plain)
+                    else ""
+                )
+                receipt = CONFIRM.fullmatch(text)
+                if not receipt:
+                    if "同意跟进" in arrival.text or len(peer.challenges) >= _MAX_TASKS:
+                        return unavailable
+                    code = secrets.token_hex(5)
+                    created = time.time()
+                    peer.challenges[code] = _Challenge(
+                        page.token, ident, start, end, arrival.source.key, created
+                    )
+                    tz = (
+                        calendar_zone(
+                            self.memory.context.get_config(arrival.umo).get(
+                                "timezone", ""
+                            )
+                        )
+                        or UTC
+                    )
+                    begin = datetime.fromtimestamp(start, tz).isoformat(
+                        timespec="seconds"
+                    )
+                    finish = datetime.fromtimestamp(end, tz).isoformat(
+                        timespec="seconds"
+                    )
+                    prompt = (
+                        f"允许 {peer.name} 在本私聊跟进一次吗？\n"
+                        f"事项「{row.item['text']}」\n时间 {begin} 至 {finish}\n"
+                        f"仅使用这条摘要、计划状态和事件时间。5 分钟内单独回复「同意跟进 {code}」确认"
+                    )
+                    return {
+                        "status": "consent_required",
+                        "prompt": prompt,
+                        "confirmation": f"同意跟进 {code}",
+                        "expires_at": min(end, created + _CONFIRM_TTL, page.until),
+                    }
+                challenge = peer.challenges.get(receipt[1])
+                if (
+                    not challenge
+                    or challenge.binding != page.token
+                    or challenge.ident != ident
+                    or (start, end) != (challenge.start, challenge.end)
+                    or arrival.source.consent
+                    != digest(id(event), arrival.umo, who.user_id, arrival.bot, text)
+                    or arrival.source.observed_at < challenge.created
+                    or arrival.source.key == challenge.message
+                    or time.time() >= challenge.created + _CONFIRM_TTL
+                    or len(peer.tasks) >= _MAX_TASKS
+                ):
+                    return unavailable
+                # Consume before issuance. Nothing below can yield to a
+                # duplicate confirmation or another cancellation.
+                del peer.challenges[receipt[1]]
+                handle = secrets.token_urlsafe(32)
+                ticket = replace(
+                    page, versions={ident: page.versions[ident]}, until=end
+                )
+                peer.tasks[handle] = _Task(
+                    ticket, ident, start, end, adapter, consent_turn
+                )
+                return {"status": "ok", "handle": handle, "expires_at": end}
+            except (ValueError, TypeError, OverflowError, StaleRead, PermissionError):
+                return unavailable
+
+    async def resolve_followup(
+        self, handle: str, *, caller: Any, phase: str, job_id: str
+    ) -> Row:
+        """Authorize generation or one send without depending on a new chat event.
+
+        Args:
+            handle: Opaque, revocable capability returned after consent.
+            caller: Same trusted plugin instance.
+            phase: generate first, then send immediately before delivery.
+            job_id: Stable integration job identifier, shared across retries.
+
+        Returns:
+            Minimal current fields at generation, one send permit at delivery,
+            or unavailable. Repeated sends never issue a second permit.
+        """
+        unavailable = {"status": "unavailable"}
+        try:
+            peer = self._partner(caller)
+            if (
+                not isinstance(handle, str)
+                or len(handle) > 64
+                or not isinstance(job_id, str)
+                or not 1 <= len(job_id) <= 128
+                or job_id.strip() != job_id
+                or phase not in ("generate", "send")
+            ):
+                return unavailable
+            async with peer.lock:
+                task = peer.tasks.get(handle)
+                if (
+                    not task
+                    or not task.start <= time.time() < task.end
+                    or (task.job and task.job != job_id)
+                    or (phase == "send" and not task.job)
+                ):
+                    return unavailable
+                if self._adapter(
+                    task.grant.origin
+                ) is not task.adapter or not await self.memory.ledger.current(
+                    task.consent_turn
+                ):
+                    peer.tasks.pop(handle, None)
+                    return unavailable
+                current = await self._current(
+                    peer, task.grant, [task.ident], offline=True
+                )
+                if (
+                    not current
+                    or peer.tasks.get(handle) is not task
+                    or not task.start <= time.time() < task.end
+                    or self._adapter(task.grant.origin) is not task.adapter
+                ):
+                    peer.tasks.pop(handle, None)
+                    return unavailable
+                if phase == "generate":
+                    if task.sent:
+                        return unavailable
+                    task.job = job_id
+                    row = current[task.ident].item
+                    return {
+                        "status": "ok",
+                        "item": {
+                            k: row[k] for k in ("text", "plan_status", "event_at")
+                        },
+                    }
+                # A concurrent retry observes the consumed permit. The caller
+                # still owns transport idempotency and must use this exact UMO.
+                first = not task.sent
+                task.sent = True
+                return {
+                    "status": "ok",
+                    "send": first,
+                    "audience": task.grant.requester.source_session_id,
+                }
+        except (PermissionError, ValueError, StaleRead, RuntimeError):
+            return unavailable
+
+    async def cancel_followup(self, handle: str, *, caller: Any) -> None:
+        """Cancel a task in the calling plugin's own namespace, idempotently.
+
+        Args:
+            handle: Existing followup capability or an already canceled one.
+            caller: Trusted plugin instance which acquired consent.
+        """
+        peer = self._partner(caller)
+        if isinstance(handle, str) and len(handle) <= 64:
+            # Do not wait for an in-flight host check. The resolver tests
+            # object identity again immediately before issuing its permit.
+            peer.tasks.pop(handle, None)

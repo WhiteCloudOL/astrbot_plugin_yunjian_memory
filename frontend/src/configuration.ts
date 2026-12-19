@@ -49,6 +49,8 @@ export function invalid(key: string, v: unknown, settings: Settings) {
       !v.every((s) => /^[^:\s]+:(?:GroupMessage|FriendMessage):[^\x00-\x1f]+$/.test(s))
     )
       return '请填写完整的群聊或私聊 UMO'
+    if (key === 'trusted_plugins' && !v.every((s) => /^[\p{L}\p{N}_.-]{1,128}$/u.test(s)))
+      return '请填写精确的插件注册名，不支持通配符'
     if (!sharedEntries(key, v)) return '请按说明填写每行 JSON 数据，检查字段数量及身份'
     return ''
   }

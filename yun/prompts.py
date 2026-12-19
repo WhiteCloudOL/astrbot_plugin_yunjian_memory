@@ -26,8 +26,7 @@ def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> st
     passages = any("passages" in row for row in rows)
     grouping = (len(rows) > 1 or passages) and config.get("auto_summary", True)
     solo_reply = len(rows) == 1 and rows[0].get("role") == "assistant"
-    actors = {row["speaker"] for row in rows if row.get("speaker")}
-    group = bool(actors)
+    group = any(row.get("group_id") for row in rows)
     has_reply = any(row.get("role") == "assistant" for row in rows)
     minimum = config.get("model_min_confidence", DEFAULTS["model_min_confidence"])
     limit = config.get("extract_limit", DEFAULTS["extract_limit"])
@@ -37,52 +36,46 @@ def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> st
         "日常": "也记能自然接着聊的日常小事",
         "细致": "保留关键转折、尝试和反馈",
     }[detail]
+    scene = "发言者用 @{实际的sender_id}，每次都写完整 ID。assistant 写作「我」"
     if group:
-        scene = "群聊中用完整的 speaker 代号，reply_to 指回复的消息，to 指被提及的人"
-        if not has_reply:
-            scene += "。用第三人称叙述，省略身份未知的一方"
-        else:
-            scene += "。assistant 是我"
-    else:
-        scene = "私聊中 user 是对方，assistant 是我"
+        scene += "。group_id 是群号，to 是被提及的人，reply_to 是被回复的消息编号"
     if not grouping:
         example = (
             '输入 1 assistant“好呀，明天我来帮你装书架，到时见”\n输出 {"facts":[{"evidence":[1],"kind":"episode","note":"我明天帮你装书架","importance":0.5,"confidence":0.95}]}'
             if solo_reply
-            else '输入 1 user“我平时不喝咖啡，今天熬夜才喝了一杯”\n输出 {"facts":[{"kind":"preference","note":"对方平时不喝咖啡","attribute":"preference.drink","value":"咖啡","polarity":-1,"evidence":[1],"confidence":0.95}]}'.replace(
-                "对方", "群友A" if group else "对方"
-            )
+            else '输入 1 sender_id=10001“我平时不喝咖啡，今天熬夜才喝了一杯”\n输出 {"facts":[{"kind":"preference","note":"@{10001}平时不喝咖啡","attribute":"preference.drink","value":"咖啡","polarity":-1,"evidence":[1],"confidence":0.95}]}'
         )
-    elif group and len(actors) == 1:
+    elif group and len({r.get("sender_id") for r in rows if r["role"] == "user"}) > 1:
+        more = " 4 sender_id=10003“我平时不喝咖啡”" if limit > 1 else ""
+        personal = (
+            '{"kind":"preference","note":"@{10003}平时不喝咖啡","attribute":"preference.drink","value":"咖啡","polarity":-1,"evidence":[4]}'
+            if more
+            else ""
+        )
         example = (
-            "输入 1 群友A“看完你发的洗衣机故障码了” 2 群友A“水路有堵塞，先清滤网” 3 群友A“之后检查排水管”\n"
-            '输出 {"events":[{"scene":"群友A在群里帮忙分析了洗衣机故障，给出了检修建议","evidence":[1,2,3],"confidence":0.96}],"facts":[]}'
-        ).replace("群友A", next(iter(actors)))
-    elif group:
-        example = (
-            "输入 1 群友A“相册传不了照片，帮忙看看？” 2 群友A“我去吃个饭” 3 群友A“这是上传日志” "
-            "4 群友B“报错502，先检查代理” 5 群友A“我明天试试”\n"
-            '输出 {"events":[{"scene":"群友A因相册上传失败在群里求助，群友B分析日志并给出建议，群友A打算明天尝试","evidence":[1,3,4,5],"confidence":0.96}],"facts":[]}'
-        ).replace("群友B", "群友B" if len(actors - {"我"}) > 1 else "我")
+            f"输入 1 sender_id=10001“星河相册上传失败” 2 sender_id=10002“看了日志，先查代理” 3 sender_id=10001“明天试试”{more}\n"
+            '输出 {"events":[{"scene":"@{10001}因相册上传失败求助，@{10002}分析日志后建议排查代理，@{10001}打算明天尝试","evidence":[1,2,3],"keywords":["星河相册"]}],'
+            f'"facts":[{personal}]}}'
+        )
     elif has_reply:
         example = (
-            "输入 1 user“我想给妈妈做生日礼物” 2 user“会做一点木工” 3 assistant“试试做个相框吧” 4 user“好呀，就做这个”\n"
-            '输出 {"events":[{"scene":"对方想亲手给妈妈做生日礼物，采纳了我做木相框的建议","evidence":[1,2,3,4],"confidence":0.98}],"facts":[]}'
+            "输入 1 sender_id=10001“想给妈妈做生日礼物” 2 assistant“试试做个木相框吧” 3 sender_id=10001“好呀，就做这个”\n"
+            '输出 {"events":[{"scene":"@{10001}想亲手给妈妈做生日礼物，采纳了我做木相框的建议","evidence":[1,2,3]}],"facts":[]}'
         )
     else:
         example = (
-            "输入 1 user“周五交报告” 2 user“老师延到下周一了” 3 user“打算周日写完” 4 user“小夏不吃辣”\n"
-            '输出 {"events":[{"scene":"对方的报告截止日从周五延至下周一，计划周日写完","plan_status":"pending","time":"周日","evidence":[1,2,3]}],"facts":[{"kind":"episode","about":"third_party","target":"小夏","note":"小夏不吃辣","evidence":[4]}]}'
+            "输入 1 sender_id=10001“周五交报告” 2 sender_id=10001“老师延到下周一了” 3 sender_id=10001“打算周日写完”\n"
+            '输出 {"events":[{"scene":"@{10001}的报告截止日从周五延至下周一，计划周日写完","plan_status":"pending","time":"周日","evidence":[1,2,3]}],"facts":[]}'
         )
     sections = [
         f"为日后聊天写相处回忆，{focus}。{scene}",
         guidance(config, "prompt_extract"),
         guidance(config, "prompt_summary") if grouping else "",
-        "n 是消息编号，date 是发言时间。保留原有时间词，多日期时 time 填主要行动的时间词",
+        "n 是消息编号，date 是发言时间。保留原有时间词，多日期时 time 填主要行动的时间词，不必复写消息元数据",
         "passages 为同条消息的段落，可按段落 n 引用" if passages else "",
         "【固定约束】只输出 JSON。"
-        f"最多 {limit} 条，无内容返回空数组。evidence 填相关各方的编号或留空。importance 重要性、confidence 可信度取 0–1，采信阈值 {minimum:g}",
-        "events 每件事写一个约 40 字的 scene，合并相关发言和后续打算，个人计划可加 plan_status。facts 用 kind 和 note 写与事件无关的独立事实"
+        f"最多 {limit} 条，无内容返回空数组。evidence 填相关各方的消息编号 n，无法定位可留空。importance 重要性、confidence 可信度取 0–1，采信阈值 {minimum:g}",
+        "events 每件事写一个约 40 字的 scene，合并相关发言和后续打算，个人计划可加 plan_status。keywords 可列消息中出现但摘要略去的项目、工具或地点短名，最多 3 个。facts 仅写独立事实，每项都要有 kind、note、evidence"
         if grouping
         else "facts 中用 note 写内容，kind 标类型。单条可用 episode 经历、working 进度、status 状态、emotion 感受",
         "我的回复只写自身实际做过或答应的事"
@@ -106,7 +99,7 @@ def verification_prompt(
         (
             "只使用候选编号，选出能回答问题的记忆",
             guidance(config, "prompt_verify"),
-            "said_at 是发言时间，event_at 是事件时间。current_speaker 指发言者，subject_name 指当事人。reported 是转述，assistant 是我的回复",
+            "said_at 是发言时间，event_at 是事件时间。current_speaker 表示当前用户参与，speaker_in_scene 是其署名，subject_name 是当事人。topics 是话题线索。reported 是转述，assistant 是我的回复",
             '仅返回 JSON {"keep":[0,1]}，编号取自 i，无匹配用 {"keep":[]}',
             json.dumps(
                 {"question": question, "evidence": rows},

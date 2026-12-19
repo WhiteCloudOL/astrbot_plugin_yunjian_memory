@@ -145,6 +145,10 @@ const warnings = computed(() => {
   if (changedKeys.value.includes('default_scope'))
     messages.push('新旧普通记忆立即按新范围检索，不改写记忆或重建向量。固定范围和强制隔离仍然生效')
   if (changedKeys.value.some((k) => k.startsWith('shared_recall_'))) messages.push(sharing.value)
+  if (changedKeys.value.includes('trusted_plugins'))
+    messages.push(
+      '仅授权你信任的插件。它们可按精确来源查询已授权记忆，跳过共享查询名单。名单变更后需重新取得引用和跟进同意',
+    )
   if (changedKeys.value.includes('commands_enabled'))
     messages.push(
       draft.value.commands_enabled

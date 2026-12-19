@@ -80,19 +80,28 @@ class Ledger:
         rows = await history_status(self.context, ids=(link.history_id,))
         return rows.get(link.history_id) == (link.origin_hash, True)
 
-    async def verify(self, *, job_id: int = 0, memories: tuple[int, ...] = ()) -> bool:
+    async def verify(
+        self,
+        *,
+        job_id: int = 0,
+        memories: tuple[int, ...] = (),
+        blocked: set[int] | None = None,
+    ) -> bool:
         """Check live source addresses and fail closed on missing or mismatched rows.
 
         Args:
             job_id: Only sources of this extraction lease.
             memories: Only support for these otherwise authorized candidates.
                 With neither argument, advance one bounded maintenance page.
+            blocked: Optional destination for affected memory IDs from this batch.
 
         Returns:
             True when all projected host rows remain independently active.
         """
         if not self.enabled:
             return True
+
+        dependencies: dict[tuple[int, str], set[int]] = {}
 
         def select(c: sqlite3.Connection) -> list[tuple[int, str]]:
             sql = "SELECT DISTINCT t.history_id,t.origin_hash FROM turn_links t "
@@ -102,6 +111,14 @@ class Ledger:
                 )
             elif memories:
                 marks = ",".join("?" for _ in memories)
+                if blocked is not None:
+                    for ident, address, mid in c.execute(
+                        "SELECT t.history_id,t.origin_hash,s.memory_id FROM turn_links t "
+                        f"JOIN memory_sources s ON s.uid=t.uid WHERE s.memory_id IN ({marks})",
+                        memories,
+                    ):
+                        dependencies.setdefault((ident, address), set()).add(mid)
+                    return list(dependencies)
                 rows = c.execute(
                     sql
                     + f"JOIN memory_sources s ON s.uid=t.uid WHERE s.memory_id IN ({marks})",
@@ -129,6 +146,8 @@ class Ledger:
                 status = active.get(ident)
                 if status != (address, True):
                     valid = False
+                    if blocked is not None:
+                        blocked.update(dependencies.get((ident, address), ()))
                 if status == (address, False):
                     withdrawn.append((ident, address))
         if withdrawn:

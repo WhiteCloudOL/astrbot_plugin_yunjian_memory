@@ -37,7 +37,13 @@ const mode = ref<Mode>('keyword')
 const alternate = ref<Mode>('auto')
 const compare = ref(false)
 const rerank = ref(false)
-const budget = ref(600)
+const budget = ref(overview.value?.max_tokens ?? 2048)
+watch(
+  () => overview.value?.max_tokens,
+  (next, previous) => {
+    if (next != null && budget.value === (previous ?? 2048)) budget.value = next
+  },
+)
 const start = ref('')
 const end = ref('')
 const trials = shallowRef<Trial[]>([])

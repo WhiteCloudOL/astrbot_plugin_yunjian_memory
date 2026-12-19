@@ -7,6 +7,7 @@ from typing import Any
 
 from .dates import time_phrases
 from .quality import clean, collectible
+from .types import Message
 
 
 class UnboundCandidate(ValueError):
@@ -43,7 +44,19 @@ _CONFIRMED = re.compile(
     r"\b(?:did|done|finished|completed)\b",
     re.I,
 )
-ACTOR = re.compile(r"群友[A-Z]{1,2}(?![A-Za-z])")
+ACTOR = re.compile(r"⟦\d{1,3}⟧")
+_SENDER = re.compile(
+    r"[@＠]\s*[{｛]([^{}\n｛｝]{1,256})[}｝]"
+    r"|[\[【](?:sender_id|uid|id)\s*[:：=]\s*([^\]】\n]{1,256})[\]】]"
+    r"|(?:用户|群友|发言者)(?:ID)?\s*[(（]([^()（）\n]{1,256})[)）]"
+    r"|<@!?([0-9]{4,24})>|[\[【]@?([0-9]{4,24})[\]】]"
+    r"|(?:[@＠]|用户(?:ID)?[：: ]*|群友|发言者)\s*([0-9]{4,24})(?![0-9])",
+    re.I,
+)
+_UNBOUND = re.compile(
+    r"[@＠]\s*[{｛]|[⟦⟧]|(?:群友|成员|用户|说话人|发言者)\s*[A-Z]{1,2}(?![a-z0-9])",
+    re.I,
+)
 _SPEAKER_LABEL = re.compile(
     r"(?:^|[，,。;；【\[ ])(?:群友[A-Z]{1,2}|我回复|对方提到|自身回复|用户|助手|user|assistant|system)\s*[：:】\]]",
     re.I,
@@ -62,7 +75,7 @@ def synopsis(
     polarity: int = 1,
     required: Sequence[str] = (),
     narrative: bool = False,
-    actors: Sequence[str] = (),
+    speakers: Sequence[Message] = (),
     event_date: str | None = None,
     progress: str = "",
 ) -> str:
@@ -74,7 +87,7 @@ def synopsis(
         polarity: Signed model label, checked independently of the note.
         required: Literal values and names on which structured fields depend.
         narrative: Allow new wording in a non-structured account of an event.
-        actors: Temporary labels for speakers of the selected inputs.
+        speakers: Only the authenticated inputs referenced by this proposal.
         event_date: Selected event time, or None to retain single-fact timing.
         progress: The proposed plan status, checked against the selected turns.
 
@@ -106,9 +119,35 @@ def synopsis(
                     raise UnboundCandidate("Missing or out-of-order phrase")
                 cursor = start + len(part)
         note = "，".join(note)
-    if not isinstance(note, str) or not 1 <= len(note) <= 200 or "\n" in note:
+    if not isinstance(note, str) or not 1 <= len(note) <= 4096 or "\n" in note:
         raise UnboundCandidate("Expected a concise note")
     note = note.strip().rstrip("。！!；;.").strip()
+    if "⟦" in note or "⟧" in note:
+        raise UnboundCandidate("Reserved speaker marker")
+    actors: dict[str, str] = {}
+    for m in speakers:
+        if m.sender_id and (m.actor or m.role == "assistant"):
+            name = m.actor or "我"
+            if actors.setdefault(m.sender_id, name) != name:
+                actors[m.sender_id] = ""
+
+    def bind(match: re.Match[str]) -> str:
+        sender = next(value for value in match.groups() if value).strip()
+        marker = actors.get(sender)
+        if not marker:
+            raise UnboundCandidate("Speaker outside selected sources")
+        return marker
+
+    note = _SENDER.sub(bind, note)
+    # An attributed event is a paraphrase. Its evidence and account IDs
+    # have already been matched to real turns. It need not repeat a bigram
+    # from the exchange, especially when both turns are short.
+    scene = (
+        narrative and not progress and not any(required) and bool(ACTOR.search(note))
+    )
+    prose = ACTOR.sub(" ", note)
+    if len(note) > 200 or _UNBOUND.search(prose) or not any(c.isalnum() for c in prose):
+        raise UnboundCandidate("Missing or ambiguous speaker")
     if (
         _INTENT.search(original)
         and not _CONFIRMED.search(original)
@@ -124,37 +163,18 @@ def synopsis(
         # Only the plan was confirmed. Missing feedback is not evidence
         # that the person failed to carry it out.
         note = _PROGRESS_TAIL.sub("，尚未确认完成", note)
-    if actors:
-        note = re.sub(
-            r"群友\s*([A-Za-z]{1,2})(?![A-Za-z])", lambda m: "群友" + m[1].upper(), note
-        )
-        named = set(ACTOR.findall(note))
-        if named - set(actors):
-            raise UnboundCandidate("Speaker outside selected sources")
-        # Providers sometimes abbreviate a repeated speaker at a clause
-        # boundary. Leave actual Latin terms in the source untouched.
-        if named:
-            note = re.sub(
-                r"(?<=[，。！？；,;])([A-Z]{1,2})(?=[\u4e00-\u9fff])",
-                lambda m: (
-                    "群友" + m[0]
-                    if "群友" + m[0] in named and m[0] not in original
-                    else m[0]
-                ),
-                note,
-            )
+    prose = ACTOR.sub(" ", note)
     if (
         not collectible(note, "assistant")
         or clean(note) != note
         or _SPEAKER_LABEL.search(note)
-        or any(s and s not in note for s in required)
+        or any(s and s not in prose for s in required)
     ):
         raise UnboundCandidate("Missing named support or unsafe note")
     if not sources:
         # No quotation or personal field is authenticated by this path.
         return note
-    # Window-local aliases are metadata, never evidence for a topic.
-    prose = ACTOR.sub(" ", note) if actors else note
+    # An account number cannot supply evidence for a topic or a date.
     key = _key(prose)
     words = {w.casefold() for w in _WORD.findall(original)}
     if any(
@@ -179,7 +199,7 @@ def synopsis(
         if any(anchor in original for anchor in anchors):
             grammatical = grammatical.replace(connector, "")
     when = tuple(dict.fromkeys(t for s in sources for t in time_phrases(s)))
-    if set(grammatical) - letters - _JOINERS:
+    if not scene and set(grammatical) - letters - _JOINERS:
         # New wording is expected in an episode. A shared date by itself
         # does not establish that two accounts concern the same event.
         content = prose
@@ -198,8 +218,10 @@ def synopsis(
             if content[i : i + 2].isalnum()
         ):
             raise UnboundCandidate("Unverified content")
-    if key not in parts and not any(
-        key[i : i + 2] in p for p in parts for i in range(len(key) - 1)
+    if (
+        not scene
+        and key not in parts
+        and not any(key[i : i + 2] in p for p in parts for i in range(len(key) - 1))
     ):
         raise UnboundCandidate("No matching source phrase")
     # Negation in one turn need not apply to the whole exchange. Enforce
@@ -209,7 +231,7 @@ def synopsis(
     claim = _QUALIFIER_IDIOMS.sub("", prose)
     if progress == "pending":
         claim = re.sub(r"(?:尚未|未|还没)确认(?:已|是否)?(?:完成|落实|执行)", "", claim)
-    if narrative and len(sources) > 1 and polarity > 0:
+    if (scene or (narrative and len(sources) > 1)) and polarity > 0:
         if bool(_NEGATIVE.search(statement)) != bool(_NEGATIVE.search(claim)):
             stripped = _key(_NEGATIVE.sub("", claim))
             if stripped and any(
@@ -232,17 +254,17 @@ def synopsis(
     ):
         raise UnboundCandidate("Lost condition or change of state")
     # Adjacent answers may supply the calendar day and clock separately.
-    if any(t not in original and t not in "".join(when) for t in time_phrases(note)):
+    if any(t not in original and t not in "".join(when) for t in time_phrases(prose)):
         raise UnboundCandidate("Unverified calendar phrase")
     # A conversation can mention a different day as background, e.g. the
     # date of a file being compared. It does not date the whole encounter.
     if event_date is not None:
         when = (event_date,) if event_date else ()
-    missing = [t for t in when if t not in note]
+    missing = [t for t in when if t not in prose]
     if missing:
         # Only a single unambiguous qualifier can safely be reattached.
         # Never guess which of several events owns a missing date.
-        if len(when) != 1 or len(missing[0]) > 48 or time_phrases(note):
+        if len(when) != 1 or len(missing[0]) > 48 or time_phrases(prose):
             raise UnboundCandidate("Incomplete event timing")
         note = missing[0] + "，" + note
     if len(note) > 200:

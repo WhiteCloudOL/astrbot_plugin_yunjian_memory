@@ -162,7 +162,7 @@ def canonical_date(text: str, day: date) -> str:
 
 def resolve_timing(
     text: str, sources: Sequence[Message], *, when: str = "", pending: bool = False
-) -> tuple[str, float]:
+) -> tuple[str, float, tuple[str, str] | None]:
     """Anchor each relative day to the turn containing it, after checking the prose.
 
     Args:
@@ -172,12 +172,14 @@ def resolve_timing(
         pending: The speaker intends to act in the future.
 
     Returns:
-        Dated prose and a search timestamp. An ambiguous day stays relative.
+        Dated prose, search timestamp and optional verified target precision
+        and zone. An ambiguous day stays relative.
     """
     fallback = sources[-1].at
     dates = time_phrases(text)
     if not dates or (not when and all(t.startswith("每") for t in dates)):
-        return text, fallback
+        return text, fallback, None
+    target = None
     focus = when or ("" if pending and len(dates) > 1 else next(iter(dates)))
     matches = [s for s in sources if focus and focus in s.text]
     moment = fallback
@@ -187,6 +189,23 @@ def resolve_timing(
         instants = {event_time(focus, s.at, pending, zone=s.zone) for s in matches}
         if len(instants) == 1:
             moment = instants.pop()
+            # Representative days for months/weeks, ambiguous repetitions
+            # and the time of the message are not deadlines.
+            if (
+                pending
+                and focus in text
+                and "每" not in focus
+                and len({s.zone for s in matches}) == 1
+                and calendar_zone(matches[0].zone)
+                and all(moment != s.at for s in matches)
+                and (
+                    _DATE.search(focus)
+                    or _WEEKDAY.search(focus)
+                    or _DAY.search(focus)
+                    or _OFFSET.search(focus)
+                )
+            ):
+                target = ("minute" if _TIME.search(focus) else "day", matches[0].zone)
     # A day and clock may have been provided in two adjacent turns.
     elif focus and not matches:
         for s in sources:
@@ -228,7 +247,7 @@ def resolve_timing(
         return days.pop().isoformat() + _DAY_PART.get(phrase[-1], "")
 
     dated = _RELATIVE_DAY.sub(render, text)
-    return dated if len(dated) <= 280 else text, moment
+    return dated if len(dated) <= 280 else text, moment, target
 
 
 def event_time(text: str, at: float, future: bool = False, *, zone: str = "") -> float:

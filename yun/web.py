@@ -198,6 +198,18 @@ class Dashboard:
             mem.provider.warn("sessions", exc)
         return {
             "sessions": sessions,
+            "plugins": [
+                {
+                    "value": star.name,
+                    "label": star.display_name or star.name,
+                    "hint": star.name,
+                }
+                for star in mem.context.get_all_stars()
+                if star.name
+                and star.name != PLUGIN
+                and star.activated
+                and star.star_cls is not None
+            ],
             "schema": FIELDS,
             "values": mem.config,
             "version": version(mem.config),
@@ -249,12 +261,9 @@ class Dashboard:
                         {
                             "n": i,
                             "role": "assistant" if i == 4 else "user",
-                            "speaker": "我"
-                            if i == 4
-                            else "群友B"
-                            if i == 2
-                            else "群友A",
-                            **({"to": "群友B"} if i == 1 else {}),
+                            "sender_id": ("10001", "10002", "10001", "90001")[i - 1],
+                            "group_id": "20001",
+                            **({"to": "10002"} if i == 1 else {}),
                             **({"reply_to": 1} if i == 2 else {}),
                             **({"reply_to": 2} if i == 4 else {}),
                             "date": f"2026-05-18T10:0{i}:00+08:00",

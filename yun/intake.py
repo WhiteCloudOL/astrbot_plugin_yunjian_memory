@@ -23,7 +23,8 @@ from .write.quality import explicit_body
 EDIT = re.compile(
     r"^(?:请|麻烦)?把[「“](.{1,200})[」”]改成[「“](.{1,1000})[」”][。.!！]?$"
 )
-COMMANDS = re.compile(r"^(?:/|(?:云笺|yj|yunjian)(?:\s|$))")
+CONFIRM = re.compile(r"/?同意跟进 ([a-f0-9]{10})")
+COMMANDS = re.compile(r"^(?:/|同意跟进 [a-f0-9]{10}$|(?:云笺|yj|yunjian)(?:\s|$))")
 
 
 @dataclass(slots=True, repr=False)
@@ -37,6 +38,7 @@ class Stamp:
     persona_key: str | None = None
     intake_epoch: int = -1
     clock_known: bool = False
+    consent: str = ""
 
 
 def stamp(event: Any) -> Stamp:
@@ -132,6 +134,37 @@ def _assignment(cfg: Any) -> str:
     return assigned
 
 
+def require_host_access(
+    effective: Any, umo: str, platform: str, group: str, *, admin: bool = False
+) -> None:
+    """Apply the host access lists to a live message or a private follow-up."""
+    # On both supported hosts these access stages run *after* wake
+    # detection. Unawakened events never reach either stage.
+    settings = effective.get("platform_settings", {})
+    denied = {
+        str(x).strip() for x in settings.get("id_blacklist", []) if str(x).strip()
+    }
+    allowed = {
+        str(x).strip() for x in settings.get("id_whitelist", []) if str(x).strip()
+    }
+    exempt = admin and settings.get(
+        "wl_ignore_admin_on_group" if group else "wl_ignore_admin_on_friend"
+    )
+    if (
+        umo in denied
+        or group in denied
+        or (
+            platform != "webchat"
+            and settings.get("enable_id_white_list")
+            and allowed
+            and not exempt
+            and umo not in allowed
+            and group not in allowed
+        )
+    ):
+        raise ValueError("宿主会话未获准入")
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Arrival:
     """Snapshot only address, source and own text while the host owns the event."""
@@ -198,31 +231,9 @@ class Arrival:
             raise ValueError("无法确认当前配置文件")
         effective = context.get_config(umo) if cfg is None else cfg
         assigned = _assignment(effective)
-        # On both supported hosts these access stages run *after* wake
-        # detection. Unawakened events never reach either stage.
-        settings = effective.get("platform_settings", {})
-        denied = {
-            str(x).strip() for x in settings.get("id_blacklist", []) if str(x).strip()
-        }
-        allowed = {
-            str(x).strip() for x in settings.get("id_whitelist", []) if str(x).strip()
-        }
-        exempt = event.role == "admin" and settings.get(
-            "wl_ignore_admin_on_group" if group else "wl_ignore_admin_on_friend"
+        require_host_access(
+            effective, umo, platform, group, admin=event.role == "admin"
         )
-        if (
-            umo in denied
-            or group in denied
-            or (
-                platform != "webchat"
-                and settings.get("enable_id_white_list")
-                and allowed
-                and not exempt
-                and umo not in allowed
-                and group not in allowed
-            )
-        ):
-            raise ValueError("宿主会话未获准入")
         provider = event.get_extra("selected_provider")
         selected = context.conversation_manager.session_conversations.get(umo, "")
         targets = {
@@ -405,6 +416,7 @@ class Intake:
 
     def __init__(self, memory: Memory) -> None:
         self.memory = memory
+        self.accounts: dict[str, tuple[Any, str]] = {}
         self.pending: asyncio.Queue[tuple[Arrival, int]] = asyncio.Queue(maxsize=256)
         self.worker: asyncio.Task[None] | None = None
 
@@ -425,6 +437,33 @@ class Intake:
     def observe(self, event: Any, cfg: Any) -> None:
         """Snapshot a qualifying event without matching a host routing filter."""
         mem = self.memory
+        # Confirmations require a new, plain private message actually seen
+        # during dispatch. Keep a receipt, never retain the event or its text.
+        if (
+            mem.ready
+            and mem.config["trusted_plugins"]
+            and getattr(mem.context, "platform_manager", None) is not None
+            and not event.get_group_id()
+        ):
+            adapter = event.get_platform_id()
+            instance = mem.context.get_platform_inst(adapter)
+            if instance is not None:
+                bot = str(event.get_self_id() or "")
+                self.accounts[adapter] = (instance, bot)
+                if (
+                    event.get_message_type().value == "FriendMessage"
+                    and len(parts := event.get_messages()) == 1
+                    and isinstance(parts[0], Plain)
+                    and CONFIRM.fullmatch(parts[0].text.strip())
+                    and event.message_obj.message_id
+                ):
+                    stamp(event).consent = digest(
+                        id(event),
+                        str(event.unified_msg_origin),
+                        event.get_sender_id(),
+                        bot,
+                        parts[0].text.strip(),
+                    )
         if (
             not mem.ready
             or not mem.config["auto_capture"]

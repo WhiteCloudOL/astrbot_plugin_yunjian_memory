@@ -225,6 +225,7 @@ def overview(conn: sqlite3.Connection, access: Access, config: Config) -> Row:
         # The authenticated overview may label the open windows in the
         # same read snapshot. Do not send identifiers to diagnostics.
         "default_scope": config["default_scope"],
+        "max_tokens": config["max_tokens"],
         "window_sources": [
             dict(r)
             for r in conn.execute(

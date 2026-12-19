@@ -219,6 +219,26 @@ def primary(
 
     if query.words or query.anchors:
         paths["全文"] = _text_path(conn, where, query, fts, audiences=access.audiences)
+    if query.topic_keys:
+        tokens = [token for token, _ in query.topic_keys]
+        marks = ",".join("?" for _ in tokens)
+        # Read the newest distinct postings in index order. The cache receives
+        # only document IDs and scores, never fragments or decoded topic strings.
+        rows = conn.execute(
+            "SELECT DISTINCT t.token,t.memory_id FROM memory_topics t "
+            "CROSS JOIN memories m ON m.id=t.memory_id "
+            f"WHERE t.token IN ({marks}) AND {clause} "
+            "ORDER BY t.token DESC,t.memory_id DESC LIMIT 96",
+            (*tokens, *args),
+        )
+        matches: dict[int, int] = {}
+        for _, doc in rows:
+            matches[doc] = matches.get(doc, 0) + 1
+        if matches:
+            best = sorted(matches, key=lambda i: (matches[i], i), reverse=True)[:32]
+            paths["主题词"] = tuple(
+                Hit(i, min(1.0, 0.8 + 0.1 * matches[i])) for i in best
+            )
     if query.kinds or (not query.words and (query.explicit or query.historical)):
         kinds = tuple(k for k in query.kinds if k != "plan")
         if kinds or not query.kinds:
@@ -361,4 +381,26 @@ def hydrate(
         item["text"] = body
         item["state"] = state
         records[row["id"]] = item
+    events = [doc for doc, item in records.items() if item["_participant"]]
+    if events:
+        marks = ",".join("?" for _ in events)
+        for doc, start, width, at in conn.execute(
+            f"SELECT memory_id,pos,width,said_at FROM event_speakers "
+            f"WHERE memory_id IN ({marks}) AND owner_id=?",
+            (*events, access.identity.owner),
+        ):
+            item = records[doc]
+            item["_speaker"] = item["text"][start : start + width]
+            item["_speaker_at"] = at
+    matched = [hit.doc for hit in paths.get("主题词", ()) if hit.doc in records]
+    if matched and query.topic_keys:
+        # Recheck live support on every hydration, including the final one.
+        terms_by_key = dict(query.topic_keys)
+        marks = ",".join("?" for _ in matched)
+        keys = ",".join("?" for _ in terms_by_key)
+        for doc, token in conn.execute(
+            f"SELECT DISTINCT memory_id,token FROM memory_topics WHERE memory_id IN ({marks}) AND token IN ({keys})",
+            (*matched, *terms_by_key),
+        ):
+            records[doc].setdefault("_topics", []).append(terms_by_key[token])
     return records

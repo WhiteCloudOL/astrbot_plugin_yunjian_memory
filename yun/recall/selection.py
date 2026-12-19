@@ -38,6 +38,7 @@ _INJECTION = re.compile(
 )
 _WEIGHT = {
     "全文": 1.0,
+    "主题词": 0.94,
     "语义": 0.94,
     "事实": 1.08,
     "群聊": 1.08,
@@ -261,7 +262,10 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     ):
         return "当轮已出现"
     # Preserve exact identifiers even when embedding similarity is misleading.
-    if q.anchors and not any(anchor in normalize(c.body) for anchor in q.anchors):
+    if q.anchors and not any(
+        anchor in normalize(c.body) or (not q.raw and anchor in row.get("_topics", ()))
+        for anchor in q.anchors
+    ):
         return "缺少指定名称或引文"
     if (
         not q.words
@@ -330,7 +334,7 @@ def fuse(
         rank = 0
         for hit in hits:
             row = records.get(hit.doc)
-            if not row:
+            if not row or (name == "主题词" and not row.get("_topics")):
                 continue
             rank += 1
             signals.setdefault(hit.doc, {})[name] = (rank, hit.score)
@@ -341,6 +345,8 @@ def fuse(
         row = records[doc]
         content = row["text"]
         considered = set(terms(content, singles=True))
+        for term in row.get("_topics", ()):
+            considered.update(terms(term))
         matches = tuple(w for w in query.words if w in considered)
         coverage = len(matches) / max(1, len(query.words))
         attr = row["attribute"]
@@ -470,7 +476,7 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         in {"episode", "emotion", "important", "plan", "working", "status", "summary"}
     ):
         moment = local_time(row["event_at"], q.zone)
-        spoken = local_time(row["valid_from"], q.zone)
+        spoken = local_time(row.get("_speaker_at", row["valid_from"]), q.zone)
         if q.group_id and q.mention:
             tags.append(spoken.strftime("发言于%Y-%m-%d %H:%M"))
         else:
@@ -502,13 +508,21 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         tags.append(_PLAN.get(row["plan_status"], "进度未知"))
     if row["polarity"] < 0:
         tags.append("否定")
+    if row.get("_speaker"):
+        tags.append(
+            "当前用户参与，文中的「"
+            + html.escape(row["_speaker"], quote=False)
+            + "」是当前用户"
+        )
+    if row.get("_topics"):
+        tags.append("相关话题 " + "、".join(row["_topics"]))
     if row["subject"] == "assistant":
         tags.append("我当时的回复，仅证明说过")
     elif row["subject"] == "dialogue":
         tags.append("当时的对话，区分说话人")
     elif row["subject"] == "reported":
         tags.append("发言者提到他人，未经独立核实")
-    elif c.other_speaker:
+    elif c.other_speaker or row.get("_speaker"):
         pass
     elif row["subject"] == "interaction":
         tags.append(
@@ -516,7 +530,7 @@ def _line(c: Candidate, q: Query, room: int) -> str:
             if row["attribute"] == "episode.user_address"
             else "对方提到我的旧称，仅作历史参考"
             if row["attribute"] == "episode.address"
-            else "当前用户参与，按署名区分发言"
+            else "仅能确认当前用户参与，具体署名未知"
             if row.get("_participant") and row["kind"] == "summary"
             else "对方提到的经过"
             if row["kind"] == "summary"

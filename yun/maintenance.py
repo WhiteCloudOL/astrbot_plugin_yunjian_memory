@@ -155,6 +155,10 @@ def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) ->
                 (second["id"], first["id"]),
             )
             conn.execute(
+                "INSERT OR IGNORE INTO memory_topics SELECT token,?,uid FROM memory_topics WHERE memory_id=?",
+                (second["id"], first["id"]),
+            )
+            conn.execute(
                 "INSERT OR IGNORE INTO entities SELECT ?,name,kind,relation FROM entities "
                 "WHERE memory_id=?",
                 (second["id"], first["id"]),

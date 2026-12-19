@@ -351,6 +351,7 @@ async def test_truncated_output_retries_once_and_verbatim_note_does_not_retry(
         assert job["state"] == "done" and job["added"] == 1
         assert [limit for limit, _ in calls] == [6144, 6144]
         assert "上次输出被截断" in calls[1][1]
+        assert f"最多 {DEFAULTS['extract_limit'] // 2} 条" in calls[1][1]
         assert (
             await mem.db.read(
                 lambda c: c.execute("SELECT text FROM memories").fetchone()[0]

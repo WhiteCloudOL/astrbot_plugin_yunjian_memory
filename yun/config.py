@@ -68,7 +68,7 @@ PRESETS = {
         "extract_limit": 6,
         "batch_chars": 8000,
         "idle_seconds": 7200,
-        "max_tokens": 480,
+        "max_tokens": 1024,
         "retrieval_ms": 250,
     },
     "balanced": _BALANCED,
@@ -81,7 +81,7 @@ PRESETS = {
         "batch_chars": 4000,
         "batch_messages": 30,
         "extract_limit": 10,
-        "max_tokens": 2000,
+        "max_tokens": 4096,
         "retrieval_ms": 4000,
         "rerank": True,
         "deep_llm": True,
@@ -224,6 +224,10 @@ def validate(values: Mapping[str, Any], *, native: bool = False) -> dict[str, An
                 ):
                     raise ValueError(error)
                 value = list(dict.fromkeys(x.strip() for x in value))
+                if key == "trusted_plugins" and any(
+                    not re.fullmatch(r"[\w.-]{1,128}", item) for item in value
+                ):
+                    raise ValueError("请填写精确的插件注册名，不支持通配符")
                 if key == "capture_sessions" and any(
                     not re.fullmatch(
                         r"[^:\s]+:(?:GroupMessage|FriendMessage):[^\x00-\x1f]+", item
