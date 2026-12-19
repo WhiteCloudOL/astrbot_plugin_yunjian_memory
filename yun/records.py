@@ -244,9 +244,20 @@ def _candidates(
     audience: str,
     draft: Draft,
     key: str,
-) -> list[Row]:
+) -> Iterable[Row]:
     vals = (audience, who.owner, who.persona_id, who.group_id, who.source_session_id)
     guard = "persona_id=? AND group_id=? AND source_session_id=?"
+    if draft.plan_status:
+        # Both event summaries and structured plans can update a commitment.
+        # Do not truncate before detecting ambiguous parallel occurrences.
+        rows = conn.execute(
+            "SELECT m.*,t.precision AS target_time FROM memories m "
+            "LEFT JOIN memory_targets t ON t.memory_id=m.id "
+            f"WHERE audience=? AND owner_id=? AND {guard} AND plan_status<>'' AND {LIVE} "
+            "ORDER BY valid_from DESC,id DESC",
+            vals,
+        )
+        return (dict(row) for row in rows)
     rows = conn.execute(
         f"SELECT * FROM memories WHERE audience=? AND owner_id=? AND {guard} AND dedup_key=? AND {LIVE} "
         "ORDER BY valid_from DESC,id DESC LIMIT 4",
@@ -260,7 +271,7 @@ def _candidates(
             (*vals, draft.subject, draft.attribute),
         )
         prior.update({row["id"]: dict(row) for row in rows})
-    return list(prior.values())
+    return prior.values()
 
 
 @dataclass(slots=True)
@@ -446,6 +457,13 @@ def remember(
             raise ValueError("不能用旧消息修改新版本")
         obsolete.append(previous)
     else:
+        plan_support = (
+            "\n".join(r["text"] for r in refs if r["role"] == "user")
+            if draft.plan_status
+            and draft.model_reviewed
+            and any(r["text"] for r in refs)
+            else None
+        )
         for old in _candidates(conn, who, audience, draft, key):
             if (old["source"] == "window") != bool(draft.window_ids):
                 # A general synopsis cannot reinforce a verified statement,
@@ -453,7 +471,9 @@ def remember(
                 continue
             if (old["source"] == "image") != (source_kind == "image"):
                 continue
-            decision = decide(draft, old, zone=zone, candidate_key=key)
+            decision = decide(
+                draft, old, zone=zone, candidate_key=key, plan_support=plan_support
+            )
             if source_kind == "image" and decision != "duplicate":
                 continue
             if decision == "duplicate":
@@ -465,11 +485,19 @@ def remember(
                 if end is None or old["valid_from"] < end:
                     end = old["valid_from"]
                     family = old["family"]
-                related.append(old["id"])
-            elif decision == "related":
+            if decision in {"historic", "related"} and len(related) < 6:
                 related.append(old["id"])
     if historic or (end is not None and end <= now):
         duplicate = None
+        obsolete.clear()
+    if draft.plan_status and len(obsolete) > 1:
+        # The new statement is valid, but picking one of several occurrences
+        # would be guessing. Require fresh consent for the affected references.
+        conn.executemany(
+            "UPDATE memories SET revision=revision+1,updated_at=? WHERE id=?",
+            ((now, old["id"]) for old in obsolete),
+        )
+        related.extend(old["id"] for old in obsolete[: 6 - len(related)])
         obsolete.clear()
     if obsolete:
         family = duplicate["family"] if duplicate else obsolete[0]["family"]

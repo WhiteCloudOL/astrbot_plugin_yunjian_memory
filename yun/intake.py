@@ -5,7 +5,7 @@ import re
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -39,6 +39,8 @@ class Stamp:
     intake_epoch: int = -1
     clock_known: bool = False
     consent: str = ""
+    # Keep receipt ordering independent of the host's UTC timestamp precision.
+    observed_tick: float = field(default_factory=time.monotonic)
 
 
 def stamp(event: Any) -> Stamp:

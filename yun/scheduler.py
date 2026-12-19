@@ -273,41 +273,49 @@ class Scheduler:
                 self.activity.mark("revoked")
                 return
             counts = WriteCounts()
-            applied = await self.db.write(
+
+            def committed() -> None:
+                applied = counts.added + counts.revised + counts.merged
+                unverified = stats.invalid_sources + stats.omitted_parts
+                if unverified or stats.summary_rejected:
+                    self.activity.mark("unverified")
+                if stats.model_filtered:
+                    self.activity.mark("low_score")
+                if applied:
+                    self.notify("vector")
+                    self.activity.write(
+                        "instant" if kind == "instant" else "automatic", counts
+                    )
+                elif not (stats.model_filtered or unverified):
+                    self.activity.mark(
+                        "unselected"
+                        if stats.model_status == "ok" and not stats.model_facts
+                        else "filtered"
+                    )
+                self.activity.debug(
+                    "extract finished fragments=%d model_attempts=%d model_status=%s "
+                    "model_facts=%d model_filtered=%d invalid_sources=%d omitted_parts=%d "
+                    "summary_rejected=%s limited=%d proposed=%d applied=%d elapsed_ms=%.1f",
+                    len(job["messages"]),
+                    stats.attempts,
+                    stats.model_status,
+                    stats.model_facts,
+                    stats.model_filtered,
+                    stats.invalid_sources,
+                    stats.omitted_parts,
+                    stats.summary_rejected,
+                    stats.limited,
+                    len(proposals),
+                    applied,
+                    (time.perf_counter() - started) * 1000,
+                )
+
+            await self.db.write(
                 lambda c: queue.commit_batch(
                     c, job, proposals, self.config, counts=counts, stats=stats
                 ),
                 changed=bool(proposals),
-            )
-            if stats.invalid_sources or stats.summary_rejected:
-                self.activity.mark("unverified")
-            if stats.model_filtered:
-                self.activity.mark("low_score")
-            if applied:
-                self.notify("vector")
-                self.activity.write(
-                    "instant" if kind == "instant" else "automatic", counts
-                )
-            elif not (stats.model_filtered or stats.invalid_sources):
-                self.activity.mark(
-                    "unselected"
-                    if stats.model_status == "ok" and not stats.model_facts
-                    else "filtered"
-                )
-            self.activity.debug(
-                "extract finished fragments=%d model_attempts=%d model_status=%s "
-                "model_facts=%d model_filtered=%d invalid_sources=%d summary_rejected=%s limited=%d proposed=%d applied=%d elapsed_ms=%.1f",
-                len(job["messages"]),
-                stats.attempts,
-                stats.model_status,
-                stats.model_facts,
-                stats.model_filtered,
-                stats.invalid_sources,
-                stats.summary_rejected,
-                stats.limited,
-                len(proposals),
-                applied,
-                (time.perf_counter() - started) * 1000,
+                on_commit=committed,
             )
             return
         if kind == "backup":

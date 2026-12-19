@@ -101,6 +101,7 @@ export class Sandbox {
   rows = Array.from({ length: 36 }, (_, i) => sample(i))
   providers: Model[] = models
   user = person(0)
+  profiles?: ReturnType<typeof person>[]
   constructor(readonly page: Page) {}
 
   pauseResponses() {
@@ -337,13 +338,13 @@ export class Sandbox {
         }
       case 'import':
         return { count: request.body.items.length }
-      case 'people':
-        return {
-          items: this.rows.length
-            ? [this.user, ...Array.from({ length: 11 }, (_, i) => person(i + 1))]
-            : [],
-          total: this.rows.length ? 12 : 0,
-        }
+      case 'people': {
+        const rows =
+          this.profiles ??
+          (this.rows.length ? [this.user, ...Array.from({ length: 11 }, (_, i) => person(i + 1))] : [])
+        const { page = 1, size = 24 } = request.body
+        return { items: rows.slice((page - 1) * size, page * size), total: rows.length }
+      }
       case 'person':
         return {
           person: this.user,

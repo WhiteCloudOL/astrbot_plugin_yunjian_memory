@@ -44,7 +44,7 @@ async def test_exact_source_and_dynamic_lifecycle_precede_keyset_pagination(
 
     def setup(c):
         first = add(c, who, "计划给朋友制作相框")
-        second = add(c, who, "准备周末去爬山")
+        second = add(c, who, "准备周六去爬山")
         age = int(DEFAULTS.get("half_plan") or 30) * 4
         sleeping = add(c, who, "打算补习外语", age)
         add(c, other, "计划写一篇日记")
@@ -74,6 +74,16 @@ async def test_exact_source_and_dynamic_lifecycle_precede_keyset_pagination(
     )
     all_rows, _ = await read_page(service, access, here, "b", 5)
     assert [r.item["id"] for r in all_rows] == [sleeping, second, first]
+    weekend = await db.write(lambda c: add(c, who, "计划下周末上午十点去看展"))
+    [period], _ = await read_page(
+        service, access, Filters.parse(options | {"ids": [weekend]}), "weekend", 1
+    )
+    assert (
+        period.item["target_time"] is None
+        and period.item["time_precision"] == "unknown"
+    )
+    assert period.item["event_at"] == now + 86400
+    await db.write(lambda c: erase(c, [weekend]))
     for restriction in [
         {"kinds": ["profile"]},
         {"plan_status": ["completed", "cancelled"]},

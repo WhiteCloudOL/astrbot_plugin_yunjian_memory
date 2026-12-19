@@ -2,7 +2,7 @@ import { expect, test, type Frame } from '@playwright/test'
 import { resolve } from 'node:path'
 import { readFileSync, mkdirSync } from 'node:fs'
 import { Sandbox, navigate, pick } from './host'
-import { sample } from './examples'
+import { person, sample } from './examples'
 
 async function inspectAccessibility(frame: Frame, tag: string) {
   const failures = await frame.evaluate(async () => {
@@ -62,6 +62,38 @@ async function verifyLayout(frame: Frame, tag: string) {
   })
   expect.soft(problems, tag).toEqual([])
 }
+
+test('profile pagination fills the grid and keeps the current person across resizes', async ({ page }) => {
+  await page.setViewportSize({ width: 1792, height: 960 })
+  const host = new Sandbox(page)
+  host.profiles = Array.from({ length: 90 }, (_, i) => ({
+    ...person(i % 12),
+    name: '档案 ' + (i + 1),
+    user_id: String(10000 + i),
+  }))
+  const frame = await host.open()
+  await navigate(frame, '人物', '.profile')
+  const names = frame.locator('.profile .person-name strong')
+  const next = frame.getByRole('button', { name: '下一页' })
+  const seen: string[] = []
+  for (let page = 1; page <= 5; page++) {
+    await expect(names.first()).toHaveText('档案 ' + ((page - 1) * 20 + 1))
+    await expect(names).toHaveCount(page === 5 ? 10 : 20)
+    expect(
+      await names.evaluateAll((els) => new Set(els.map((el) => el.getBoundingClientRect().x)).size),
+    ).toBe(5)
+    seen.push(...(await names.allTextContents()))
+    if (page < 5) await next.click()
+  }
+  expect(seen).toEqual(host.profiles.map((p) => p.name))
+  await expect(next).toBeDisabled()
+  await page.setViewportSize({ width: 1120, height: 960 })
+  await expect(names).toHaveCount(18)
+  await expect(names.filter({ hasText: '档案 81' })).toBeVisible()
+  await page.setViewportSize({ width: 1792, height: 960 })
+  await expect(names.first()).toHaveText('档案 81')
+  expect(host.requests('people').map((r) => r.size)).toEqual([20, 20, 20, 20, 20, 18, 20])
+})
 
 for (const [width, height] of sizes) {
   test('responsive ' + width + ' × ' + height, async ({ page }) => {

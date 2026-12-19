@@ -94,6 +94,39 @@ class WindowModel:
             self.running -= 1
 
 
+async def test_doubtful_window_finishes_once_and_releases_staged_text(tmp_path):
+    class Uncertain(WindowModel):
+        async def text_chat(self, **kwargs):
+            self.calls.append(1)
+            scene = {"scene": "@{author}和@{friend}一起去海边潜水", "evidence": [1, 2]}
+            return SimpleNamespace(
+                role="assistant", completion_text=json.dumps({"events": [scene]})
+            )
+
+    model = Uncertain()
+    mem = model.instance(tmp_path, batch_messages=2)
+    await mem.open()
+    try:
+        friend = replace(ME, user_id="friend")
+        assert await mem.capture(await mem.access(ME), "one", "我帮你修好了打印机")
+        assert await mem.capture(await mem.access(friend), "two", "谢谢你帮我修打印机")
+        async with asyncio.timeout(6):
+            while True:
+                rows = await mem.db.read(jobs)
+                job = next((r for r in rows if r["kind"] == "extract"), None)
+                if job and job["state"] in {"done", "failed"}:
+                    break
+                await asyncio.sleep(0.01)
+        assert job["state"] == "done" and not job["error"]
+        assert job["invalid"] == job["attempts"] == len(model.calls) == 1
+        assert job["processed"] == 2 and job["added"] == job["filtered"] == 0
+        assert not await mem.db.read(
+            lambda c: c.execute("SELECT 1 FROM evidence WHERE text<>''").fetchone()
+        )
+    finally:
+        await mem.close()
+
+
 async def test_summary_counts_running_work_once_and_resumes_after_interruption(
     tmp_path,
 ):

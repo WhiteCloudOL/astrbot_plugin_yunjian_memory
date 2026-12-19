@@ -15,7 +15,7 @@ from ..topics import topic_links
 from .dates import local_time, resolve_timing, time_phrases
 from .local import manual
 from .quality import clean, collectible, direct_statement, explicit_body, speaker_label
-from .synopsis import ACTOR, UnboundCandidate, synopsis
+from .synopsis import ACTOR, DoubtfulScene, UnboundCandidate, synopsis
 from .types import KINDS, Draft, ExtractionStats, Message, OutputTruncated, Settings
 
 
@@ -422,8 +422,8 @@ def _ordinal(value: Any) -> Any:
     return value
 
 
-def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Draft:
-    """Map model labels to bounded data fields and authenticate an exact source span."""
+def _source_span(message: Message, item: dict) -> tuple[int, int]:
+    """Resolve the source range independently of descriptive field validation."""
     kind = item.get("kind")
     quote = item.get("quote")
     offset = 0
@@ -461,15 +461,21 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
             and isinstance(value, str)
             and value.strip()
             and message.text.count(value) == 1
-            and not re.search(
-                r"(?:改|换|变)(?:成|为|喝|吃|用|回)|不再|instead|switched",
-                message.text,
-                re.I,
-            )
         ):
-            for match in re.finditer(r"[^，,。！？!?；;\n]+", message.text):
+            for match in re.finditer(r"[^。！？!?；;\n]+", message.text):
                 if value in match[0]:
                     quote, offset = match[0], match.start()
+                    # Keep both halves of a correction together, without
+                    # extending it to other sentences in the same message.
+                    if not re.search(
+                        r"(?:改|换|变)(?:成|为|喝|吃|用|回)|不再|instead|switched",
+                        quote,
+                        re.I,
+                    ):
+                        for part in re.finditer(r"[^，,]+", quote):
+                            if value in part[0]:
+                                quote, offset = part[0], offset + part.start()
+                                break
                     break
     if "quote" in item and item["quote"] != quote:
         raise UnboundCandidate("Conflicting excerpt")
@@ -489,7 +495,6 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
         and source[start - 1] not in _BOUNDARY
         or end < len(source)
         and source[end] not in _BOUNDARY
-        or any(start < b and end > a for a, b in spans)
         or clean(text) != text
     ):
         raise UnboundCandidate("Unbound or overlapping source span")
@@ -507,10 +512,12 @@ def _proposal(message: Message, item: dict, spans: list[tuple[int, int]]) -> Dra
         if after and time_phrases(after) == (after,):
             end = len(source) - len(suffix) + len(after)
             text = source[start:end]
-    if any(start < b and end > a for a, b in spans):
-        raise UnboundCandidate("Overlapping temporal support")
-    spans.append((start, end))
+    return start, end
 
+
+def _proposal(message: Message, item: dict, text: str) -> Draft:
+    """Authenticate a single fact against its selected source range."""
+    kind = item["kind"]
     attribute = item.get("attribute", "")
     value = item.get("value", "")
     polarity = item.get("polarity", 1)
@@ -798,9 +805,12 @@ def _parse(
     limit = config.get("extract_limit", DEFAULTS["extract_limit"])
     stats.model_facts = len(facts)
     spans: dict[int, list[tuple[int, int]]] = {}
+    conflicts: set[tuple[int, int]] = set()
+    doubtful = 0
     invalid: set[int] = set()
     omitted_ids: set[int] = set()
     occupied = set(skip)
+    reserved: set[tuple[int, int]] = set()
     selected: list[tuple[int, int, int, Draft]] = []
     unlinked: list[tuple[int, dict]] = []
     missing: dict[int, list[tuple[int, dict]]] = {}
@@ -884,6 +894,9 @@ def _parse(
             if len(skip) == len(evidence):
                 raise ValueError("Window explicitly skipped")
             if any(ref in skip for ref in refs):
+                if len(facts) > 1:
+                    stats.summary_rejected = True
+                    continue
                 raise ValueError("Rejected source")
             unlinked.append((rank, item))
             continue
@@ -926,6 +939,9 @@ def _parse(
             item = item.copy()
             if "reply" in item:
                 if item.get("note") and item["note"] != item["reply"]:
+                    if len(facts) > 1:
+                        stats.summary_rejected = True
+                        continue
                     raise ValueError("Conflicting reply fields")
                 item["note"] = item.pop("reply")
             if item.get("about") == "assistant":
@@ -981,6 +997,7 @@ def _parse(
         if (
             set(item) - _FACT_FIELDS
             or not isinstance(kind, str)
+            or kind not in KINDS
             or kind in {"core", "summary"}
         ):
             if len(facts) > 1:
@@ -992,23 +1009,33 @@ def _parse(
             _score(item.get("importance"))
             stats.model_filtered += 1
             continue
-        used = spans.setdefault(n, [])
         try:
-            draft = _proposal(evidence[n], item, used)
+            a, b = _source_span(evidence[n], item)
         except _MissingExcerpt:
             missing.setdefault(n, []).append((rank, item))
             continue
         except UnboundCandidate:
             invalid.add(n)
             continue
-        except ValueError:
-            if len(facts) == 1:
-                raise
-            invalid.add(n)
+        try:
+            draft = _proposal(evidence[n], item, evidence[n].text[a:b])
+        except DoubtfulScene:
+            doubtful += 1
             continue
-        selected.append((rank, n, used[-1][0], draft))
+        except ValueError as exc:
+            if len(facts) == 1 and not isinstance(exc, UnboundCandidate):
+                raise
+            conflicts.add((n, a))
+            draft = None
+        used = spans.setdefault(n, [])
+        for start, end in used:
+            if a < end and b > start:
+                conflicts.update(((n, a), (n, start)))
+        used.append((a, b))
+        if draft is None or (n, a) in conflicts:
+            continue
+        selected.append((rank, n, a, draft))
         # A grouping may replace whole, non-structured observations only.
-        a, b = used[-1]
         if (
             draft.kind not in _EXPERIENCES
             or draft.attribute
@@ -1018,7 +1045,7 @@ def _parse(
             or a != 0
             or evidence[n].text[b:].strip("。；;！!. ")
         ):
-            occupied.add(n)
+            reserved.add((n, a))
 
     # A single missing quotation can be omitted. Conflicting selectors for
     # the same clause must not leave only the first half of a correction.
@@ -1027,7 +1054,16 @@ def _parse(
             invalid.add(n)
         else:
             unlinked.extend(unresolved)
-    selected = [s for s in selected if s[1] not in invalid]
+    selected = [
+        s for s in selected if s[1] not in invalid and (s[1], s[2]) not in conflicts
+    ]
+    occupied.update(n for _, n, a, _ in selected if (n, a) in reserved)
+    survivors = {s[1] for s in selected}
+    for n, _ in conflicts:
+        if n in survivors:
+            omitted_ids.add(evidence[n].id)
+        else:
+            invalid.add(n)
     # Whole-window accounts take precedence over their individual lines.
     for rank, item in sorted(
         groups,
@@ -1143,6 +1179,9 @@ def _parse(
                 event_date=when if not (attribute or value or status) else None,
                 progress=status,
             )
+        except DoubtfulScene:
+            doubtful += 1
+            continue
         except UnboundCandidate:
             stats.summary_rejected = True
             omitted_ids.update(m.id for m in parts)
@@ -1191,6 +1230,9 @@ def _parse(
     for rank, item in unlinked:
         try:
             note = _window_note(item, evidence, config)
+        except DoubtfulScene:
+            doubtful += 1
+            continue
         except UnboundCandidate:
             stats.summary_rejected = True
             continue
@@ -1206,9 +1248,9 @@ def _parse(
             seen.add(note.text)
     invalid_ids = {evidence[n].id for n in invalid}
     stats.invalid_sources = len(invalid_ids)
-    stats.omitted_parts = len(omitted_ids - invalid_ids)
-    if not selected and (invalid or stats.summary_rejected):
+    if not selected and not doubtful and (invalid or stats.summary_rejected):
         raise UnboundCandidate("No valid source remains")
+    stats.omitted_parts = doubtful + len(omitted_ids - invalid_ids)
     # Model priority decides overflow. Apply the survivors in chronological
     # order so a later revision is never overwritten by its predecessor.
     stats.limited = max(0, len(selected) - limit)

@@ -2,6 +2,7 @@
 
 import asyncio
 import sqlite3
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -95,6 +96,44 @@ async def test_rolled_back_record_cannot_emit_success(observed):
     assert not await memory.db.read(
         lambda c: c.execute("SELECT 1 FROM memories").fetchone()
     )
+
+
+async def test_cancelled_awaiter_still_reports_a_committed_write_once(
+    observed, monkeypatch
+):
+    memory, info, _, _ = observed
+    access = await memory.access(ORIGIN)
+    notify = []
+    monkeypatch.setattr(memory.scheduler, "notify", notify.append)
+    release = threading.Event()
+    busy = threading.Event()
+
+    def hold_writer(_):
+        busy.set()
+        assert release.wait(timeout=4)
+
+    blocker = asyncio.create_task(memory.db.write(hold_writer, changed=False))
+    try:
+        assert await asyncio.to_thread(busy.wait, 2)
+        task = asyncio.create_task(memory.note(access, "我喜欢喝乌龙茶", key="late"))
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not info
+    finally:
+        release.set()
+        await blocker
+    await memory.db.write(lambda c: None, changed=False)
+    assert (
+        await memory.db.read(
+            lambda c: c.execute("SELECT count(*) FROM memories").fetchone()[0]
+        )
+        == 1
+    )
+    assert info == ["YunJian write source=manual applied=1"]
+    assert await memory.note(access, "我喜欢喝乌龙茶", key="late")
+    assert len(info) == 1 and notify == ["vector"]
 
 
 async def test_detailed_counts_merge_and_silent_mode_keeps_writing(observed):

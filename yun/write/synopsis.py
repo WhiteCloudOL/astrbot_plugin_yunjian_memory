@@ -14,6 +14,10 @@ class UnboundCandidate(ValueError):
     """An individual source, attribution, or rendering failed authentication."""
 
 
+class DoubtfulScene(UnboundCandidate):
+    """A locally inconsistent description to omit without retrying the window."""
+
+
 # Function words can join source fragments. Names, quantities and content words
 # must come from the corresponding speaker's own selected evidence.
 _JOINERS = frozenset(
@@ -45,6 +49,16 @@ _CONFIRMED = re.compile(
     re.I,
 )
 ACTOR = re.compile(r"⟦\d{1,3}⟧")
+_HELPER = re.compile(
+    r"(?:^|[，,。！! ])我(?:刚刚?|已经|来|可以|能|会)?(?:帮(?:助)?|协助|替)你"
+)
+_RECIPIENT = re.compile(
+    r"(?:谢谢|多谢|感谢|麻烦|辛苦|能否|能不能|请)你(?:来)?(?:帮(?:助)?|协助|替)我"
+)
+_DIRECTION = re.compile(
+    rf"({ACTOR.pattern})(?:主动|曾经|已经|热心|耐心|答应)?(?:帮(?:助)?|协助|替)了?({ACTOR.pattern})"
+)
+_FILLER = _JOINERS.union("你您我他她它们都给帮好谢谢了就一起个着呀呢啦吧嘛啊去来")
 _SENDER = re.compile(
     r"[@＠]\s*[{｛]([^{}\n｛｝]{1,256})[}｝]"
     r"|[\[【](?:sender_id|uid|id)\s*[:：=]\s*([^\]】\n]{1,256})[\]】]"
@@ -66,6 +80,37 @@ _SEPARATORS = re.compile(r"[\W_]+", re.UNICODE)
 
 def _key(text: str) -> str:
     return _SEPARATORS.sub("", unicodedata.normalize("NFKC", text).casefold())
+
+
+def _check_scene(note: str, speakers: Sequence[Message]) -> None:
+    """Use only strong contradictions, never a minimum text similarity."""
+    actors = set(ACTOR.findall(note))
+    if not actors:
+        return
+    turns = [m for m in speakers if m.actor in actors]
+    if len(actors) == 2:
+        helpers = {m.actor for m in turns if _HELPER.search(m.text)}
+        recipients = {m.actor for m in turns if _RECIPIENT.search(m.text)}
+        if len(helpers) == len(recipients) == 1 and helpers.isdisjoint(recipients):
+            directions = _DIRECTION.findall(note)
+            for helper, recipient in directions:
+                if helper in recipients and recipient in helpers:
+                    raise DoubtfulScene("Contradictory participant roles")
+            # Two speakers independently support the same interaction. The
+            # description of the object can be entirely paraphrased.
+            if any(a in helpers and b in recipients for a, b in directions):
+                return
+    # Ignore names, dates and conversational filler. A single shared content
+    # character is enough, and very short exchanges may be wholly rephrased.
+    original = "\n".join(m.text for m in speakers)
+    prose = ACTOR.sub("", note)
+    for phrase in time_phrases(prose):
+        prose = prose.replace(phrase, "")
+    terms = set(_key(prose)) - _FILLER
+    if len(terms) >= 3 and len(original) >= 12:
+        source_terms = set(_key(original)) - _FILLER
+        if len(source_terms) >= 4 and terms.isdisjoint(source_terms):
+            raise DoubtfulScene("Unrelated event")
 
 
 def synopsis(
@@ -171,6 +216,8 @@ def synopsis(
         or any(s and s not in prose for s in required)
     ):
         raise UnboundCandidate("Missing named support or unsafe note")
+    if scene or not sources:
+        _check_scene(note, speakers)
     if not sources:
         # No quotation or personal field is authenticated by this path.
         return note

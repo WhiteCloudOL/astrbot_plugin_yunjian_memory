@@ -431,6 +431,23 @@ def fuse(
     return sorted(candidates, key=lambda c: (-c.score, -c.row["valid_from"], -c.doc))
 
 
+def _separate_plans(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Keep independent occurrences out of revision and redundancy checks."""
+    return bool(
+        left["plan_status"]
+        and right["plan_status"]
+        and (
+            left["source_session_id"] != right["source_session_id"]
+            or left["group_id"] != right["group_id"]
+            or (
+                left["event_at"] != left["valid_from"]
+                and right["event_at"] != right["valid_from"]
+                and left["event_at"] != right["event_at"]
+            )
+        )
+    )
+
+
 def conflicts(candidates: Sequence[Candidate]) -> set[int]:
     """Flag unresolved, incompatible current values for a single owner and slot."""
     slots: dict[tuple, Candidate] = {}
@@ -449,6 +466,8 @@ def conflicts(candidates: Sequence[Candidate]) -> set[int]:
             "" if unique else normalize(row["value"]),
         )
         old = slots.setdefault(key, item)
+        if _separate_plans(old.row, row):
+            continue
         if (
             (unique and normalize(old.row["value"]) != normalize(row["value"]))
             or old.row["polarity"] != row["polarity"]
@@ -680,6 +699,7 @@ def _filter_timeline(
                 if (
                     previous.row["plan_status"] == "pending"
                     and previous.row["valid_from"] < newest.row["valid_from"]
+                    and not _separate_plans(previous.row, newest.row)
                     and (
                         newest.row["plan_status"] in {"completed", "cancelled"}
                         or re.search(r"还没|尚未|未完成|还在|做到|进行中", newest.body)
@@ -783,6 +803,8 @@ def select(
                 changed = (c.row["state"] in _PAST) != (other.row["state"] in _PAST)
                 if same_family and changed and query.compare:
                     paired = True
+                    continue
+                if not same_family and _separate_plans(c.row, other.row):
                     continue
                 similarity = len(c.words & other.words) / max(
                     1, len(c.words | other.words)

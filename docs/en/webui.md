@@ -57,6 +57,8 @@ New records follow the [default retrieval scope](../images/scope.png). You may a
 
 ## People · 人物
 
+Profile cards fill complete rows except on the final page. Resizing the window or sidebar keeps the first profile from the previous layout on the current page
+
 Search by name, alias or user ID and filter by persona. A profile shows activity, linked entities and source records. Switch between the timeline, preferences, shared experiences and relationship or emotion entries. Profile tabs cover the most recent 160 records by event time. Use **全部** for the full list. Familiarity is an estimate. Follow relationship labels back to their source before treating them as verified.
 
 Use **编辑档案** to correct names and aliases. Set a matching cross-platform binding only after verifying that the private accounts belong to the same person. It may allow sharing within the same persona. To unlink, clear the binding and save. **清理此人物的记忆** includes private and group conversations for that identity and persona. Review the preview before confirming.

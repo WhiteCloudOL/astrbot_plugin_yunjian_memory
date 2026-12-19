@@ -440,11 +440,12 @@ class Dashboard:
                 return library.purge(conn, access, data)
             raise ValueError("未知管理操作")
 
-        result = await db.write(update)
-        mem.invalidate()
-        mem.scheduler.notify("vector")
-        mem.activity.write("dashboard", counts)
-        return result
+        def committed() -> None:
+            mem.invalidate()
+            mem.scheduler.notify("vector")
+            mem.activity.write("dashboard", counts)
+
+        return await db.write(update, on_commit=committed)
 
     async def _maintenance(self, data: f.Operation) -> Row:
         mem = self.memory

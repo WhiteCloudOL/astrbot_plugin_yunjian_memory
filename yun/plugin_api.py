@@ -13,7 +13,7 @@ from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Plain
 
 from . import PLUGIN
-from .access import Identity, digest
+from .access import Access, Identity, admitted, digest
 from .intake import CONFIRM, Arrival, Intake, require_host_access
 from .origin import HostTurn
 from .plugin_query import (
@@ -51,6 +51,8 @@ class _Binding:
     policy: Filters
     versions: dict[int, tuple[int, str]]
     until: float
+    guards: dict[int, Row]
+    linked: tuple[Identity, ...]
     invalid: list[int] = field(default_factory=list)
 
     def ref(self, ident: int) -> Row:
@@ -65,7 +67,7 @@ class _Challenge:
     start: float
     end: float
     message: str
-    created: float
+    issued_tick: float = field(default_factory=time.monotonic)
 
 
 @dataclass(slots=True)
@@ -97,8 +99,9 @@ class _Partner:
         for token, grant in list(self.grants.items()):
             if grant.until <= now:
                 del self.grants[token]
+        tick = time.monotonic()
         for code, challenge in list(self.challenges.items()):
-            if challenge.created + _CONFIRM_TTL <= now:
+            if challenge.issued_tick + _CONFIRM_TTL <= tick:
                 del self.challenges[code]
         for token, task in list(self.tasks.items()):
             if task.end <= now:
@@ -148,17 +151,38 @@ class PluginAPI:
     intake: Intake
     _partners: dict[str, _Partner]
 
-    def _revoke_private(self, owner: str) -> None:
-        # An opt-out followed by a resume between the two phases must still
-        # cancel the original consent, even if no poll ran in between.
+    def _revoke_access(self, config: Mapping[str, Any], paused: str = "") -> None:
+        # Invalidate at the policy transition. Restoring access before a
+        # consumer polls must not resurrect previously issued consent.
         for peer in self._partners.values():
-            for page in peer.grants.values():
-                if page.requester.owner == owner:
-                    page.invalid.extend(
-                        i for i in page.versions if i not in page.invalid
-                    )
+            peer.prune()
+            # An active task can outlive its original page and its receipt.
+            for page in (
+                *peer.grants.values(),
+                *(t.grant for t in peer.tasks.values()),
+            ):
+                access = Access(
+                    page.requester, config, target=page.source, linked=page.linked
+                )
+                for ident, row in page.guards.items():
+                    if ident in page.invalid:
+                        continue
+                    if (
+                        paused in (page.requester.owner, row["owner_id"])
+                        or not access.allows(row)
+                        or any(
+                            owner == paused
+                            or not admitted(config, user, row["group_id"])
+                            for owner, user in row["_members"]
+                        )
+                    ):
+                        page.invalid.append(ident)
+            for code, challenge in list(peer.challenges.items()):
+                grant = peer.grants.get(challenge.binding)
+                if grant is None or challenge.ident in grant.invalid:
+                    del peer.challenges[code]
             for handle, task in list(peer.tasks.items()):
-                if task.grant.requester.owner == owner:
+                if task.ident in task.grant.invalid:
                     del peer.tasks[handle]
 
     def _partner(self, caller: Any) -> _Partner:
@@ -376,6 +400,8 @@ class PluginAPI:
             ),
             {r.item["id"]: (r.item["revision"], r.signature) for r in rows},
             time.time() + _REF_TTL,
+            {r.item["id"]: r.guard for r in rows},
+            rows[0].linked,
         )
         if len(peer.grants) >= _MAX_BINDINGS:
             peer.grants.popitem(last=False)
@@ -663,7 +689,7 @@ class PluginAPI:
                     code = secrets.token_hex(5)
                     created = time.time()
                     peer.challenges[code] = _Challenge(
-                        page.token, ident, start, end, arrival.source.key, created
+                        page.token, ident, start, end, arrival.source.key
                     )
                     tz = (
                         calendar_zone(
@@ -698,9 +724,9 @@ class PluginAPI:
                     or (start, end) != (challenge.start, challenge.end)
                     or arrival.source.consent
                     != digest(id(event), arrival.umo, who.user_id, arrival.bot, text)
-                    or arrival.source.observed_at < challenge.created
+                    or arrival.source.observed_tick < challenge.issued_tick
                     or arrival.source.key == challenge.message
-                    or time.time() >= challenge.created + _CONFIRM_TTL
+                    or time.monotonic() >= challenge.issued_tick + _CONFIRM_TTL
                     or len(peer.tasks) >= _MAX_TASKS
                 ):
                     return unavailable
@@ -709,7 +735,10 @@ class PluginAPI:
                 del peer.challenges[receipt[1]]
                 handle = secrets.token_urlsafe(32)
                 ticket = replace(
-                    page, versions={ident: page.versions[ident]}, until=end
+                    page,
+                    versions={ident: page.versions[ident]},
+                    guards={ident: page.guards[ident]},
+                    until=end,
                 )
                 peer.tasks[handle] = _Task(
                     ticket, ident, start, end, adapter, consent_turn

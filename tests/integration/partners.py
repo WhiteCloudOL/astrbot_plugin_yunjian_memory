@@ -1,7 +1,9 @@
 """Real peer identity, private consent and delivery-time authorization checks."""
 
 import asyncio
+import json
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 
@@ -10,6 +12,16 @@ async def check_partners(
 ):
     """Exercise the Python contract with a registered peer and real host events."""
     from astrbot.core.platform.platform_metadata import PlatformMetadata
+    from data.plugins.astrbot_plugin_yunjian_memory.yun.intake import (
+        resolve as identify,
+    )
+    from data.plugins.astrbot_plugin_yunjian_memory.yun.records import (
+        remember,
+    )
+    from data.plugins.astrbot_plugin_yunjian_memory.yun.records import (
+        source as store,
+    )
+    from data.plugins.astrbot_plugin_yunjian_memory.yun.write import extract
 
     context = instance.memory.context
     for invalid in [peer_name, SimpleNamespace(name=peer_name), instance]:
@@ -111,6 +123,10 @@ async def check_partners(
             # A synthesized event without a live host receipt is insufficient.
             assert await instance.bind_followup(reply, **params) == unavailable
             await dispatch(reply)
+            # Host wall-clock timestamps may round down across the challenge.
+            # The new, observed event still follows issuance in process time.
+            receipt = reply.get_extra("yunjian.source")
+            receipt.observed_at = int(receipt.observed_at)
             assert (
                 await instance.bind_followup(
                     reply,
@@ -138,6 +154,73 @@ async def check_partners(
         assert sum(r["send"] for r in sends) == 1
         assert all(r["audience"] == initial.unified_msg_origin for r in sends)
         assert await resolve(ticket) == unavailable
+        # A later, independently summarized event must revoke the original
+        # reference and consent even after generation has succeeded.
+        who = await identify(instance.memory, initial)
+
+        async def change_plan(body, status):
+            mem = instance.memory
+            at = when - (90 if status == "pending" else 60)
+            msg = await mem.db.write(
+                lambda c: store(
+                    c,
+                    who,
+                    "plan-" + status,
+                    body,
+                    at,
+                    zone="Asia/Shanghai",
+                    processed=True,
+                )
+            )
+
+            async def decide(_):
+                return json.dumps(
+                    {
+                        "events": [
+                            {
+                                "scene": "@{speaker}" + body[1:],
+                                "time": "明天下午三点",
+                                "plan_status": status,
+                                "evidence": [1],
+                            }
+                        ]
+                    }
+                )
+
+            [draft] = await extract([replace(msg, identity=who)], mem.config, decide)
+            return await mem.db.write(lambda c: remember(c, who, draft, mem.config))
+
+        plan = await change_plan("我计划明天下午三点交插画作业", "pending")
+        result = await instance.query_memories(
+            initial,
+            caller=caller,
+            source=source,
+            purpose="followup",
+            filters={"ids": [plan]},
+        )
+        prior = params["refs"]
+        params["refs"] = [result["items"][0]["ref"]]
+        scheduled = await confirm()
+        assert (await resolve(scheduled))["status"] == "ok"
+        final = await change_plan("我已取消明天下午三点交插画作业的计划", "cancelled")
+        assert await resolve(scheduled, "send") == unavailable
+        assert not (
+            await instance.resolve_refs(
+                initial, caller=caller, purpose="followup", refs=params["refs"]
+            )
+        )["items"]
+        assert not (
+            await instance.query_memories(
+                initial,
+                caller=caller,
+                source=source,
+                filters={"ids": [plan, final], "plan_status": "pending"},
+            )
+        )["items"]
+        params["refs"] = prior
+        await post("batch", {"action": "delete", "confirm": True, "ids": [plan, final]})
+        initial = incoming("请继续核对跟进")
+        await dispatch(initial)
         cancelled = await confirm()
         assert (await resolve(cancelled))["status"] == "ok"
         await instance.cancel_followup(cancelled, caller=caller)
@@ -164,6 +247,23 @@ async def check_partners(
             )
             params["refs"] = [result["items"][0]["ref"]]
             return event, result
+
+        initial, page = await fresh()
+        revoked = await confirm()
+        assert (await resolve(revoked))["status"] == "ok"
+        await set_policy(deny_users=["another-user"])
+        assert (await resolve(revoked))["status"] == "ok"
+        await set_policy(deny_users=["speaker"])
+        await set_policy(deny_users=[])
+        assert await resolve(revoked, "send") == unavailable
+        assert not (
+            await instance.resolve_refs(
+                incoming("查看"), caller=caller, refs=params["refs"], purpose="followup"
+            )
+        )["items"]
+        assert (
+            await instance.poll_invalidations(caller=caller, binding=page["binding"])
+        )["items"] == params["refs"]
 
         initial, page = await fresh()
         edited = await confirm()

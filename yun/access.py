@@ -218,6 +218,7 @@ class Access:
         self.zone = zone
         self._epoch, self._current = epoch, current
         self._config = config
+        self.linked_accounts = tuple(linked) if self._target else ()
         self._enabled = not paused and (admin or identity.permitted(config))
         self._isolated = identity.source_session_id in config["isolated_sessions"]
         self._mode = "session" if self._isolated else config["default_scope"]

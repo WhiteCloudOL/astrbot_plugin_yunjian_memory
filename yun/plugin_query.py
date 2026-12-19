@@ -8,8 +8,9 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .access import IDENTITY, Access, digest, participant_sql
+from .access import IDENTITY, Access, Identity, digest, participant_sql
 from .records import PLAN_STATES, Row
+from .write.dates import weekend_only
 from .write.lifecycle import lifecycle
 from .write.types import KINDS
 
@@ -118,6 +119,8 @@ class Result:
     item: Row
     signature: str
     owner: str
+    guard: Row
+    linked: tuple[Identity, ...]
 
 
 async def read_page(
@@ -213,12 +216,13 @@ async def read_page(
                 )
             ]
             members = [
-                r[0]
+                (r[0], r[1])
                 for r in conn.execute(
-                    "SELECT owner_id FROM event_participants WHERE memory_id=? ORDER BY owner_id",
+                    "SELECT owner_id,user_id FROM event_participants WHERE memory_id=? ORDER BY owner_id",
                     (mid,),
                 )
             ]
+            row["_members"] = members
             row["_signature"] = digest(
                 *(
                     row[f]
@@ -258,6 +262,10 @@ async def read_page(
                     "SELECT precision,zone FROM memory_targets WHERE memory_id=?",
                     (mid,),
                 ).fetchone()
+                # A stored representative Saturday is useful for searching,
+                # but by itself cannot establish a follow-up deadline.
+                if time_info and weekend_only(row["text"]):
+                    time_info = None
                 row["time_precision"] = time_info[0] if time_info else "unknown"
                 row["target_time"] = (
                     {
@@ -306,6 +314,20 @@ async def read_page(
             },
             row["_signature"],
             row["owner_id"],
+            {
+                k: row[k]
+                for k in (
+                    *IDENTITY,
+                    "owner_id",
+                    "scope",
+                    "visibility",
+                    "audience",
+                    "source",
+                    "_participant",
+                    "_members",
+                )
+            },
+            access.linked_accounts,
         )
         for row in rows[:limit]
     ]

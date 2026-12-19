@@ -2,7 +2,7 @@
 import Choice from '../components/Choice.vue'
 import { isQQ, qqName } from '../qq'
 import QQBadge from '../components/QQBadge.vue'
-import { computed, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   BookOpen,
   Check,
@@ -42,9 +42,29 @@ import TrendChart from '../components/TrendChart.vue'
 const q = ref('')
 const persona = ref('')
 const filters = shallowRef({ q: '', persona_id: '' })
+const profiles = ref<HTMLElement>()
 const page = ref(1)
-const size = 18
-const list = useLoad(() => post('people', { ...filters.value, page: page.value, size }))
+const size = ref(0)
+const list = useLoad(() => post('people', { ...filters.value, page: page.value, size: size.value }), false)
+let first = 0
+let observer: ResizeObserver | undefined
+onMounted(() => {
+  const grid = profiles.value!
+  function fitPage() {
+    if (!grid.clientWidth) return
+    // Read the actual auto-fill tracks, including those in the AstrBot iframe.
+    const columns = getComputedStyle(grid).gridTemplateColumns.split(' ').length
+    const next = Math.ceil(18 / columns) * columns
+    if (next === size.value) return
+    size.value = next
+    page.value = Math.floor(first / next) + 1
+    void list.run(true)
+  }
+  fitPage()
+  observer = new ResizeObserver(fitPage)
+  observer.observe(grid)
+})
+onUnmounted(() => observer?.disconnect())
 const identity = shallowRef<Identity | null>(null)
 const profile = useLoad(() => post('person', { identity: identity.value! }), false)
 const edit = ref(false)
@@ -69,6 +89,7 @@ const memories = computed(() => {
 })
 function search(n = 1) {
   if (n === 1) filters.value = { q: q.value, persona_id: persona.value }
+  first = (n - 1) * size.value
   page.value = n
   void list.run()
 }
@@ -162,18 +183,18 @@ watch(changed, async () => {
       <Choice v-model="persona" free aria-label="按人格筛选" :options="personaOptions()" />
       <button type="submit" class="btn primary" :disabled="list.busy">查找</button>
     </form>
-    <State v-if="!list.value" :busy="list.busy" :error="list.error" @retry="list.run()" />
-    <State
-      v-else-if="!list.value.items.length"
-      class="panel"
-      title="暂无匹配的人物"
-      hint="人物档案随记忆形成。创建记忆时请填入稳定的平台身份，避免把同名用户合为一人"
-    >
-      <template #icon><Contact /></template
-      ><button type="button" class="btn" @click="createMemory()"><Plus />新建记忆</button>
-    </State>
-    <template v-else>
-      <section class="grid profiles" aria-label="人物档案">
+    <section ref="profiles" class="grid profiles" aria-label="人物档案">
+      <State v-if="!list.value" :busy="list.busy" :error="list.error" @retry="list.run()" />
+      <State
+        v-else-if="!list.value.items.length"
+        class="panel"
+        title="暂无匹配的人物"
+        hint="人物档案随记忆形成。创建记忆时请填入稳定的平台身份，避免把同名用户合为一人"
+      >
+        <template #icon><Contact /></template
+        ><button type="button" class="btn" @click="createMemory()"><Plus />新建记忆</button>
+      </State>
+      <template v-else>
         <button
           v-for="(p, i) in list.value.items"
           :key="JSON.stringify(identityOf(p))"
@@ -212,9 +233,16 @@ watch(changed, async () => {
             ><time class="hint">{{ stamp(p.last_at, 'short') }}</time></span
           >
         </button>
-      </section>
-      <PageNav :page="page" :size="size" :total="list.value.total" :busy="list.busy" @change="search" />
-    </template>
+      </template>
+    </section>
+    <PageNav
+      v-if="list.value?.items.length"
+      :page="page"
+      :size="size"
+      :total="list.value.total"
+      :busy="list.busy"
+      @change="search"
+    />
     <DialogFrame
       v-if="identity"
       side
@@ -373,6 +401,9 @@ watch(changed, async () => {
 }
 .profiles {
   grid-template-columns: repeat(auto-fill, minmax(min(294px, 100%), 1fr));
+}
+.profiles > .empty {
+  grid-column: 1 / -1;
 }
 .profile {
   text-align: left;

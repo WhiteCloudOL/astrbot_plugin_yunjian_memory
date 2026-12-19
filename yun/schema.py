@@ -208,6 +208,11 @@ def install_windows(conn: sqlite3.Connection) -> None:
         "memory_id INTEGER PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,"
         "precision TEXT NOT NULL CHECK(precision IN ('day','minute')),zone TEXT NOT NULL)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS plan_origin ON memories("
+        "audience,owner_id,persona_id,group_id,source_session_id,valid_from DESC,id DESC) "
+        "WHERE plan_status<>'' AND state NOT IN ('superseded','expired','deleted')"
+    )
 
 
 def create(conn: sqlite3.Connection) -> None:

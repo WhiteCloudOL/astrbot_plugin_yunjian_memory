@@ -20,6 +20,7 @@ _WEEK = re.compile(
     r"(上上|上|这|本|下下|下)(?:个)?(?:星期|周|礼拜)([一二三四五六日天末1-7]?)"
 )
 _WEEKDAY = re.compile(r"(?:星期|周|礼拜)([一二三四五六日天末1-7])")
+_WEEKEND = re.compile(r"(?:星期|周|礼拜)末")
 _MONTH_END = r"(?:(?:的)?最后一天|底|末)"
 _MONTH = re.compile(
     rf"(上上|上|这|本|下下|下)个?月(?:\s*({_NUMBER})[日号]|({_MONTH_END}))?"
@@ -160,6 +161,14 @@ def canonical_date(text: str, day: date) -> str:
     return text[: match.start()] + day.isoformat() + text[match.end() :]
 
 
+def weekend_only(text: str) -> bool:
+    """Return whether the calendar names a weekend with no specific day."""
+    if not _WEEKEND.search(text):
+        return False
+    rest = _WEEKEND.sub("", text)
+    return not any(pattern.search(rest) for pattern in (_DATE, _WEEKDAY, _DAY, _OFFSET))
+
+
 def resolve_timing(
     text: str, sources: Sequence[Message], *, when: str = "", pending: bool = False
 ) -> tuple[str, float, tuple[str, str] | None]:
@@ -195,6 +204,7 @@ def resolve_timing(
                 pending
                 and focus in text
                 and "每" not in focus
+                and not _WEEKEND.search(focus)
                 and len({s.zone for s in matches}) == 1
                 and calendar_zone(matches[0].zone)
                 and all(moment != s.at for s in matches)

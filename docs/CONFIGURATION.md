@@ -142,6 +142,7 @@ YunJian recall source=chat hits=1 injected_est_tokens=85
 ```
 
 - `instant` 是即时 LLM，`automatic` 是窗口提取，`manual` 是明确记住或人工修订，`dashboard` 是管理页保存、合并或导入。`applied` 包含新增、修订和去重合并。仅入队、无合适事实、事务回滚均不记成功写入
+- 写入日志由 SQLite 成功提交触发。聊天请求先超时时，已排队的事务仍可能完成。完成后会通过 AstrBot 记录一次写入并通知向量索引。同一条消息重投不会重复记录成功
 - `hits` 是最终入选数。只有聊天自动召回（`chat`）显示 `injected_est_tokens`，按实际追加到请求的临时文本保守估算。命令（`command`）与工具（`tool`）单独标记。降级显示 `degraded=true`。召回实验室不产生日常召回日志。
 - `scope=group` 表示按群聊筛选。未命中时可按 `reason` [排查原因](TROUBLESHOOTING.md#召回为零)，日志不包含群号、群名或查询内容
 

@@ -150,7 +150,13 @@ class Database:
             future.exception()
 
     async def _run(
-        self, pool: ThreadPoolExecutor, fn: Op[T], *, read: bool, changed: bool
+        self,
+        pool: ThreadPoolExecutor,
+        fn: Op[T],
+        *,
+        read: bool,
+        changed: bool,
+        on_commit: Callable[[], None] | None = None,
     ) -> T:
         await self._limit.acquire()
         try:
@@ -162,6 +168,14 @@ class Database:
                 )
                 self._pending.add(future)
                 future.add_done_callback(self._finish)
+                if on_commit is not None:
+                    # The waiter can time out while the serialized transaction
+                    # is queued. Its completion still belongs to the host loop.
+                    def committed(done: asyncio.Future[T]) -> None:
+                        if not done.cancelled() and done.exception() is None:
+                            on_commit()
+
+                    future.add_done_callback(committed)
         except BaseException:
             self._limit.release()
             raise
@@ -171,9 +185,26 @@ class Database:
         """Execute a bounded read in a consistent snapshot."""
         return await self._run(self._readers, fn, read=True, changed=False)
 
-    async def write(self, fn: Op[T], *, changed: bool = True) -> T:
-        """Commit a short synchronous mutation, invalidating content caches by default."""
-        return await self._run(self._writer, fn, read=False, changed=changed)
+    async def write(
+        self,
+        fn: Op[T],
+        *,
+        changed: bool = True,
+        on_commit: Callable[[], None] | None = None,
+    ) -> T:
+        """Commit a short synchronous mutation on the serialized writer.
+
+        Args:
+            fn: Transaction body on the writer thread.
+            changed: Invalidate content caches after a successful commit.
+            on_commit: Synchronous host-loop notification, including late commits.
+
+        Returns:
+            The materialized result of the transaction.
+        """
+        return await self._run(
+            self._writer, fn, read=False, changed=changed, on_commit=on_commit
+        )
 
     async def snapshot(self, fn: Op[T]) -> T:
         """Perform long read-only work without occupying a foreground reader."""

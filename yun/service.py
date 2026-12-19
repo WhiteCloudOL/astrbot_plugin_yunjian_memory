@@ -47,7 +47,7 @@ class Memory:
         self.qq = QQDirectory(context)
         self.epoch = 0
         self.integration_generation = 0
-        self.on_pause: Callable[[str], None] | None = None
+        self.on_restrict: Callable[[Mapping[str, Any], str], None] | None = None
         self.intake_epoch = 0
         self.ready = False
         self._lock = asyncio.Lock()
@@ -247,6 +247,24 @@ class Memory:
             try:
                 if not await self.native.save_config_async(nested(updated)):
                     raise ValueError("配置已被其他操作更新，请刷新")
+                if self.on_restrict and any(
+                    old[key] != updated[key]
+                    for key in (
+                        "deny_users",
+                        "allow_users",
+                        "deny_groups",
+                        "allow_groups",
+                        "isolated_sessions",
+                        "default_scope",
+                        "group_recall",
+                        "group_to_private",
+                        "private_to_group",
+                        "cross_groups",
+                        "shared_bots",
+                        "custom_rules",
+                    )
+                ):
+                    self.on_restrict(updated, "")
                 if in_place:
                     if any(old[key] != updated[key] for key in retrieval):
                         self.invalidate(cancel_intake=False)
@@ -362,10 +380,12 @@ class Memory:
             else:
                 conn.execute("DELETE FROM pauses WHERE owner_id=?", (who.owner,))
 
-        await self.db.write(apply)
-        if paused and self.on_pause:
-            self.on_pause(who.owner)
-        self.invalidate()
+        def committed() -> None:
+            if paused and self.on_restrict:
+                self.on_restrict(self.config, who.owner)
+            self.invalidate()
+
+        await self.db.write(apply, on_commit=committed)
 
     async def capture(
         self,
@@ -542,14 +562,12 @@ class Memory:
                 counts=counts,
             )
 
-        result = await self.db.write(add)
-        if not (counts.added or counts.revised or counts.merged):
-            return result
-        # A note changes the database version, not the access policy. Revoking
-        # all grants here would discard unrelated arrivals queued behind it.
-        self.scheduler.notify("vector")
-        self.activity.write("manual", counts)
-        return result
+        def committed() -> None:
+            if counts.added or counts.revised or counts.merged:
+                self.scheduler.notify("vector")
+                self.activity.write("manual", counts)
+
+        return await self.db.write(add, on_commit=committed)
 
     async def recall(
         self,

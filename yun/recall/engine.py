@@ -13,12 +13,12 @@ from typing import TYPE_CHECKING, Any
 from ..access import Access, Identity, digest
 from ..config import DEFAULTS, recall_timeout
 from ..prompts import context_header, verification_prompt
-from ..write import clean
+from ..write import clean, lifecycle
 from ..write.dates import local_time
 from .cache import Cache
 from .groups import group_query
 from .query import _CALENDAR, Query, analyze, date_followup
-from .retrieve import Hit, Paths, hydrate, primary, secondary
+from .retrieve import Hit, Paths, Records, hydrate, primary, secondary
 from .selection import Candidate, conflicts, fuse, select
 from .text import count_tokens, truncate_tokens
 from .vectors import Models, VectorIndex
@@ -26,6 +26,8 @@ from .vectors import Models, VectorIndex
 if TYPE_CHECKING:
     from ..db import Database
     from ..ledger import Ledger
+
+type _Selection = tuple[dict[str, Any], list[Candidate], Records]
 
 
 def _remaining(deadline: float) -> float:
@@ -538,9 +540,9 @@ class RecallEngine:
             errors.append("权限已变化，本轮未注入")
             return
 
-        # No await between the final authorization barrier and handing off the trace.
         final_version = self.db.version
         reference = now if fixed_clock else time.time()
+        header = context_header(self.config, compact=q.intent == "简短交流")
 
         def finish(
             conn: sqlite3.Connection,
@@ -548,7 +550,7 @@ class RecallEngine:
             proposed: list[Candidate],
             scores: dict[int, float],
             reviewed: set[int] | None,
-        ) -> dict[str, Any]:
+        ) -> _Selection:
             previous = {c.doc: (c.row["uid"], c.row["revision"]) for c in proposed}
             rows = hydrate(conn, q, access, reference, self.config, paths)
             rows = {
@@ -562,7 +564,7 @@ class RecallEngine:
                 ranked_rows,
                 now=reference,
                 reviewed=reviewed,
-                header=context_header(self.config, compact=q.intent == "简短交流"),
+                header=header,
             )
             trace = {
                 name: [
@@ -577,37 +579,71 @@ class RecallEngine:
                 ]
                 for name, hits in paths.items()
             }
-            return {
-                "paths": {name: hits for name, hits in trace.items() if hits},
-                "candidates": [c.explain() for c in ranked_rows],
-                "selected": [{**c.explain(), "rendered": c.rendered} for c in selected],
-                "text": context,
-                "tokens": count_tokens(context),
-            }
+            return (
+                {
+                    "paths": {name: hits for name, hits in trace.items() if hits},
+                    "candidates": [c.explain() for c in ranked_rows],
+                    "text": context,
+                },
+                selected,
+                rows,
+            )
 
-        def authorize(conn: sqlite3.Connection) -> dict[str, Any]:
+        def authorize(conn: sqlite3.Connection) -> _Selection:
             if interactive and result.get("online_timeout") and reviewed is None:
                 return finish(conn, local_paths, local_candidates, {}, None)
-            final = finish(conn, paths, candidates, scores, reviewed)
-            if mode == "dense" and paths.get("语义") and not final["selected"]:
-                fallback = finish(conn, local_paths, local_candidates, {}, None)
+            final, chosen, rows = finish(conn, paths, candidates, scores, reviewed)
+            if mode == "dense" and paths.get("语义") and not chosen:
+                fallback, chosen, local_rows = finish(
+                    conn, local_paths, local_candidates, {}, None
+                )
                 fallback["paths"]["语义"] = final["paths"].get("语义", [])
                 fallback["local_fallback"] = True
-                return fallback
-            return final
+                return fallback, chosen, rows | local_rows
+            return final, chosen, rows
 
-        final = await self.db.read(authorize)
+        final, chosen, rows = await self.db.read(authorize)
         if final.pop("local_fallback", False):
             errors.append("语义候选未通过最终筛选，已复核本地候选")
         if (
             self.ledger
-            and final["selected"]
-            and not await self.ledger.verify(
-                memories=tuple(r["id"] for r in final["selected"])
-            )
+            and chosen
+            and not await self.ledger.verify(memories=tuple(c.doc for c in chosen))
         ):
             errors.append("来源轮次已变化，本轮未注入")
             return
+        # The wall clock can cross a validity boundary without any revision
+        # change. Never promote another row after the final source check.
+        if not fixed_clock:
+            finished = time.time()
+            hidden: set[int] = set()
+            states = {}
+            for doc, row in rows.items():
+                state = states[doc] = lifecycle(row, finished, self.config)
+                if (
+                    row["valid_from"] > finished
+                    or (state == "expired" and not q.historical)
+                    or (state == "archived" and not q.archive)
+                ):
+                    hidden.add(doc)
+            if hidden:
+                final["candidates"] = [
+                    r for r in final["candidates"] if r["id"] not in hidden
+                ]
+                final["paths"] = {
+                    name: visible
+                    for name, hits in final["paths"].items()
+                    if (visible := [hit for hit in hits if hit["id"] not in hidden])
+                }
+            if any(c.doc in hidden or states[c.doc] != c.row["state"] for c in chosen):
+                kept = [c for c in chosen if c.doc not in hidden]
+                for c in kept:
+                    c.row["state"] = states[c.doc]
+                    c.reason = c.rendered = ""
+                chosen, final["text"] = select(q, kept, now=finished, header=header)
+        final["selected"] = [{**c.explain(), "rendered": c.rendered} for c in chosen]
+        final["tokens"] = count_tokens(final["text"])
+        stamp("联合选择")
         if (
             not access.valid
             or epoch != self._local.epoch
@@ -615,7 +651,6 @@ class RecallEngine:
         ):
             errors.append("记录或权限刚刚变化，本轮未注入")
             return
-        stamp("联合选择")
         result.update(final)
         if not final["selected"]:
             result["miss_reason"] = (

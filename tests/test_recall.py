@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+import time
 from dataclasses import replace
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -190,6 +192,7 @@ async def test_current_history_comparison_followup_and_read_only_lab(db):
 @pytest.mark.parametrize(
     ("phrase", "first", "last"),
     [
+        ("上周末", "2026-12-12", "2026-12-14"),
         ("去年十一月", "2025-11-01", "2025-12-01"),
         ("上周五", "2026-12-11", "2026-12-12"),
         ("十一月最后一天", "2026-11-30", "2026-12-01"),
@@ -355,6 +358,48 @@ async def test_literal_names_disambiguate_and_closed_plans_stay_closed(db):
     ]
     plans = await engine.search(OWN, "我还有什么计划没完成？", now=NOW)
     assert "南山" in plans["text"] and "北桥" not in plans["text"]
+
+
+async def test_expiry_during_final_source_verification_rebuilds_only_visible_rows(
+    db, monkeypatch
+):
+    first, second = await db.write(
+        lambda c: (
+            save(
+                c, "a", "我喜欢喝奶茶", kind="preference", pinned=True, valid_to=NOW + 1
+            ),
+            save(c, "b", "我喜欢喝柠檬水", kind="preference", pinned=True),
+        )
+    )
+    clock = NOW
+    monkeypatch.setattr(
+        "yun.recall.engine.time",
+        SimpleNamespace(time=lambda: clock, perf_counter=time.perf_counter),
+    )
+
+    async def verify(*, memories):
+        nonlocal clock
+        assert set(memories) == {first, second}
+        await asyncio.sleep(0)
+        clock = NOW + 1
+        return True
+
+    engine = RecallEngine(db, Review(), DEFAULTS, SimpleNamespace(verify=verify))
+    question = "我喜欢喝什么？"
+    current = await engine.search(OWN, question, mode="keyword", explicit=True)
+    assert [s["id"] for s in current["selected"]] == [second]
+    assert "奶茶" not in json.dumps(current, ensure_ascii=False)
+    assert (
+        "柠檬水" in current["text"]
+        and count_tokens(current["text"]) == current["tokens"]
+    )
+    frozen = await engine.search(OWN, question, mode="keyword", now=NOW, explicit=True)
+    assert {s["id"] for s in frozen["selected"]} == {first, second}
+    clock = NOW
+    history = await engine.search(
+        OWN, "以前我喜欢喝什么？", mode="keyword", explicit=True
+    )
+    assert "已失效" in history["text"] and "奶茶" in history["text"]
 
 
 async def test_rerank_rechecks_permission_between_model_and_delivery(db):

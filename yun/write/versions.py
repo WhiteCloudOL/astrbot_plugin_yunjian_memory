@@ -7,7 +7,7 @@ import unicodedata
 from collections.abc import Mapping
 from typing import Any
 
-from .dates import canonical_date, local_time
+from .dates import canonical_date, local_time, time_phrases
 from .types import Draft
 
 _END = re.compile(r"[，,。！!.、\s]+$")
@@ -27,11 +27,102 @@ _UNIQUE = {
     "profile.city",
     "profile.job",
 }
+_RESCHEDULE = re.compile(
+    r"(?:改期|改约|改到|改成|改为|改在|延到|延至|推迟|提前到|调整到|调整为|挪到|换到|"
+    r"\breschedul(?:e|ed|ing)\b|\bmov(?:e|ed) to\b)",
+    re.I,
+)
+_PLAN_PREFIX = re.compile(
+    r"^(?:已经|已|决定|原定|原本|打算|计划|准备|安排|约好|预计|取消了?|完成了?|"
+    r"将于|将要|将|要|在|于|把|了|的|[，,：:\s]){1,10}"
+)
+_PLAN_SUFFIX = re.compile(
+    r"(?:的(?:计划|安排|约定)|已取消|已完成|尚未确认完成|[，,\s])+$"
+)
+_CANCEL = re.compile(
+    r"取消|撤销|作废|放弃|不去|没去|不打算|不再|不做|不交|cancel(?:led|ed)?\b", re.I
+)
+_FINISH = re.compile(
+    r"已|完成|搞定|办妥|交了|交完|做完|写完|结束|done\b|finished\b|completed\b", re.I
+)
 
 
 def _normalize(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text).casefold().strip()
     return _SPACE.sub(" ", _END.sub("", normalized))
+
+
+def _action(text: str, name: str, value: str) -> str:
+    """Compare the action, never the generated speaker name or a calendar label."""
+    if value and value != text[:128]:
+        text = value
+    else:
+        if name:
+            text = text.removeprefix(name)
+        text = re.sub(r"^(?:对方|用户（[^）]+）|我(?!们))", "", text)
+    for phrase in time_phrases(text):
+        text = text.replace(phrase, "")
+    text = _PLAN_PREFIX.sub("", _RESCHEDULE.sub("", text))
+    return _normalize(_PLAN_SUFFIX.sub("", text))
+
+
+def _plan_decision(
+    draft: Draft, old: Mapping[str, Any], delayed: bool, zone: str, support: str | None
+) -> str:
+    """Compare two authenticated single-speaker plans inside one origin."""
+    previous = old.get("plan_status")
+    if not previous or {draft.subject, old.get("subject")} - {"self", "interaction"}:
+        return "independent"
+    action = _action(draft.text, draft.subject_name, draft.value)
+    if not action or action != _action(
+        str(old.get("text", "")), old.get("subject_name", ""), old.get("value", "")
+    ):
+        return (
+            "related"
+            if draft.attribute and draft.attribute == old.get("attribute")
+            else "independent"
+        )
+    latest, prior = (
+        (previous, draft.plan_status) if delayed else (draft.plan_status, previous)
+    )
+    newest = old["text"] if delayed else support if support is not None else draft.text
+    same_day = same_time = True
+    if draft.event_at is not None and old.get("event_at") is not None:
+        current = local_time(draft.event_at, zone)
+        earlier = local_time(old["event_at"], zone)
+        same_day = current.date() == earlier.date()
+        same_time = int(draft.event_at // 60) == int(old["event_at"] // 60)
+    if latest == prior:
+        if same_time or (
+            same_day
+            and not draft.target_time
+            and not old.get("target_time")
+            and draft.event_at == draft.valid_from
+            and old.get("event_at") == old.get("valid_from")
+        ):
+            return "duplicate"
+        if latest != "pending" or not _RESCHEDULE.search(newest):
+            return "related"
+    elif prior != "pending" or latest not in {"completed", "cancelled"}:
+        return "related"
+    else:
+        # A cancellation may specify a particular occurrence. A statement
+        # without a target can close only a unique matching plan.
+        at, said = (
+            (old.get("event_at"), old.get("valid_from"))
+            if delayed
+            else (draft.event_at, draft.valid_from)
+        )
+        if at is not None and at != said:
+            stamp = local_time(at, zone)
+            if not same_day or ((stamp.hour or stamp.minute) and not same_time):
+                return "related"
+        marker = _CANCEL if latest == "cancelled" else _FINISH
+        if not marker.search(newest) or re.search(
+            r"(?:没(?:有)?|尚未|还没|未|不会|不打算)(?:取消|完成|撤销)", newest
+        ):
+            return "related"
+    return "historic" if delayed else "supersede"
 
 
 def dedup_key(draft: Draft, *, zone: str = "") -> str:
@@ -93,6 +184,7 @@ def decide(
     *,
     zone: str = "",
     candidate_key: str = "",
+    plan_support: str | None = None,
 ) -> str:
     """Classify a pair without granting authority to vector proximity.
 
@@ -102,6 +194,7 @@ def decide(
         similarity: Optional compatible-model cosine used to suggest a link.
         zone: Calendar used to compare pending plans.
         candidate_key: Digest already computed by the writer or read from storage.
+        plan_support: Current speaker's source for checking a proposed plan change.
 
     Returns:
         duplicate for consolidation, supersede for a new effective version,
@@ -110,7 +203,7 @@ def decide(
     """
     if old.get("state") in {"deleted", "expired", "superseded"}:
         return "independent"
-    if draft.subject != old.get("subject", "self"):
+    if draft.subject != old.get("subject", "self") and not draft.plan_status:
         return "independent"
     start = draft.valid_from if draft.valid_from is not None else draft.event_at
     old_start = old.get("valid_from")
@@ -123,6 +216,8 @@ def decide(
         and old["valid_to"] <= start
     ):
         return "independent"
+    if draft.plan_status:
+        return _plan_decision(draft, old, delayed, zone, plan_support)
     if old.get("dedup_key") and old["dedup_key"] == (
         candidate_key or dedup_key(draft, zone=zone)
     ):
@@ -136,24 +231,7 @@ def decide(
     newest = str(old.get("text", "")) if delayed else draft.text
     earlier = current if delayed else previous
     if draft.attribute and draft.attribute == old.get("attribute"):
-        if draft.plan_status:
-            if not same_value:
-                return "related"
-            if draft.plan_status == old.get("plan_status"):
-                if draft.event_at is not None and old.get("event_at") is not None:
-                    if (
-                        local_time(draft.event_at, zone).date()
-                        != local_time(old["event_at"], zone).date()
-                    ):
-                        return "related"
-                return "duplicate"
-            latest_plan = old.get("plan_status") if delayed else draft.plan_status
-            prior_plan = draft.plan_status if delayed else old.get("plan_status")
-            if latest_plan == "unknown" or (
-                latest_plan == "pending" and prior_plan in {"completed", "cancelled"}
-            ):
-                return "related"
-        elif draft.attribute in _UNIQUE or draft.attribute.startswith(
+        if draft.attribute in _UNIQUE or draft.attribute.startswith(
             ("preference.", "relation.", "fact.current.")
         ):
             if same_value and not opposed:

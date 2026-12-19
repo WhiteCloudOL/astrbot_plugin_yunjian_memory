@@ -16,8 +16,8 @@ from yun.admin.stats import diagnostics
 from yun.config import DEFAULTS
 from yun.ledger import revoke
 from yun.recall import RecallEngine
-from yun.records import checked
-from yun.write import Message, extract
+from yun.records import WriteCounts, checked
+from yun.write import ExtractionStats, Message, extract
 from yun.write.extract import ReviewUnavailable
 
 ASK = Identity(
@@ -303,6 +303,53 @@ async def test_scene_can_paraphrase_short_turns_without_copying_any_bigram():
     scene.update(group_id=ASK.group_id, evidence=[], time=None)
     [item] = await extract(messages, CFG, decide)
     assert item.window_ids == (1, 2) and not item.evidence_ids
+
+
+async def test_dubious_scene_is_filtered_locally_without_retrying_the_window(db):
+    def claim(c):
+        for i, (speaker, body) in enumerate(
+            (
+                (ASK, "我帮你修好了打印机"),
+                (HELP, "谢谢你帮我修打印机"),
+                (OTHER, "我最近在学习摄影"),
+            )
+        ):
+            assert queue.capture(c, speaker, str(i), body, AT + i, CFG)
+        assert queue.schedule(c, ASK.window, AT + 4, CFG, force=True)
+        return queue.claim(c, extraction=True, now=AT + 5, config=CFG)
+
+    job = await db.write(claim)
+    scenes = []
+
+    async def model(_):
+        return json.dumps({"events": scenes})
+
+    suspicious = [
+        {"scene": "@{u-2}帮@{u-1}修好了打印机", "evidence": [1, 2]},
+        {"scene": "@{u-1}和@{u-2}一起去海边潜水", "evidence": [1, 2]},
+    ]
+    for dubious in suspicious:
+        scenes[:] = [dubious]
+        stats = ExtractionStats()
+        assert await extract(job["messages"], CFG, model, stats=stats) == []
+        assert stats.attempts == stats.omitted_parts == 1 and stats.model_status == "ok"
+        assert not stats.model_filtered
+
+    scenes[:] = [
+        *suspicious,
+        {"scene": "@{u-1}协助@{u-2}排除了设备故障", "evidence": [1, 2]},
+        {"scene": "@{u-3}开始学摄影", "evidence": [3]},
+    ]
+    stats = ExtractionStats()
+    drafts = await extract(job["messages"], CFG, model, stats=stats)
+    assert stats.attempts == 1 and stats.omitted_parts == 2
+    assert len(drafts) == 2 and "协助" in drafts[0].text and "摄影" in drafts[1].text
+    assert (
+        await db.write(
+            lambda c: queue.commit_batch(c, job, drafts, CFG, stats=stats, now=AT + 6)
+        )
+        == 2
+    )
 
 
 async def test_malformed_optional_facts_cannot_discard_an_independent_scene():
@@ -648,6 +695,36 @@ async def test_distinct_facts_on_one_source_keep_habit_separate_from_exception(d
     await db.read(verify)
 
 
+async def test_bad_field_cannot_discard_disjoint_clauses_in_either_order():
+    msg = Message(1, "我平时不喝咖啡。我现在住在杭州", AT, identity=ASK)
+    habit = {
+        "evidence": 1,
+        "kind": "preference",
+        "note": "对方平时不喝咖啡",
+        "attribute": "preference.drink",
+        "value": "咖啡",
+        "polarity": -1,
+    }
+    bad = {
+        "evidence": 1,
+        "kind": "profile",
+        "note": "对方现在住在杭州",
+        "attribute": "profile.location",
+        "value": "杭州",
+    }
+    answers = []
+
+    async def model(_):
+        return json.dumps({"facts": answers})
+
+    for proposals in ([habit, bad], [bad, habit], [bad, habit, bad]):
+        answers[:] = proposals
+        stats = ExtractionStats()
+        [result] = await extract([msg], CFG, model, stats=stats)
+        assert result.value == "咖啡" and result.polarity == -1
+        assert stats.omitted_parts == 1 and not stats.invalid_sources
+
+
 async def test_a_pending_scene_is_searchable_but_not_a_completed_task(db):
     def start(c):
         assert queue.capture(
@@ -689,6 +766,141 @@ async def test_a_pending_scene_is_searchable_but_not_a_completed_task(db):
         Access(ASK, CFG), "我有哪些待办", now=AT + 3, explicit=True
     )
     assert "报告" in result["text"] and "尚未确认完成" in result["text"]
+
+
+async def _commit_plan(
+    db, index, body, when, status="pending", *, scene=False, who=ASK
+):
+    at = AT + index
+    config = {**CFG, "batch_messages": 1}
+
+    def claim(c):
+        assert queue.capture(
+            c, who, str(index), "我" + body, at, config, zone="Asia/Shanghai"
+        )
+        return queue.claim(c, extraction=True, now=at + 1, config=config)
+
+    async def model(_):
+        item = {"evidence": [1], "time": when, "plan_status": status}
+        if scene:
+            item["scene"] = "@{" + who.user_id + "}" + body
+            return json.dumps({"events": [item]})
+        item.update(kind="plan", note=body, value="交报告")
+        return json.dumps({"facts": [item]})
+
+    job = await db.write(claim)
+    drafts = await extract(job["messages"], config, model)
+    counts = WriteCounts()
+    assert (
+        await db.write(
+            lambda c: queue.commit_batch(
+                c, job, drafts, config, counts=counts, now=at + 2
+            )
+        )
+        == 1
+    )
+    return counts
+
+
+async def test_cancelled_event_closes_only_the_matching_speakers_plan(db):
+    when = "明天下午三点"
+    for i, who in enumerate((ASK, HELP)):
+        await _commit_plan(db, i, f"计划{when}交报告", when, scene=True, who=who)
+    counts = await _commit_plan(
+        db, 3, f"已取消{when}交报告的计划", when, "cancelled", scene=True
+    )
+    assert counts.revised == 1
+    rows = await db.read(
+        lambda c: [dict(r) for r in c.execute("SELECT * FROM memories ORDER BY id")]
+    )
+    first, other, last = rows
+    assert first["state"] == "superseded" and first["revision"] == 2
+    assert other["state"] == "active" and other["revision"] == 1
+    assert last["supersedes"] == first["id"] and last["plan_status"] == "cancelled"
+
+
+@pytest.mark.parametrize("scene", [True, False])
+async def test_same_day_reschedule_distinguishes_parallel_occurrences(db, scene):
+    early, late = "明天下午三点", "明天下午五点"
+    await _commit_plan(db, 1, f"计划{early}交报告", early)
+    changed = await _commit_plan(db, 2, f"改为{late}交报告", late)
+    assert changed.revised == 1 and not changed.merged
+    again = await _commit_plan(db, 3, f"计划{late}交报告", late)
+    assert again.merged == 1
+    extra = await _commit_plan(db, 4, f"计划{early}交报告", early)
+    assert extra.added == 1
+    live = await db.read(
+        lambda c: [
+            tuple(r)
+            for r in c.execute(
+                "SELECT event_at,precision FROM memories m JOIN memory_targets t "
+                "ON t.memory_id=m.id WHERE state='active' ORDER BY m.id"
+            )
+        ]
+    )
+    assert [
+        (datetime.fromtimestamp(at, ZoneInfo("Asia/Shanghai")).hour, p)
+        for at, p in live
+    ] == [(17, "minute"), (15, "minute")]
+    await _commit_plan(
+        db, 5, f"取消了{early}交报告的计划", early, "cancelled", scene=scene
+    )
+    assert await db.read(
+        lambda c: [
+            r[0]
+            for r in c.execute(
+                "SELECT event_at FROM memories WHERE state='active' AND plan_status='pending'"
+            )
+        ]
+    ) == [live[0][0]]
+    engine = RecallEngine(db, SimpleNamespace(fingerprint=lambda: ""), CFG)
+    for question in ("我的交报告安排都有哪些", "我的交报告计划现在怎么样了"):
+        result = await engine.search(Access(ASK, CFG), question, now=AT + 10)
+        assert "下午五点" in result["text"]
+
+
+async def test_ambiguous_plan_change_invalidates_refs_without_guessing(db):
+    for i, when in enumerate(("明天下午三点", "明天下午五点")):
+        await _commit_plan(db, i, f"计划{when}交报告", when)
+    await _commit_plan(db, 3, "取消了交报告的计划", "", "cancelled", scene=True)
+    assert await db.read(
+        lambda c: [
+            tuple(row)
+            for row in c.execute(
+                "SELECT revision,state FROM memories WHERE plan_status='pending'"
+            )
+        ]
+    ) == [(2, "active"), (2, "active")]
+
+
+async def test_weekend_plan_is_searchable_without_a_confirmed_saturday_deadline():
+    zone = ZoneInfo("Asia/Shanghai")
+    at = datetime(2026, 12, 19, 10, tzinfo=zone).timestamp()
+    for when in ("下周末", "下星期末下午三点", "下礼拜末", "下周日"):
+        msg = Message(10, f"我计划{when}爬山", at, identity=ASK, zone=zone.key)
+
+        async def model(_, when=when):
+            return json.dumps(
+                {
+                    "events": [
+                        {
+                            "evidence": [1],
+                            "time": when,
+                            "plan_status": "pending",
+                            "scene": "@{u-1}计划" + when + "爬山",
+                        }
+                    ]
+                }
+            )
+
+        [draft] = await extract([msg], CFG, model)
+        if when == "下周日":
+            assert draft.target_time == ("day", zone.key)
+            assert draft.event_at == datetime(2026, 12, 27, tzinfo=zone).timestamp()
+        else:
+            assert draft.target_time is None
+            assert when in draft.text
+            assert datetime.fromtimestamp(draft.event_at, zone).day == 26
 
 
 async def test_reported_subject_is_a_label_never_an_account_or_preference(db):

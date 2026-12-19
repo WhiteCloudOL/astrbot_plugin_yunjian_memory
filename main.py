@@ -69,7 +69,7 @@ class YunJianMemory(Star, PluginAPI):
         self.dashboard = Dashboard(self.memory)
         self.intake = Intake(self.memory)
         self._partners = {}
-        self.memory.on_pause = self._revoke_private
+        self.memory.on_restrict = self._revoke_access
 
     async def initialize(self) -> None:
         """Initialize storage before publishing any endpoint."""
@@ -88,7 +88,7 @@ class YunJianMemory(Star, PluginAPI):
         if PassiveFilter.active is self.intake:
             PassiveFilter.active = None
         self._partners.clear()
-        self.memory.on_pause = None
+        self.memory.on_restrict = None
         await self.intake.stop()
         self.dashboard.unregister()
         await self.memory.close()
