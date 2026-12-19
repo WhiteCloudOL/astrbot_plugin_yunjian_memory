@@ -3,9 +3,10 @@
 import re
 import unicodedata
 from collections.abc import Sequence
+from itertools import pairwise
 from typing import Any
 
-from .dates import source_time, time_phrases
+from .dates import source_time, time_phrases, time_spans
 from .quality import clean, collectible
 from .types import Message
 
@@ -245,17 +246,24 @@ def synopsis(
         raise UnboundCandidate("Missing named support or unsafe note")
     if scene or (not sources and ACTOR.search(note)):
         _check_scene(note, speakers)
-    if not sources:
-        # No quotation or personal field is authenticated by this path.
-        return note
-    when = tuple(dict.fromkeys(t for s in sources for t in time_phrases(s)))
-    for phrase in time_phrases(prose):
-        if phrase in original or phrase in "".join(when):
+    # A window-level note can still be checked against the selected input
+    # window without treating every participant as the subject of the event.
+    support = sources or [m.text for m in speakers]
+    when = tuple(dict.fromkeys(t for s in support for t in time_phrases(s)))
+    # Replace ranges from the end so a shorter alias cannot rewrite another
+    # date or time in the same note. A substring alone is not evidence.
+    for start, end in reversed(time_spans(note)):
+        phrase = note[start:end].strip()
+        if phrase in when or any(a + b == phrase for a, b in pairwise(when)):
             continue
         equivalent = source_time(phrase, speakers, pending=progress == "pending")
-        if equivalent == phrase or equivalent not in original:
+        if not equivalent or equivalent not in when:
             raise UnboundCandidate("Unverified calendar phrase", "time")
-        note = note.replace(phrase, equivalent)
+        note = note[:start] + note[start:end].replace(phrase, equivalent) + note[end:]
+    if not sources:
+        if len(note) > limit:
+            raise UnboundCandidate("Restored note exceeds the size limit", "format")
+        return note
     prose = ACTOR.sub(" ", note)
     # Account identifiers cannot supply evidence for a quantity or version.
     key = _key(prose)

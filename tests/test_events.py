@@ -357,6 +357,122 @@ async def test_grounded_paraphrases_survive_equivalent_formats_without_new_numbe
         event["scene"] = original
 
 
+async def test_calendar_aliases_use_the_whole_expression_and_keep_the_original_anchor():
+    at = datetime.fromisoformat("2026-12-18T18:00:00+08:00").timestamp()
+    cases = [
+        ("明天晚上", "明晚", "2026-12-19晚上"),
+        ("昨晚", "昨天晚上", "2026-12-17晚上"),
+        ("明晚八点半", "2026年12月19日20:30", "2026-12-19晚上八点半"),
+        ("十分钟后", "10分钟后", "十分钟后"),
+        ("半小时内", "30分钟内", "半小时内"),
+        ("一个半小时后", "90分钟后", "一个半小时后"),
+        ("明天晚上八点半", "明晚", "2026-12-19晚上八点半"),
+        ("上周六下午三点", "上星期六15:00", "2026-12-12下午三点"),
+    ]
+    rows = [
+        Message(i, f"我{source}去参加排练", at, identity=ASK, zone="Asia/Shanghai")
+        for i, (source, _, _) in enumerate(cases, 1)
+    ]
+
+    async def model(_):
+        return json.dumps(
+            {
+                "events": [
+                    {"evidence": [i], "scene": f"@{{u-1}}{when}参加排练", "time": when}
+                    for i, (_, when, _) in enumerate(cases, 1)
+                ]
+            }
+        )
+
+    stats = ExtractionStats()
+    drafts = await extract(rows, CFG, model, stats=stats)
+    assert stats.reasons == {}
+    assert len(drafts) == len(rows)
+    for draft, (_, _, expected) in zip(drafts, cases, strict=True):
+        assert expected in draft.text
+        assert draft.target_time is None
+    assert (
+        drafts[2].event_at
+        == datetime.fromisoformat("2026-12-19T20:30:00+08:00").timestamp()
+    )
+    assert (
+        drafts[-1].event_at
+        == datetime.fromisoformat("2026-12-12T15:00:00+08:00").timestamp()
+    )
+
+
+async def test_time_substrings_do_not_change_a_day_clock_recurrence_or_duration():
+    at = datetime.fromisoformat("2026-12-18T18:00:00+08:00").timestamp()
+    cases = [
+        ("大后天", "后天"),
+        ("十三点", "三点"),
+        ("十一点", "一点"),
+        ("每周五", "周五"),
+        ("三十分钟后", "十分钟后"),
+        ("半小时后", "30分钟内"),
+        ("一个半小时后", "30分钟后"),
+        ("明晚八点半", "明晚八点"),
+        ("大后天", "大后天"),
+    ]
+    rows = [
+        Message(i, f"我{source}去排练", at, identity=ASK, zone="Asia/Shanghai")
+        for i, (source, _) in enumerate(cases, 1)
+    ]
+
+    async def model(_):
+        return json.dumps(
+            {
+                "events": [
+                    {"evidence": [i], "scene": f"@{{u-1}}{when}去排练"}
+                    for i, (_, when) in enumerate(cases, 1)
+                ]
+            }
+        )
+
+    stats = ExtractionStats()
+    drafts = await extract(rows, CFG, model, stats=stats)
+    assert stats.reasons == {"time": len(cases) - 1}
+    [draft] = drafts
+    assert draft.evidence_ids == (len(cases),) and "2026-12-21" in draft.text
+    assert (
+        draft.event_at
+        == datetime.fromisoformat("2026-12-21T00:00:00+08:00").timestamp()
+    )
+
+
+async def test_event_time_hint_does_not_override_a_verified_window_or_create_a_deadline():
+    at = datetime.fromisoformat("2026-12-18T18:00:00+08:00").timestamp()
+    rows = [
+        Message(1, "我明天晚上八点去排练", at, identity=ASK, zone="Asia/Shanghai"),
+        Message(2, "我刚才拿到了演出服", at + 2, identity=HELP, zone="Asia/Shanghai"),
+    ]
+
+    async def model(_):
+        return json.dumps(
+            {
+                "events": [
+                    {
+                        "evidence": [1],
+                        "time": "昨晚",
+                        "scene": "@{u-1}明晚20:00参加排练",
+                    },
+                    {"evidence": [2], "time": ["明天"], "scene": "@{u-2}拿到了演出服"},
+                    {"evidence": [], "scene": "后天参加排练"},
+                ]
+            }
+        )
+
+    stats = ExtractionStats()
+    rehearsal, costume = await extract(rows, CFG, model, stats=stats)
+    assert (
+        rehearsal.event_at
+        == datetime.fromisoformat("2026-12-19T20:00:00+08:00").timestamp()
+    )
+    assert costume.event_at == at + 2
+    assert not rehearsal.target_time and not costume.target_time
+    assert stats.reasons == {"time": 1}
+
+
 async def test_optional_model_tags_cannot_discard_grounded_plans_or_claim_personal_slots():
     rows = [
         Message(1, "我周二要带猫去医院复查", AT, identity=ASK),

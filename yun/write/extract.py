@@ -12,7 +12,7 @@ from ..access import digest
 from ..config import DEFAULTS
 from ..prompts import extraction_prompt
 from ..topics import topic_links
-from .dates import local_time, resolve_timing, source_time, time_phrases
+from .dates import contains_time, local_time, resolve_timing, source_time, time_phrases
 from .local import manual
 from .quality import clean, collectible, direct_statement, explicit_body, speaker_label
 from .synopsis import ACTOR, DoubtfulScene, UnboundCandidate, synopsis
@@ -549,6 +549,9 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
     status = item.get("plan_status", "")
     historical = item.get("historical", False)
     when = item.get("time", "")
+    verified_time = (
+        isinstance(when, str) and len(when) <= 40 and contains_time(text, when)
+    )
     if (
         type(polarity) is not int
         or polarity not in (-1, 1)
@@ -558,13 +561,11 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
         or not isinstance(value, str)
         or len(value) > 128
         or value not in text
-        or not isinstance(when, str)
-        or len(when) > 40
-        or when not in text
+        or not verified_time
     ):
         raise UnboundCandidate(
             "Unverified fact fields",
-            "time" if not isinstance(when, str) or when not in text else "content",
+            "time" if not verified_time else "content",
         )
     about = item.get("about", "self")
     if about not in ("self", "third_party", "interaction"):
@@ -786,9 +787,9 @@ def _window_note(item: dict, evidence: dict[int, Message], config: Settings) -> 
     if when and (
         not isinstance(when, str)
         or len(when) > 48
-        or not any(when in m.text for m in evidence.values() if m.id in messages)
+        or not any(contains_time(m.text, when) for m in messages.values())
     ):
-        raise UnboundCandidate("Unsupported time qualifier")
+        raise UnboundCandidate("Unsupported time qualifier", "time")
     if when and when not in text and not time_phrases(text):
         text = f"{when}，{text}"
     if clean(text) != text:
@@ -963,21 +964,25 @@ def _parse(
             item.pop("weekday", None)
             # The delivery timestamp is already authoritative. It is not a
             # literal event-time phrase which has to occur in the message.
-            if (
-                (when := item.get("time"))
-                and isinstance(when, str)
-                and not any(when in m.text for m in bound)
-            ):
+            hint_only = (scene or kind == "summary") and not item.get("plan_status")
+            when = item.get("time")
+            if isinstance(when, str):
                 equivalent = source_time(
                     when.strip(), bound, pending=item.get("plan_status") == "pending"
                 )
-                if any(equivalent in m.text for m in bound):
+                if equivalent:
                     item["time"] = equivalent
                 elif re.fullmatch(
                     r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?(?:[T ]\d{1,2}:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?|\d{1,2}:\d\d(?::\d\d)?",
                     when.strip(),
-                ) or (scene and not time_phrases(when)):
+                ) or (
+                    hint_only and not any(contains_time(m.text, when) for m in bound)
+                ):
+                    # An event's optional hint cannot date it by itself.
+                    # Validate every time actually asserted in the note below.
                     item.pop("time")
+            elif hint_only:
+                item.pop("time", None)
         if scene and (
             kind not in {"episode", "summary"}
             or set(item)
@@ -1224,7 +1229,7 @@ def _parse(
         if (
             not isinstance(when, str)
             or len(when) > 48
-            or not any(when in m.text for m in parts)
+            or not any(contains_time(m.text, when) for m in parts)
         ):
             stats.reject(rank, "time")
             continue

@@ -4,6 +4,7 @@ import calendar
 import re
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -14,7 +15,7 @@ _NUMBER = r"[零〇一二两三四五六七八九十\d]{1,3}"
 _DATE = re.compile(
     # A dot is a date delimiter only with a year, e.g. 2026.08.13 vs Python 3.12.
     rf"(?<!\d)(?:(?P<year>19\d{{2}}|20\d{{2}})\s*[-年/.]\s*)?"
-    rf"(?P<month>{_NUMBER})\s*(?:月|[-/]|(?(year)\.|(?!)))\s*(?P<day>{_NUMBER})\s*[日号]?(?!\d)"
+    rf"(?P<month>{_NUMBER})\s*(?:月|[-/]|(?(year)\.|(?!)))\s*(?P<day>{_NUMBER})(?!\d)(?:\s*[日号])?"
 )
 _WEEK = re.compile(
     r"(上上|上|这|本|下下|下)(?:个)?(?:星期|周|礼拜)([一二三四五六日天末1-7]?)"
@@ -29,7 +30,9 @@ _YEAR_MONTH = re.compile(
     rf"(?:(19\d{{2}}|20\d{{2}})年|(前年|去年|今年|明年|后年))?({_NUMBER})月({_MONTH_END})?"
 )
 _YEAR = re.compile(r"(?<!\d)(19\d{2}|20\d{2})年|前年|去年|今年|明年|后年")
-_OFFSET = re.compile(rf"(?<!\d)(\d{{1,5}}|{_NUMBER})(?:个)?(天|日|周|月|年)(前|后)")
+_OFFSET = re.compile(
+    rf"(?<!\d)(\d{{1,5}}|{_NUMBER})(?:个)?(天|日|周|月|年)[以之]?(前|后)"
+)
 _DAY_OFFSETS = {
     "大前天": -3,
     "前天": -2,
@@ -49,6 +52,7 @@ _DAY_OFFSETS = {
     "昨晨": -1,
     "明日": 1,
     "明晚": 1,
+    "大后天": 3,
     "后天": 2,
     "yesterday": -1,
     "last night": -1,
@@ -56,31 +60,68 @@ _DAY_OFFSETS = {
     "today": 0,
     "tomorrow": 1,
 }
-_DAY = re.compile("|".join(_DAY_OFFSETS), re.I)
+DAY_PATTERN = "|".join(sorted(_DAY_OFFSETS, key=len, reverse=True))
+_DAY = re.compile(DAY_PATTERN, re.I)
 _SHIFT = {"上上": -2, "上": -1, "这": 0, "本": 0, "下": 1, "下下": 2}
 _YEAR_SHIFT = {"前年": -2, "去年": -1, "今年": 0, "明年": 1, "后年": 2}
 _RELATIVE_DAY = re.compile(
-    r"(?<![每逢个])(?:(?:上上|上|本|这|下下|下)(?:个)?)?(?:星期|周|礼拜)[一二三四五六日天1-7](?![0-9])"
-    r"|大前天|前天|昨天|昨日|昨晚|昨夜|昨早|今天|今日|今早|今晚|今晨|明天|明日|明早|明晚|明晨|后天"
+    r"(?<![每逢个])(?:(?:上上|上|本|这|下下|下)(?:个)?)?(?:星期|周|礼拜)(?:[一二三四五六日天]|[1-7](?!\d))"
+    rf"|(?=[\u3400-\u9fff])(?:{DAY_PATTERN})"
 )
 _DAY_PART = {"早": "早上", "晨": "早晨", "晚": "晚上", "夜": "夜里"}
+_PERIOD_NAME = r"凌晨|早上|早晨|上午|中午|下午|傍晚|(?<![今昨明])晚上|夜里"
 _TIME = re.compile(
-    rf"(?P<part>凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|今晚|明晚|昨晚|昨夜|今早|明早|昨早)?\s{{0,5}}"
-    rf"(?<!\d)(?P<hour>{_NUMBER})\s{{0,3}}"
-    rf"(?:[点时](?:\s{{0,3}}(?:(?P<quarter>半|一刻|三刻)|(?P<minute>{_NUMBER})分?))?"
+    rf"(?P<part>{_PERIOD_NAME}|今晚|明晚|昨晚|昨夜|今早|明早|昨早|(?<=[天日])[早晚])?\s{{0,5}}"
+    # In 周三十点 or 星期六15:00 the first numeral is the weekday.
+    rf"(?<!\d)(?<!周)(?<!星期)(?<!礼拜)(?P<hour>{_NUMBER})\s{{0,3}}"
+    rf"(?:[点时](?:\s{{0,3}}(?:(?P<quarter>半|一刻|三刻)|(?P<minute>{_NUMBER})分?|钟|整))?"
     r"|[:：](?P<digital>[0-5]\d)(?!\d))"
 )
 
 
+_DURATION = re.compile(
+    rf"(?<![\d.])(?:(?P<count>\d{{1,3}}\.\d{{1,3}}|{_NUMBER})\s{{0,3}}"
+    r"(?P<unit>个?半小时|个?小时半?|分钟|个月|个?星期|个?周|天|年)|半个?小时)"
+    r"(?:[以之]?(?P<direction>后|前|内))?"
+)
 _PERIOD = re.compile(
-    rf"(?:每(?:隔|个)?(?:周|天|月|年|晚|日|星期|礼拜)|{_NUMBER}(?:个)?(?:小时|分钟|个月|星期|天|周|年)(?:后|前|内)?)"
+    r"每(?:隔|个)?(?:周|天|月|年|晚|日|星期|礼拜)"
     r"|前几天|这几天|过几天|上个月|下个月|去年底|明年初"
-    r"|凌晨|早上|早晨|上午|中午|下午|傍晚|(?<![今昨明])晚上|周末"
+    rf"|{_PERIOD_NAME}|周末"
 )
 
 
-def time_phrases(text: str) -> tuple[str, ...]:
-    """Keep calendar terms verbatim, joining overlapping day, clock and recurrence spans."""
+def _is_clock(match: re.Match[str]) -> bool:
+    if match["part"] or match[0].strip() != "一点":
+        return True
+    # 一点 can also mean "a little". Require clock context for this one
+    # reading, e.g. a preceding day, or a direct scheduling expression.
+    text = match.string
+    prefix = text[max(0, match.start() - 12) : match.start()].rstrip()
+    return bool(
+        re.search(
+            r"[天日号]$|(?:周|星期|礼拜)[一二三四五六天日]$|(?:定在|约在|改到|延至)$",
+            prefix,
+        )
+        or (
+            not prefix.endswith(("有", "差", "少", "多", "晚", "早", "留", "花"))
+            and re.match(
+                r"(?:去|来|出发|到达|开始|开会|集合|见面|起床|下班|上班|上课|下课)",
+                text[match.end() :],
+            )
+        )
+    )
+
+
+def time_spans(text: str) -> list[tuple[int, int]]:
+    """Locate whole time expressions, including adjacent days and clocks.
+
+    Args:
+        text: Source or proposed event text.
+
+    Returns:
+        Non-overlapping half-open ranges in the original string.
+    """
     matches = sorted(
         m.span()
         for pattern in (
@@ -92,19 +133,49 @@ def time_phrases(text: str) -> tuple[str, ...]:
             _YEAR_MONTH,
             _YEAR,
             _OFFSET,
+            _DURATION,
             _PERIOD,
             _TIME,
         )
         for m in pattern.finditer(text)
-        if pattern != _TIME or m["part"] or m[0].strip() != "一点"
+        if pattern != _TIME or _is_clock(m)
     )
     spans: list[tuple[int, int]] = []
     for start, stop in matches:
-        if spans and start <= spans[-1][1]:
+        if spans and (
+            start <= spans[-1][1]
+            or (
+                text[spans[-1][1] : start].isspace()
+                and (
+                    _TIME.match(text, start) or re.match(_PERIOD_NAME, text[start:stop])
+                )
+            )
+        ):
             spans[-1] = (spans[-1][0], max(stop, spans[-1][1]))
         else:
             spans.append((start, stop))
-    return tuple(dict.fromkeys(text[a:b].strip() for a, b in spans))
+    return spans
+
+
+def time_phrases(text: str) -> tuple[str, ...]:
+    """Preserve the distinct calendar terms in their source order."""
+    return tuple(dict.fromkeys(text[a:b].strip() for a, b in time_spans(text)))
+
+
+def contains_time(text: str, phrase: str) -> bool:
+    """Check a time hint against its selected source.
+
+    Args:
+        text: The source excerpt that would support the date.
+        phrase: The optional hint in the original wording.
+
+    Returns:
+        Whether the hint is absent, a whole time expression or a verbatim
+        non-calendar label such as a holiday.
+    """
+    return phrase in text and (
+        not phrase or phrase in time_phrases(text) or not time_phrases(phrase)
+    )
 
 
 def _int(text: str) -> int:
@@ -171,7 +242,7 @@ def weekend_only(text: str) -> bool:
 
 def source_time(
     phrase: str, messages: Sequence[Message], *, pending: bool = False
-) -> str:
+) -> str | None:
     """Recover the original calendar wording for an equivalent model rendering.
 
     Args:
@@ -180,16 +251,62 @@ def source_time(
         pending: Interpret an unqualified date as an upcoming plan.
 
     Returns:
-        The unique matching expression, or the unchanged input if uncertain.
+        The original complete expression, or None if unverified or ambiguous.
     """
-    if not phrase or len(phrase) > 48 or any(phrase in m.text for m in messages):
+    if not phrase or len(phrase) > 48:
+        return None
+    terms = [(m, time_phrases(m.text)) for m in messages]
+    if any(phrase in words for _, words in terms):
         return phrase
 
-    def precision(value: str) -> tuple[bool, bool] | None:
+    def wording(value: str) -> str:
+        # A duration is not an instant. Keep its direction and unit family,
+        # even when two expressions happen to end on the same calendar day.
+        if span := _DURATION.fullmatch(value):
+            if not span["count"]:
+                return "30分钟" + (span["direction"] or "")
+            try:
+                count = span["count"]
+                amount = Decimal(count) if "." in count else Decimal(_int(count))
+            except ValueError:
+                return value
+            unit = span["unit"].removeprefix("个").replace("星期", "周")
+            if "小时" in unit:
+                amount, unit = amount * 60 + (30 if "半" in unit else 0), "分钟"
+            elif unit == "月":
+                unit = "个月"
+            return f"{amount.normalize():f}{unit}" + (span["direction"] or "")
+        value = value.replace(" ", "")
+        if value[:2] in _DAY_OFFSETS and value[1] in _DAY_PART:
+            value = value[0] + "天" + _DAY_PART[value[1]] + value[2:]
+        return value.replace("早晨", "早上").replace("星期", "周").replace("礼拜", "周")
+
+    key = wording(phrase)
+    forms = {t: wording(t) for _, words in terms for t in words}
+    variants = {t for t, form in forms.items() if form == key}
+    if len(variants) == 1:
+        return variants.pop()
+    # A day or part of day can abbreviate a single more precise time.
+    # Restore the full source span, never one of several competing clocks.
+    day = _DATE.match(key) or _RELATIVE_DAY.match(key)
+    if day and (day.end() == len(key) or re.fullmatch(_PERIOD_NAME, key[day.end() :])):
+        expanded = {
+            t
+            for t, form in forms.items()
+            if form.startswith(key)
+            and (
+                _TIME.fullmatch(form[len(key) :].strip())
+                or re.fullmatch(_PERIOD_NAME, form[len(key) :].strip())
+            )
+        }
+        if len(expanded) == 1:
+            return expanded.pop()
+
+    def precision(value: str) -> tuple[bool, bool, str] | None:
         # Require complete expressions. Periods such as weekends and recurring
         # schedules must never be equated to a representative calendar day.
         day = _DATE.match(value) or _RELATIVE_DAY.match(value)
-        clock = _TIME.search(value)
+        clock = next((m for m in _TIME.finditer(value) if _is_clock(m)), None)
         if not day and not clock:
             return None
         end = day.end() if day else 0
@@ -197,29 +314,32 @@ def source_time(
             if value[end : clock.start()].strip():
                 return None
             end = max(end, clock.end())
-        elif day and day[0] in _DAY_OFFSETS and day[0][-1] in _DAY_PART:
+        remainder = value[end:].strip()
+        if not clock and day and day[0] in _DAY_OFFSETS and day[0][-1] in _DAY_PART:
+            remainder = _DAY_PART[day[0][-1]] + remainder
+        if remainder and (clock or not re.fullmatch(_PERIOD_NAME, remainder)):
             return None
-        if value[end:].strip():
-            return None
-        return bool(day), bool(clock)
+        return bool(day), bool(clock), wording(remainder)
 
     units = precision(phrase)
     if not units:
-        return phrase
+        return None
     matched = set()
-    for m in messages:
+    for m, words in terms:
+        if not words:
+            continue
         if not m.clock_known or (m.zone and not calendar_zone(m.zone)):
-            return phrase
+            return None
         instant = event_time(phrase, m.at, pending, zone=m.zone)
         if instant == m.at:
             continue
-        for term in time_phrases(m.text):
+        for term in words:
             if (
                 precision(term) == units
                 and event_time(term, m.at, pending, zone=m.zone) == instant
             ):
                 matched.add(term)
-    return matched.pop() if len(matched) == 1 else phrase
+    return matched.pop() if len(matched) == 1 else None
 
 
 def resolve_timing(
@@ -243,7 +363,7 @@ def resolve_timing(
         return text, fallback, None
     target = None
     focus = when or ("" if pending and len(dates) > 1 else next(iter(dates)))
-    matches = [s for s in sources if focus and focus in s.text]
+    matches = [s for s in sources if focus and focus in time_phrases(s.text)]
     moment = fallback
     if matches and all(
         s.clock_known and (not s.zone or calendar_zone(s.zone)) for s in matches
@@ -331,10 +451,7 @@ def event_time(text: str, at: float, future: bool = False, *, zone: str = "") ->
     try:
         origin = datetime.fromtimestamp(at, calendar_zone(zone))
         day = origin.replace(hour=0, minute=0, second=0, microsecond=0)
-        clock = next(
-            (t for t in _TIME.finditer(text) if t["part"] or t[0].strip() != "一点"),
-            None,
-        )
+        clock = next((t for t in _TIME.finditer(text) if _is_clock(t)), None)
         if m := _DATE.search(text):
             year = int(m["year"] or day.year)
             month, date = _int(m["month"]), _int(m["day"])
@@ -398,7 +515,17 @@ def event_time(text: str, at: float, future: bool = False, *, zone: str = "") ->
             hour = _int(clock["hour"])
             if (
                 clock["part"]
-                in ("下午", "傍晚", "晚上", "今晚", "明晚", "昨晚", "昨夜")
+                in (
+                    "下午",
+                    "傍晚",
+                    "晚上",
+                    "夜里",
+                    "今晚",
+                    "明晚",
+                    "昨晚",
+                    "昨夜",
+                    "晚",
+                )
                 and hour < 12
             ):
                 hour += 12

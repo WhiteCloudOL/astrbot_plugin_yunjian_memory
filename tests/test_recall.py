@@ -222,6 +222,28 @@ def test_calendar_intervals_are_local_and_half_open(phrase, first, last):
     )
 
 
+async def test_future_days_select_only_the_matching_plan(db):
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    for days, label in enumerate(("参加排练", "去图书馆", "准备展览"), 1):
+        await db.write(
+            lambda c, days=days, label=label: save(
+                c,
+                str(days),
+                label,
+                kind="plan",
+                plan_status="pending",
+                event_at=NOW + days * DAY - 6 * 3600,
+            )
+        )
+    for phrase, expected in (
+        ("明早", "参加排练"),
+        ("后天", "去图书馆"),
+        ("大后天", "准备展览"),
+    ):
+        result = await engine.search(OWN, f"我{phrase}有什么安排？", now=NOW)
+        assert [item["text"] for item in result["selected"]] == [expected]
+
+
 async def test_event_and_mention_use_distinct_authoritative_times(db):
     engine = RecallEngine(db, Review(), DEFAULTS)
     await db.write(

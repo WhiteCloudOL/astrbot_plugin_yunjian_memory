@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from ..access import Access, participant_sql
 from ..topics import probes
 from ..write import clean, event_time
-from ..write.dates import calendar_zone
+from ..write.dates import DAY_PATTERN, calendar_zone
 from ..write.quality import casual
 from .text import normalize, terms
 
@@ -280,14 +280,13 @@ _GENERAL_OBJECT = re.compile(
 )
 _DATE_TOKEN = (
     rf"(?<!\d)(?:19|20)\d{{2}}\.\d{{1,2}}\.\d{{1,2}}(?!\d)"
-    rf"|(?<!\d)(?:(?:{_YEAR}|(?:19|20)\d{{2}}[-/])\s*)?{_NUM}\s*(?:月|[-/])\s*{_NUM}\s*[日号]?(?!\d)"
+    rf"|(?<!\d)(?:(?:{_YEAR}|(?:19|20)\d{{2}}[-/])\s*)?{_NUM}\s*(?:月|[-/])\s*{_NUM}(?!\d)(?:\s*[日号])?"
     r"|(?:上上|上|这|本|下下|下)个?(?:星期|周|礼拜)[一二三四五六日天末1-7]?"
     r"|(?:星期|周|礼拜)[一二三四五六日天末1-7]"
     rf"|(?:上上|上|这|本|下下|下)个?月(?:\s*{_NUM}[日号]|{_MONTH_END})?"
-    rf"|(?<!\d)(?:\d{{1,5}}|{_NUM})个?(?:天|日|周|月|年)[前后]"
+    rf"|(?<!\d)(?:\d{{1,5}}|{_NUM})个?(?:天|日|周|月|年)[之以]?[前后]"
     rf"|(?<!\d)(?:{_YEAR})?{_MONTH}(?:{_MONTH_END})?"
-    rf"|{_YEAR}|大前天|前天|昨天|昨日|昨晚|昨夜|今天|今日|今早|"
-    r"今晚|明天|明日|明晚|后天|yesterday|today|tomorrow|last night|this morning"
+    rf"|{_YEAR}|{DAY_PATTERN}"
 )
 _CALENDAR = re.compile(
     rf"(?:最近|近|过去)(?P<days>{_NUM})天(?:内)?"
@@ -476,10 +475,10 @@ def _period(token: str, now: float, zone: str, future: bool) -> tuple[float, flo
             (first.hour, first.minute, first.second, first.microsecond)
         ):
             return now, now
-        if re.fullmatch(rf"(?:{_NUM}|\d{{1,5}})年[前后]", token):
+        if re.fullmatch(rf"(?:{_NUM}|\d{{1,5}})年[之以]?[前后]", token):
             first = first.replace(month=1, day=1)
             last = first.replace(year=first.year + 1)
-        elif re.fullmatch(rf"(?:{_NUM}|\d{{1,5}})个?月[前后]", token):
+        elif re.fullmatch(rf"(?:{_NUM}|\d{{1,5}})个?月[之以]?[前后]", token):
             first = first.replace(day=1)
             last = first.replace(
                 year=first.year + (first.month == 12), month=first.month % 12 + 1
