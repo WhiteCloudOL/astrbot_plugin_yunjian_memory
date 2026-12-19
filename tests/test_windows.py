@@ -931,6 +931,9 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
         await mem.summarize()
         assert await asyncio.wait_for(model.started.get(), 3) == [incoming]
         assert await mem.capture(access, "two", next_one)
+        # Polling and a config write may race with the preceding lookup's
+        # deferred recalled_at update. Compare two settled snapshots.
+        await asyncio.wait_for(mem.provider._counts.join(), 5)
         stored = await mem.db.read(snapshot)
         await change("user")
         assert stored == await mem.db.read(snapshot)
@@ -970,6 +973,7 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
         )
         restricted = await mem.access(other)
         assert not await lookup(other, "乌龙茶")
+        await asyncio.wait_for(mem.provider._counts.join(), 5)
         snapshot_before = await mem.db.read(snapshot)
         intake_epoch = mem.intake_epoch
         await mem.configure(
