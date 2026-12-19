@@ -1,15 +1,17 @@
-"""Traceable profiles and bounded ego-graphs built only from authorized rows."""
+"""Traceable profiles for account owners and verified event participants."""
 
 import json
 import math
 import sqlite3
-from collections import defaultdict
+import time
+from dataclasses import replace
 
 from ..access import IDENTITY, Access, Identity
-from ..recall import match_text
 from ..records import Config, Row, present
 from ..write import clean
 from . import forms as f
+from .network import PEOPLE, participants
+from .network import graph as graph
 
 
 def _card(conn: sqlite3.Connection, who: Identity, count: int, last: float) -> Row:
@@ -28,9 +30,11 @@ def _card(conn: sqlite3.Connection, who: Identity, count: int, last: float) -> R
         "SELECT count(*) days, max(last_at) last_at FROM activity_days WHERE owner_id=? AND persona_id=?",
         (who.owner, who.persona_id),
     ).fetchone()
+    # Drive each card from the account indexes, even for a single-persona store.
     occasions = conn.execute(
-        "SELECT count(*) FROM (SELECT 1 FROM memories WHERE owner_id=? AND persona_id=? "
-        "AND state IN ('active','fading') AND kind IN ('important','relation','episode','plan','emotion') "
+        f"SELECT count(*) FROM (SELECT 1 FROM ({PEOPLE}) a CROSS JOIN memories m ON m.id=a.id "
+        "WHERE a.owner_id=? AND m.persona_id=? "
+        "AND state IN ('active','fading') AND kind IN ('important','relation','episode','plan','emotion','summary') "
         "AND confidence>=.7 LIMIT 12)",
         (who.owner, who.persona_id),
     ).fetchone()[0]
@@ -59,25 +63,31 @@ def people(conn: sqlite3.Connection, access: Access, data: f.People) -> Row:
         args.append(data.persona_id)
     if data.q:
         clause += (
-            " AND (instr(m.user_id,?) OR instr(p.name,?) OR instr(p.aliases,?) OR "
-            "EXISTS (SELECT 1 FROM memories n WHERE n.owner_id=m.owner_id AND n.persona_id=m.persona_id "
+            " AND (instr(a.user_id,?) OR instr(p.name,?) OR instr(p.aliases,?) OR "
+            "EXISTS (SELECT 1 FROM memories n WHERE n.owner_id=a.owner_id AND n.persona_id=m.persona_id "
             "AND n.attribute IN ('profile.name','profile.address') AND n.state IN ('active','fading') "
             "AND instr(n.value,?)))"
         )
         args.extend([data.q] * 4)
     base = (
-        "SELECT max(m.id) id,count(*) n,max(m.updated_at) last FROM memories m "
-        "LEFT JOIN profiles p ON m.owner_id=p.owner_id AND m.persona_id=p.persona_id "
-        f"WHERE {clause} GROUP BY m.owner_id,m.persona_id"
+        "SELECT max(m.id) id,a.user_id AS person_id,count(*) n,max(m.updated_at) last "
+        f"FROM ({PEOPLE}) a JOIN memories m ON m.id=a.id "
+        "LEFT JOIN profiles p ON a.owner_id=p.owner_id AND m.persona_id=p.persona_id "
+        f"WHERE {clause} GROUP BY a.owner_id,m.persona_id"
     )
     rows = conn.execute(
-        f"WITH cards AS ({base}) SELECT m.*,c.n,c.last,count(*) OVER() total FROM cards c "
-        "JOIN memories m ON c.id=m.id ORDER BY last DESC,c.id DESC LIMIT ? OFFSET ?",
+        f"WITH cards AS ({base}) SELECT m.*,c.person_id,c.n,c.last,count(*) OVER() total FROM cards c "
+        "JOIN memories m ON c.id=m.id ORDER BY last DESC,c.id DESC,c.person_id LIMIT ? OFFSET ?",
         [*args, data.size, (data.page - 1) * data.size],
     ).fetchall()
     return {
         "items": [
-            _card(conn, Identity.from_row(r), r["n"], r["last"])
+            _card(
+                conn,
+                replace(Identity.from_row(r), user_id=r["person_id"]),
+                r["n"],
+                r["last"],
+            )
             for r in rows
             if access.allows(r)
         ],
@@ -95,7 +105,8 @@ def person(
     rows = [
         r
         for r in conn.execute(
-            "SELECT m.*,count(*) OVER() n FROM memories m WHERE m.owner_id=? AND m.persona_id=? "
+            f"SELECT m.*,count(*) OVER() n FROM ({PEOPLE}) a CROSS JOIN memories m ON m.id=a.id "
+            "WHERE a.owner_id=? AND m.persona_id=? "
             f"AND {clause} ORDER BY m.event_at DESC,m.id DESC LIMIT 160",
             (who.owner, who.persona_id, *args),
         )
@@ -103,7 +114,7 @@ def person(
     ]
     if not rows:
         raise ValueError("未找到人物记录")
-    source = Identity.from_row(rows[0])
+    source = replace(Identity.from_row(rows[0]), user_id=who.user_id)
     relations = [
         dict(r)
         for r in conn.execute(
@@ -113,6 +124,36 @@ def person(
             [*args, who.owner, who.persona_id],
         )
     ]
+    # A joint event is readable from each profile. Never copy another
+    # participant's personal facts or attach an account by its display name.
+    now = time.time()
+    active = [
+        r
+        for r in rows
+        if r["state"] in ("active", "fading", "dormant")
+        and (r["valid_to"] is None or r["valid_to"] > now)
+        and r["group_id"]
+        and r["source"] in {"summary", "admin"}
+    ]
+    peers = participants(conn, [r["id"] for r in active])
+    shared: dict[str, Row] = {}
+    for record in active:
+        for member in peers[record["id"]]:
+            if member["owner_id"] == who.owner:
+                continue
+            shared.setdefault(
+                member["owner_id"],
+                {
+                    "memory_id": record["id"],
+                    "kind": "person",
+                    "name": member["name"],
+                    "identity": {
+                        **{k: record[k] for k in IDENTITY},
+                        "user_id": member["user_id"],
+                    },
+                    "relation": "共同参与",
+                },
+            )
     history = [
         dict(r)
         for r in conn.execute(
@@ -122,8 +163,9 @@ def person(
     ]
     return {
         "person": _card(conn, source, rows[0]["n"], rows[0]["updated_at"]),
+        "graph_focus": f"p:{who.owner}:{who.persona_id}",
         "memories": [present(r, config) for r in rows],
-        "relations": relations,
+        "relations": list(shared.values())[:24] + relations,
         "history": list(reversed(history)),
     }
 
@@ -164,161 +206,3 @@ def profile(
         ),
     )
     return {"person": person(conn, access, who, config)["person"]}
-
-
-def graph(
-    conn: sqlite3.Connection,
-    access: Access,
-    data: f.Graph,
-    fts: bool,
-    labels: dict[str, str] | None = None,
-) -> Row:
-    """Load at most one neighborhood, using real record links and bounded entity lookups."""
-    if not access.admin or not access.valid:
-        raise PermissionError
-    clause, args = access.sql()
-    for key in ("user_id", "persona_id"):
-        if value := getattr(data, key):
-            clause += f" AND m.{key}=?"
-            args.append(value)
-    if data.q:
-        match, params = match_text(data.q, fts)
-        clause += f" AND ({match} OR m.user_id=? OR m.id IN (SELECT memory_id FROM entities WHERE name=? LIMIT 500))"
-        args.extend([*params, data.q, data.q])
-    if data.kind and data.kind not in ("memory", "person"):
-        clause += " AND (m.id IN (SELECT memory_id FROM entities WHERE kind=? ORDER BY memory_id DESC LIMIT 1000)"
-        clause += (
-            " OR m.kind IN ('episode','important','plan'))"
-            if data.kind == "event"
-            else ")"
-        )
-        args.append(data.kind)
-    if data.focus:
-        parts = data.focus.split(":", 2)
-        if len(parts) != 3:
-            raise ValueError("无效的节点")
-        key, kind, value = parts
-        if key == "m" and value.isdigit() and len(value) <= 16:
-            clause += (
-                " AND (m.id=? OR m.id IN (SELECT second_id FROM connections WHERE first_id=? "
-                "UNION SELECT first_id FROM connections WHERE second_id=? "
-                "UNION SELECT b.memory_id FROM entities a JOIN entities b ON a.name=b.name AND a.kind=b.kind "
-                "JOIN memories ma ON ma.id=a.memory_id JOIN memories mb ON mb.id=b.memory_id "
-                "WHERE a.memory_id=? AND ma.owner_id=mb.owner_id AND ma.persona_id=mb.persona_id "
-                "AND ma.group_id=mb.group_id LIMIT 250))"
-            )
-            args.extend([int(value)] * 4)
-        elif key == "p":
-            clause += " AND m.owner_id=? AND m.persona_id=?"
-            args.extend((kind, value))
-        elif key == "e":
-            origin, sep, name = value.partition(":")
-            if not sep or not origin.isdigit() or len(origin) > 16 or not name:
-                raise ValueError("无效的实体节点")
-            clause += (
-                " AND (m.owner_id,m.persona_id,m.group_id) IN "
-                "(SELECT owner_id,persona_id,group_id FROM memories WHERE id=?) "
-                "AND EXISTS (SELECT 1 FROM entities e WHERE e.memory_id=m.id AND e.name=? AND e.kind=?)"
-            )
-            args.extend((int(origin), name, kind))
-        else:
-            raise ValueError("无法定位图谱节点")
-    priority = 0
-    if data.focus.startswith("m:"):
-        priority = int(data.focus.split(":", 2)[2])
-    rows = [
-        r
-        for r in conn.execute(
-            f"SELECT m.* FROM memories m WHERE {clause} AND state NOT IN ('superseded','expired') "
-            + (
-                "ORDER BY (m.id=?) DESC, m.updated_at DESC "
-                if priority
-                else "ORDER BY m.updated_at DESC "
-            )
-            + "LIMIT ?",
-            [*args, *([priority] if priority else []), data.limit + 1],
-        )
-        if access.allows(r)
-    ]
-    if not rows:
-        return {"nodes": [], "edges": [], "truncated": False}
-    ids = [r["id"] for r in rows]
-    marks = ",".join("?" for _ in ids)
-    tags = defaultdict(list)
-    for e in conn.execute(f"SELECT * FROM entities WHERE memory_id IN ({marks})", ids):
-        tags[e["memory_id"]].append(e)
-    nodes: dict[str, Row] = {}
-    edges: list[Row] = []
-    entity_keys: dict[tuple, str] = {}
-    truncated = len(rows) > data.limit
-
-    def node(key: str, label: str, kind: str, mid: int | None, detail: str) -> None:
-        nonlocal truncated
-        if key in nodes:
-            return
-        if len(nodes) >= data.limit:
-            truncated = True
-            return
-        nodes[key] = {
-            "id": key,
-            "kind": kind,
-            "memory_id": mid,
-            "label": label[:32],
-            "detail": detail,
-        }
-
-    for row in rows:
-        if len(nodes) >= data.limit:
-            truncated = True
-            break
-        mid = row["id"]
-        key = f"m:memory:{mid}"
-        owner = f"p:{row['owner_id']}:{row['persona_id']}"
-        is_event = row["kind"] in ("episode", "important", "plan")
-        node(
-            key,
-            row["text"],
-            "event" if is_event and data.kind != "memory" else "memory",
-            mid,
-            row["text"],
-        )
-        node(
-            owner,
-            row["user_id"],
-            "person",
-            None,
-            f"{(labels or {}).get(row['persona_id'], row['persona_id'])} · {row['platform_id']}",
-        )
-        if owner in nodes:
-            if row["platform_id"] == "aiocqhttp" and "identity" not in nodes[owner]:
-                nodes[owner]["identity"] = {field: row[field] for field in IDENTITY}
-            edges.append({"source": owner, "target": key, "label": "来源"})
-        for tag in tags[mid]:
-            if data.kind and tag["kind"] != data.kind:
-                continue
-            domain = (
-                row["owner_id"],
-                row["persona_id"],
-                row["group_id"],
-                tag["kind"],
-                tag["name"],
-            )
-            entity = entity_keys.setdefault(
-                domain, f"e:{tag['kind']}:{mid}:{tag['name']}"
-            )
-            node(entity, tag["name"], tag["kind"], mid, tag["relation"])
-            if entity in nodes:
-                edges.append(
-                    {"source": key, "target": entity, "label": tag["relation"]}
-                )
-    for entry in conn.execute(
-        f"SELECT * FROM connections WHERE first_id IN ({marks}) AND second_id IN ({marks}) LIMIT 250",
-        [*ids, *ids],
-    ):
-        first, second = (
-            f"m:memory:{entry['first_id']}",
-            f"m:memory:{entry['second_id']}",
-        )
-        if first in nodes and second in nodes:
-            edges.append({"source": first, "target": second, "label": entry["reason"]})
-    return {"nodes": list(nodes.values()), "edges": edges, "truncated": truncated}

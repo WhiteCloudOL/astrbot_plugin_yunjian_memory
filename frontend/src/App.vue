@@ -35,7 +35,7 @@ import logo from '../../logo.png'
 import DialogFrame from './components/DialogFrame.vue'
 import State from './components/State.vue'
 import Home from './pages/Home.vue'
-import { connect, explain, hostDark, locked, post } from './api'
+import { connect, explain, hostDark, loadingViews, locked, post } from './api'
 import {
   changed,
   confirmation,
@@ -44,9 +44,11 @@ import {
   drawer,
   go,
   mayLeave,
+  monitoringJobs,
   mutation,
   notify,
   overview,
+  overviewPoll,
   pages,
   refreshing,
   toast,
@@ -85,6 +87,15 @@ const navAnchor = ref<HTMLElement>()
 let disconnect: (() => void) | undefined
 let request = 0
 let poll: ReturnType<typeof setTimeout> | undefined
+let dueAt = 0
+const live = computed(
+  () => current.value === 'home' || current.value === 'memories' || monitoringJobs.value,
+)
+function schedule() {
+  clearTimeout(poll)
+  if (document.hidden || !live.value || locked.value || !overview.value) return
+  poll = setTimeout(() => void refresh(true, true), Math.max(0, dueAt - Date.now()))
+}
 
 watchEffect(() => {
   const mode = theme.value === 'auto' ? (hostDark.value ? 'dark' : 'light') : theme.value
@@ -109,7 +120,7 @@ watch(locked, (message) => {
   toast.value = null
 })
 
-async function refresh(silent = false) {
+async function refresh(silent = false, automatic = false) {
   const id = ++request
   clearTimeout(poll)
   if (!silent) reading.value = true
@@ -119,6 +130,7 @@ async function refresh(silent = false) {
     const result = await post('overview', {})
     if (id !== request) return
     overview.value = result
+    if (automatic) overviewPoll.value++
     const working =
       result.index.state === 'building' ||
       (result.queue > 0 && !result.window_counts?.paused && !result.window_counts?.quota_exhausted) ||
@@ -130,16 +142,14 @@ async function refresh(silent = false) {
       next && !result.window_counts.paused && !result.window_counts.quota_exhausted
         ? Math.max(8000, Math.min(60000, next * 1000 - Date.now() + 1000))
         : 60000
-    poll = setTimeout(
-      () => {
-        if (!document.hidden && !locked.value) void refresh(true)
-      },
-      working ? 8000 : delay,
-    )
+    dueAt = Date.now() + (working ? 8000 : delay)
+    schedule()
   } catch (e) {
-    if (id !== request) return
+    if (id !== request || (e instanceof DOMException && e.name === 'AbortError')) return
     if (overview.value) notify(explain(e), true)
     else rootError.value = explain(e)
+    dueAt = Date.now() + 60000
+    schedule()
   } finally {
     if (id === request) reading.value = false
   }
@@ -165,9 +175,6 @@ function navigate(page: PageKey) {
 function closeMenu(event: Event) {
   if (!navAnchor.value?.contains(event.target as Node)) menu.value = false
 }
-function wake() {
-  if (!document.hidden && overview.value && !locked.value) void refresh(true)
-}
 function warnUnsaved(event: BeforeUnloadEvent) {
   if (dirty.value) {
     event.preventDefault()
@@ -181,9 +188,10 @@ function onPreloadFailure(event: Event) {
 }
 
 watch(changed, () => void refresh(true))
+watch(live, schedule)
 onMounted(() => {
   document.addEventListener('pointerdown', closeMenu)
-  document.addEventListener('visibilitychange', wake)
+  document.addEventListener('visibilitychange', schedule)
   window.addEventListener('beforeunload', warnUnsaved)
   window.addEventListener('vite:preloadError', onPreloadFailure)
   void refresh()
@@ -193,13 +201,13 @@ onBeforeUnmount(() => {
   clearTimeout(poll)
   disconnect?.()
   document.removeEventListener('pointerdown', closeMenu)
-  document.removeEventListener('visibilitychange', wake)
+  document.removeEventListener('visibilitychange', schedule)
   window.removeEventListener('beforeunload', warnUnsaved)
   window.removeEventListener('vite:preloadError', onPreloadFailure)
 })
 </script>
 <template>
-  <header class="topbar">
+  <header class="topbar" :class="{ loading: reading || loadingViews > 0 }">
     <div class="top-inner">
       <button class="brand" type="button" @click="navigate('home')" aria-label="云笺记忆首页">
         <img :src="logo" alt="" width="39" height="39" />
@@ -253,7 +261,7 @@ onBeforeUnmount(() => {
   </header>
   <main tabindex="-1" class="workspace">
     <template v-if="overview">
-      <component :is="views[current]" :key="current + refreshing" />
+      <component :is="views[current]" />
     </template>
     <State
       v-else-if="locked || rootError"

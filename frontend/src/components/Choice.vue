@@ -22,6 +22,7 @@ const emit = defineEmits<{
   'update:modelValue': [value: T]
   change: [value: T]
   open: []
+  close: []
   search: [keyword: string]
   more: []
 }>()
@@ -34,6 +35,8 @@ const target = ref<HTMLElement>()
 const open = ref(false)
 const query = ref('')
 const cursor = ref(-1)
+const stepSize = 48
+const visibleCount = ref(stepSize)
 const items = computed<readonly Option[]>(() =>
   Array.isArray(props.options) ? props.options : choices(props.options as Record<string, string>),
 )
@@ -67,6 +70,13 @@ const results = computed(() => {
   return rows
 })
 const active = computed(() => (cursor.value >= 0 ? id + '-' + cursor.value : undefined))
+const visible = computed(() => results.value.slice(0, visibleCount.value))
+function scrollOptions() {
+  const el = list.value
+  if (!el || el.scrollTop + el.clientHeight < el.scrollHeight - 60) return
+  if (visibleCount.value < results.value.length) visibleCount.value += stepSize
+  else if (props.more && !props.busy) emit('more')
+}
 let controller: AbortController | undefined
 function position(event?: Event) {
   if (!menu.value || !trigger.value || (event?.target instanceof Node && menu.value.contains(event.target)))
@@ -94,6 +104,7 @@ function position(event?: Event) {
 function close(refocus = true) {
   if (!open.value) return
   open.value = false
+  emit('close')
   controller?.abort()
   if (refocus) trigger.value?.focus({ preventScroll: true })
 }
@@ -105,6 +116,7 @@ watch(
   },
 )
 function highlight(n: number) {
+  if (n >= visibleCount.value) visibleCount.value = n + stepSize
   cursor.value = n
   void nextTick(() => {
     const el = list.value?.children[n] as HTMLElement | undefined
@@ -123,7 +135,8 @@ watch(results, (_, old) => {
   const keep = old?.[cursor.value]
   const index =
     keep && !keep.disabled ? results.value.findIndex((o) => o.value === keep.value && !o.disabled) : -1
-  if (index >= 0) cursor.value = index
+  if (index >= 0 && index < visibleCount.value) cursor.value = index
+  else if (index >= 0) highlight(index)
   else first()
   void nextTick(position)
 })
@@ -131,6 +144,7 @@ async function expand() {
   if (props.disabled || !trigger.value || open.value) return
   target.value = trigger.value.closest('dialog') ?? document.body
   query.value = ''
+  visibleCount.value = stepSize
   open.value = true
   emit('open')
   await nextTick()
@@ -193,6 +207,8 @@ function keyboard(e: KeyboardEvent) {
 }
 function onInput(e: Event) {
   query.value = (e.target as HTMLInputElement).value
+  visibleCount.value = stepSize
+  if (list.value) list.value.scrollTop = 0
   cursor.value = -1
   emit('search', query.value.trim())
 }
@@ -247,18 +263,15 @@ function onInput(e: Event) {
         role="listbox"
         aria-label="可用选项"
         :aria-busy="!!busy"
-        @scroll="
-          more &&
-          !busy &&
-          list &&
-          list.scrollTop + list.clientHeight >= list.scrollHeight - 25 &&
-          emit('more')
-        "
+        @scroll="scrollOptions"
       >
         <div
-          v-for="(option, n) in results"
+          v-for="(option, n) in visible"
           :key="String(option.value)"
+          v-memo="[option, n, more, results.length, cursor === n, Object.is(option.value, modelValue)]"
           :id="id + '-' + n"
+          :aria-posinset="n + 1"
+          :aria-setsize="more ? -1 : results.length"
           class="choice-option"
           :class="{ focused: cursor === n }"
           role="option"
@@ -286,7 +299,14 @@ function onInput(e: Event) {
       <span v-if="busy" role="status" class="note muted"><LoaderCircle class="spin" />正在加载</span>
       <span v-else-if="error" role="status" class="note danger">{{ error }}</span>
       <span v-else-if="!results.length" role="status" class="note muted">没有匹配的选项</span>
-      <button v-else-if="more" type="button" class="link" @click="emit('more')">加载更多</button>
+      <button
+        v-else-if="more && visibleCount >= results.length"
+        type="button"
+        class="link"
+        @click="emit('more')"
+      >
+        加载更多
+      </button>
     </div>
   </Teleport>
 </template>

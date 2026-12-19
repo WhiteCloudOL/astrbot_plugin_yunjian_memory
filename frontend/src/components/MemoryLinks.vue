@@ -3,11 +3,11 @@ import QQBadge from './QQBadge.vue'
 import { isQQ } from '../qq'
 import { ChevronRight, Pin } from '@lucide/vue'
 import { memoryOwner, stamp } from '../format'
-import { speakerLabels, states, types, type Memory } from '../types'
+import { speakerLabels, states, types, type MemoryLink } from '../types'
 import { personaName, showMemory } from '../workspace'
 import KindIcon from './KindIcon.vue'
 defineProps<{
-  items: Memory[]
+  items: MemoryLink[]
   time?: 'event_at' | 'updated_at' | 'created_at'
   status?: boolean
   owner?: boolean
@@ -52,6 +52,8 @@ defineProps<{
   flex-direction: column;
 }
 .link-row {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 42px;
   padding: 12px 4px;
   width: 100%;
   text-align: left;

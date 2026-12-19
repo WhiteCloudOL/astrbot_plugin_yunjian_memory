@@ -16,6 +16,8 @@ export type PageKey = keyof typeof pages
 export const current = ref<PageKey>('home')
 export const changed = ref(0)
 export const refreshing = ref(0)
+export const monitoringJobs = ref(false)
+export const overviewPoll = ref(0)
 export const overview = shallowRef<Overview | null>(null)
 export function personaName(id: string) {
   const labels = overview.value?.persona_labels
@@ -31,7 +33,7 @@ export function personaOptions(empty = '全部人格') {
     })),
   ]
 }
-export const route = shallowRef<{ filters?: MemoryFilter; setting?: string }>({})
+export const route = shallowRef<{ filters?: MemoryFilter; setting?: string; graphFocus?: string }>({})
 export const dirty = ref(false)
 export const mutation = ref(false)
 export const drawer = shallowRef<{ id?: number; identity?: Identity } | null>(null)

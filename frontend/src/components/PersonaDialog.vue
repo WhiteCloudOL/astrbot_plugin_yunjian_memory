@@ -10,7 +10,7 @@ import Choice from './Choice.vue'
 import State from './State.vue'
 
 const emit = defineEmits<{ close: [] }>()
-const directory = useLoad(() => post('personas', {}))
+const directory = useLoad((signal) => post('personas', {}, signal))
 const from = ref('')
 const to = ref('')
 const separate = ref(false)

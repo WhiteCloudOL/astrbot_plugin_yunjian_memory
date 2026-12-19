@@ -31,14 +31,14 @@ import { download, explain, post, readJsonFile, useLoad } from '../api'
 import { displayValue, invalid, normalized, validateFile } from '../configuration'
 import { inputDate } from '../format'
 import type { Preset, Values } from '../types'
-import { confirmAction, dirty, mutate, mutation, notify, route } from '../workspace'
+import { confirmAction, dirty, refreshing, mutate, mutation, notify, route } from '../workspace'
 import CapturePolicy from '../components/CapturePolicy.vue'
 import MaintenanceTools from '../components/MaintenanceTools.vue'
 import SettingField from '../components/SettingField.vue'
 import State from '../components/State.vue'
 import DialogFrame from '../components/DialogFrame.vue'
 
-const settings = useLoad(() => post('settings', {}))
+const settings = useLoad((signal) => post('settings', {}, signal), route.value.setting !== 'maintenance')
 const data = computed(() => settings.value!)
 const draft = ref<Values>({})
 const group = ref('models')
@@ -66,9 +66,9 @@ function idleLabel(seconds: number) {
   return seconds + ' 秒'
 }
 const presets = {
-  light: { name: '轻量', focus: '省费', lookup: '本地检索', icon: Leaf },
-  balanced: { name: '均衡', focus: '日常', lookup: '按需检索', icon: Cloud },
-  deep: { name: '增强', focus: '细致', lookup: '深度检索', icon: Brain },
+  light: { name: '轻量', lookup: '本地检索', icon: Leaf },
+  balanced: { name: '均衡', lookup: '按需检索', icon: Cloud },
+  deep: { name: '增强', lookup: '深度检索', icon: Brain },
 }
 const keys = computed(() => Object.keys(settings.value?.schema ?? {}))
 const matching = computed(() => {
@@ -191,6 +191,11 @@ watch(changedKeys, (x) => {
   dirty.value = x.length > 0
 })
 onBeforeUnmount(() => (dirty.value = false))
+watch(refreshing, async () => {
+  if (maintenance.value) return
+  if (settings.value) draft.value = structuredClone(settings.value.values)
+  await settings.run(true)
+})
 watch(
   () => settings.value,
   (cfg) => {
@@ -338,10 +343,11 @@ async function toggle(value: boolean) {
     return
   if (value && dirty.value) draft.value = structuredClone(data.value.values)
   maintenance.value = value
+  if (!value && !settings.value && !settings.busy) await settings.run()
 }
 </script>
 <template>
-  <div class="page">
+  <div class="page" :inert="settings.busy && !!settings.value && !maintenance">
     <header class="page-head">
       <h1>设置与维护</h1>
       <div class="segment">
@@ -364,13 +370,15 @@ async function toggle(value: boolean) {
       <section class="panel presets">
         <div class="intro">
           <h2 class="row"><SlidersHorizontal class="accent" />策略预设</h2>
-          <p class="hint">
-            轻量合并更多消息，均衡按需检索，增强缩短等待并复核复杂问题。已选向量模型时，三档均在后台向量化，可能产生费用
-          </p>
-          <p class="hint">
-            三档均开启全量记忆、关闭采集白名单和即时
-            LLM，保留名单、模型、提示词、访问规则与保留期。修改可在保存前预览
-          </p>
+          <p class="hint">轻量节省调用，均衡适合日常，增强会复核复杂问题</p>
+          <details class="preset-info">
+            <summary>预设会修改哪些设置？</summary>
+            <p class="hint">
+              三档都会调整整理窗口和检索预算，开启全量记忆，关闭采集白名单开关和即时
+              LLM，保留名单内容、模型、提示词、访问规则和保留期
+            </p>
+            <p class="hint">选用向量模型后，后台向量化可能产生费用。保存前可预览每项修改</p>
+          </details>
         </div>
         <div class="choices">
           <button
@@ -384,9 +392,8 @@ async function toggle(value: boolean) {
             <component :is="p.icon" />
             <span class="stack grow"
               ><b>{{ p.name }}</b
-              ><small
-                >{{ p.focus }} · {{ data.presets[key].batch_messages }} 条 · {{ p.lookup }}</small
-              ></span
+              ><small>每窗 {{ data.presets[key].batch_messages }} 条</small>
+              <small>{{ p.lookup }}</small></span
             >
             <Check v-if="currentPreset === key" />
           </button>
@@ -622,18 +629,38 @@ async function toggle(value: boolean) {
 .intro h2 {
   margin-bottom: 8px;
 }
+.preset-info {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--primary);
+}
+.preset-info summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.preset-info p {
+  margin-top: 6px;
+}
 .choices {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 .choices button {
+  position: relative;
   background: var(--subtle);
   border: 1px solid transparent;
   border-radius: 14px;
   padding: 16px 13px;
   text-align: left;
   gap: 10px;
+}
+.choices .lucide:last-child {
+  position: absolute;
+  top: 9px;
+  right: 9px;
+  width: 16px;
+  height: 16px;
 }
 .choices button:hover {
   background: var(--hover);
@@ -781,7 +808,6 @@ async function toggle(value: boolean) {
   }
   .choices button {
     flex-direction: column;
-    position: relative;
     gap: 6px;
     text-align: center;
     padding: 10px 2px;
@@ -790,7 +816,6 @@ async function toggle(value: boolean) {
     font-size: 11px;
   }
   .choices .lucide:last-child {
-    position: absolute;
     top: 6px;
     right: 4px;
     width: 14px;

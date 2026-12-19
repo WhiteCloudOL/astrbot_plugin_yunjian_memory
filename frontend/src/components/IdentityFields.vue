@@ -78,7 +78,11 @@ watch(
     </div>
     <div class="field-grid">
       <template v-for="(name, k) in identityFields" :key="k">
-        <label v-if="k !== 'group_id' || !privateChat" class="field">
+        <label
+          v-if="k !== 'group_id' || !privateChat"
+          class="field"
+          :class="{ full: privateChat && k === 'source_session_id' }"
+        >
           {{ name
           }}{{
             required.includes(k) ||

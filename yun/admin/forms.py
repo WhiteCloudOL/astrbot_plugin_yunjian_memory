@@ -29,7 +29,9 @@ Kind = Literal[
     "plan",
     "summary",
 ]
-NodeKind = Literal["person", "event", "place", "project", "topic", "relation", "memory"]
+NodeKind = Literal[
+    "person", "group", "event", "place", "project", "topic", "relation", "memory"
+]
 Status = Literal["", "pending", "completed", "cancelled", "unknown"]
 
 
@@ -37,6 +39,14 @@ class Form(BaseModel):
     """Reject extra privileges, implicit string conversions and nonfinite numbers."""
 
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+
+class View(Form):
+    """Opt-in compact dashboard response with a server-validated content tag."""
+
+    snapshot: Annotated[str, Field(pattern=r"^(?:[a-f0-9]{64})?$")] | None = Field(
+        default=None, exclude=True
+    )
 
 
 class Origin(Form):
@@ -65,7 +75,7 @@ class Entity(Form):
     relation: Annotated[str, Field(max_length=120)] = ""
 
 
-class Item(Form):
+class Item(View):
     id: RecordID
 
 
@@ -174,7 +184,7 @@ class QQDisplay(Form):
     targets: list[Origin] = Field(min_length=1, max_length=4)
 
 
-class People(Form):
+class People(View):
     q: Short = ""
     page: int = Field(1, ge=1, le=1_000_000)
     size: int = Field(24, ge=1, le=100)
@@ -209,6 +219,10 @@ class Person(Form):
     identity: Origin
 
 
+class PersonView(Person, View):
+    """Read a profile without changing the identity or opening a lab query."""
+
+
 class Profile(Person):
     name: Annotated[str, Field(max_length=80)] = ""
     aliases: list[Annotated[str, Field(max_length=80)]] = Field(
@@ -218,12 +232,13 @@ class Profile(Person):
     confirm: bool
 
 
-class Graph(Form):
+class Graph(View):
     q: Short = ""
     persona_id: Short = ""
     user_id: Short = ""
+    group_id: Short = ""
     kind: NodeKind | None = None
-    focus: Annotated[str, Field(max_length=512)] = ""
+    focus: Annotated[str, Field(max_length=2700)] = ""
     limit: int = Field(90, ge=10, le=250)
 
 
@@ -236,11 +251,11 @@ class Lab(Window, Person):
     allow_models: bool = False
 
 
-class Lifecycle(Form):
+class Lifecycle(View):
     days: int = Field(30, ge=0, le=3650)
 
 
-class Usage(Window):
+class Usage(Window, View):
     persona_id: Short = ""
     model: Short = ""
     task: Literal["", "recall", "extract", "embedding", "rerank", "deep", "tool"] = ""
@@ -283,7 +298,7 @@ class Operation(Form):
 
 
 FORMS: dict[str, type[Form]] = {
-    "overview": Form,
+    "overview": View,
     "memories": Filters,
     "detail": Item,
     "save": Save,
@@ -296,15 +311,15 @@ FORMS: dict[str, type[Form]] = {
     "personas": Form,
     "rebind_persona": RebindPersona,
     "qq_display": QQDisplay,
-    "person": Person,
+    "person": PersonView,
     "profile": Profile,
     "graph": Graph,
     "lab": Lab,
     "lifecycle": Lifecycle,
     "usage": Usage,
-    "settings": Form,
+    "settings": View,
     "preview_prompt": PromptPreview,
     "configure": Configure,
     "maintenance": Operation,
-    "diagnostics": Form,
+    "diagnostics": View,
 }

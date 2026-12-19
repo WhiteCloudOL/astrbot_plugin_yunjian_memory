@@ -9,6 +9,7 @@ import {
   History,
   Info,
   MessageSquareText,
+  Network,
   Pencil,
   Pin,
   PinOff,
@@ -31,7 +32,7 @@ import {
   type BatchAction,
   type Identity,
 } from '../types'
-import { confirmAction, drawer, mutate, mutation, notify, personaName } from '../workspace'
+import { confirmAction, current, drawer, go, mutate, mutation, notify, personaName } from '../workspace'
 import DialogFrame from './DialogFrame.vue'
 import KindIcon from './KindIcon.vue'
 import MemoryEditor from './MemoryEditor.vue'
@@ -40,7 +41,7 @@ import State from './State.vue'
 import TrendChart from './TrendChart.vue'
 
 const props = defineProps<{ source: { id?: number; identity?: Identity } }>()
-const detail = useLoad(() => post('detail', { id: props.source.id! }), !!props.source.id)
+const detail = useLoad((signal) => post('detail', { id: props.source.id! }, signal), !!props.source.id)
 const memory = computed(() => detail.value?.memory)
 const members = computed(() => {
   const byId = new Map(detail.value?.speakers?.map((s) => [s.user_id, s]))
@@ -83,6 +84,10 @@ watch(
     }
   },
 )
+async function openGraph(id: number) {
+  await close()
+  if (!drawer.value) await go('graph', { graphFocus: 'm:memory:' + id })
+}
 async function close(cancel = false) {
   if (mutation.value) return
   if (dirty.value && !(await confirmAction('舍弃编辑内容？', '已填写但尚未保存的内容会丢失', '舍弃', true)))
@@ -317,9 +322,20 @@ async function apply(action: BatchAction) {
         <p v-else class="hint">暂无其他版本</p>
       </details>
       <section class="stack tight">
-        <h3>关联记忆</h3>
+        <div class="row between wrap">
+          <h3>关联记忆</h3>
+          <button
+            v-if="current !== 'graph' && !historical && memory.state !== 'archived'"
+            type="button"
+            class="link"
+            :disabled="mutation"
+            @click="openGraph(memory.id)"
+          >
+            <Network />查看关系图谱
+          </button>
+        </div>
         <MemoryLinks v-if="detail.value.related.length" :items="detail.value.related" owner />
-        <p v-else class="hint">暂无关联记忆</p>
+        <p v-else class="hint">暂无直接关联的记忆</p>
       </section>
     </template>
     <template #footer>

@@ -123,6 +123,14 @@ if permit["status"] != "ok" or not permit["send"]:
 
 管理页通过宿主 Bridge 的 `apiPost(endpoint, payload)` 发送 JSON。所有端点只对经宿主身份核验的 Dashboard 管理员开放。成功直接返回下列对象，错误采用 AstrBot 的 error_response。时间均为 Unix 秒，记录 id 为整数，身份标识为字符串，无群聊等情况用空串。比例为 0–1。危险操作需要明确显示影响范围并二次确认后提交 `confirm: true`。
 
+### 控制台精简响应
+
+`overview`、`memories`、`detail`、`people`、`person`、`graph`、`lifecycle`、`usage`、`settings`、`diagnostics` 支持可选的 `snapshot`。不传时返回下文的完整对象。首次传空串可请求精简视图，之后同一端点、同一组条件传回响应中的 64 位十六进制标签
+
+- 每次请求都重新核验管理员权限。收到 `unchanged: true` 后，仅可复用同一标签的数据，并以本次返回的实时字段覆盖它。概览始终下发计数、时间窗、趋势和最近 5 个任务，详情始终下发完整的 `memory`
+- 详情的历史与关联、人物时间线、生命周期及概览中的记忆链接只传显示字段，正文预览至多 160 字符。记忆管理保留批量操作所需的身份和完整正文。导出、修改、清理确认及模型实验不使用此机制
+- 图谱使用 `links` 替代 `edges`。每条连线是 `[起点序号, 终点序号, 标签, 类型或 null, 数量?, 记忆 ID 数组?, 共同参与者序号数组?]`。序号从 0 开始，仅在当前响应的 `nodes` 内有效。打开详情使用记忆 ID，展开节点使用节点的 `id`
+
 ## 公共对象
 
 - Identity 含 platform_id、adapter_id、bot_id、persona_id、user_id、group_id、conversation_id、source_session_id。前五个必填。新建记录需显式指定，实验室可以从已有身份中选择并覆盖字段。
@@ -160,9 +168,12 @@ if permit["status"] != "ok" or not permit["send"]:
 聊天工具 `yunjian_search_memory` 的可选参数 `group_id` 只缩小可读来源，不使用插件间查询权限。可与 `current_speaker`、`other_sessions`、`start`、`end`、`exclude_seen` 同时使用。按群回顾时 `query` 可留空，有话题时只填写内容关键词
 
 - `people` {q?,page?,size?,persona_id?} → {items:Person[],total}。Person = Identity + {name,aliases:string[],count,last_at,familiarity,binding:string}。binding 为管理员指定的跨平台同人标识，默认空。
-- `person` {identity:Identity} → {person:Person,memories:Memory[],relations:[{name,kind,relation,memory_id}],history:[{day,count}]}。
+- `person` {identity:Identity} → {person:Person,graph_focus:string,memories:Memory[],relations:[{name,kind,relation,memory_id,identity?:Identity}],history:[{day,count}]}。按账号及人格计入可核实的共同事件。事件保留首位来源用户，参与者身份随关系返回。graph_focus 可直接用作 graph 的 focus
 - `profile` {identity:Identity,name,aliases:string[],binding,confirm:true} → {person:Person}，绑定变更影响权限。
-- `graph` {q?,kind?,focus?:string,limit?:number,persona_id?,user_id?} → {nodes:[{id:string,label,kind,memory_id:number|null,detail:string}],edges:[{source:string,target:string,label:string}],truncated:boolean}。kind 取 person/event/place/project/topic/relation/memory，focus 为节点 id。前端做邻接与路径查找。
+- `graph` {q?,kind?,focus?:string,limit?:number,persona_id?,user_id?,group_id?} → {nodes:[{id:string,label,kind,memory_id:number|null,detail:string,identity?:Identity}],edges:[{source:string,target:string,label:string,kind?:string,count?:number,memory_ids?:number[],via?:string[]}],truncated:boolean}。kind 取 person/group/event/place/project/topic/relation/memory，focus 原样传入节点 ID。user_id 也匹配已核实参与者，group_id 精确限定来源群。只传群节点 focus 时可展开其他群的关联记录
+  - `participant` 和 `origin` 分别连接来源账号、群聊与记忆。实体和记录间的原有关联可只有 label
+  - `coevent`、`appearance` 和 `shared` 分别表示共同事件、群内记录和两群共同参与者。count 为局部图的事件数、记录数或账号数。前两类最多返回 3 个 memory_ids
+  - `shared` 的 via 最多返回 3 个人物节点 ID。第 i 位共同参与者的两个 memory_ids 位于 2i 和 2i+1，依次对应 source 群与 target 群，i 从 0 开始。所有编号均可回查当前图中的记忆节点
 - `lab` {identity:Identity,text,budget?:number,mode,rerank,start?,end?,recent?:string[],allow_models?:boolean} → {intent,query,keywords:string[],paths:Record<string,{id,text,score}[]>,stages:Record<string,number>,candidates:Candidate[],selected:Candidate[],text,tokens,estimated,budget,cache:Record<string,boolean>,elapsed_ms,degraded:string[]}。Candidate = {id,text,score,keywords:string[],similarity:number|null,paths:string[],reason,kind,event_at}。未传 budget 时沿用当前 max_tokens，显式预算只能收紧上限。主题词路径表示已命中来源核准的短名称。mode 取 auto/keyword/dense/hybrid/deep。默认 keyword 且关闭 rerank，完全本地。其余模式要求明确传 allow_models:true。
 - `lifecycle` {days?:number} → {curves:[{kind,half_life,fading_days,dormant_days,archive_days}],upcoming:Memory[],protected:Memory[],jobs:Job[],forecast:{active,fading,dormant,archived}}。默认 30 天。公式为 2^(-天数/半衰期)，强化后用实际动态半衰期或本地模拟倍率，阈值 0.5/0.125/0.03125。
 - `usage` {start?,end?,persona_id?,model?,task?} → {input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep,cache_read:number|null,cache_miss:number|null,cache_rate,p50,p95,p99,queue,db_bytes,index_bytes,failures,degraded,calls,trend:[{day,input,output,estimated_input,estimated_output,injected,embedding,rerank,extract,deep}],tasks:string[],models:string[]}。task 可选 recall/extract/embedding/rerank/deep/tool。只聚合插件任务，未知的供应商缓存统计为 null，旧聊天用量不进入聚合、筛选或趋势

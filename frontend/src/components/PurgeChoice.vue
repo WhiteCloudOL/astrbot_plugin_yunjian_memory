@@ -21,6 +21,7 @@ const picked = shallowRef<PurgeOption>()
 const keyword = ref('')
 let sequence = 0
 let timer: ReturnType<typeof setTimeout> | undefined
+let controller: AbortController | undefined
 function option(row: PurgeOption): Option {
   const identity = row.identity
   const group = props.field === 'source_session_id' && !!identity?.group_id
@@ -55,6 +56,9 @@ const options = computed(() => {
 })
 function load(q = '', append = false, defer = false) {
   clearTimeout(timer)
+  controller?.abort()
+  controller = new AbortController()
+  const signal = controller.signal
   const current = ++sequence
   if (!append) items.value = []
   if (!defer && !append) recent.value = []
@@ -68,12 +72,16 @@ function load(q = '', append = false, defer = false) {
   timer = setTimeout(
     async () => {
       try {
-        const result = await post('purge_options', {
-          field: props.field,
-          filters,
-          q,
-          after: append ? items.value.at(-1)?.value || '' : '',
-        })
+        const result = await post(
+          'purge_options',
+          {
+            field: props.field,
+            filters,
+            q,
+            after: append ? items.value.at(-1)?.value || '' : '',
+          },
+          signal,
+        )
         if (current !== sequence) return
         items.value = [...items.value, ...result.items]
         if (!q) recent.value = items.value
@@ -92,10 +100,13 @@ function change(v: string) {
   value.value = v
   keyword.value = ''
 }
-onBeforeUnmount(() => {
+function close() {
   sequence++
+  controller?.abort()
+  busy.value = false
   clearTimeout(timer)
-})
+}
+onBeforeUnmount(close)
 </script>
 <template>
   <label class="field"
@@ -113,6 +124,7 @@ onBeforeUnmount(() => {
       :more="more"
       :error="error"
       @open="load()"
+      @close="close"
       @search="load($event, false, true)"
       @more="load(keyword, true)"
     />

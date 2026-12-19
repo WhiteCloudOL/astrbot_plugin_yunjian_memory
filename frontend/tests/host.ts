@@ -102,6 +102,7 @@ export class Sandbox {
   providers: Model[] = models
   user = person(0)
   profiles?: ReturnType<typeof person>[]
+  network?: Routes['graph'][1]
   constructor(readonly page: Page) {}
 
   pauseResponses() {
@@ -348,6 +349,7 @@ export class Sandbox {
       case 'person':
         return {
           person: this.user,
+          graph_focus: this.network?.nodes[0]?.id,
           memories: recent,
           relations: [{ name: '阿昀', kind: 'person', relation: '摄影搭档', memory_id: 2 }],
           history: trend.map((d) => ({ day: d.day, count: d.new })),
@@ -358,6 +360,23 @@ export class Sandbox {
         return { person: this.user }
       }
       case 'graph': {
+        if (this.network) {
+          const { edges, ...rest } = this.network
+          const snapshot = 'a'.repeat(64)
+          if ('snapshot' in request.body && request.body.snapshot === snapshot)
+            return { unchanged: true, snapshot }
+          const index = (id: string) => rest.nodes.findIndex((n) => n.id === id)
+          const links = edges.map((e) => [
+            index(e.source),
+            index(e.target),
+            e.label,
+            e.kind,
+            e.count,
+            e.memory_ids,
+            e.via?.map(index),
+          ])
+          return { ...rest, links, snapshot }
+        }
         if (!this.rows.length) return { nodes: [], edges: [], truncated: false }
         const graph = exampleGraph()
         if (this.large) {

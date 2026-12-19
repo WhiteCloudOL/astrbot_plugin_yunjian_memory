@@ -14,16 +14,24 @@ import {
   Plus,
   Tag,
   UserRound,
+  UsersRound,
 } from '@lucide/vue'
-import { arrange, nodeColor, type MapNode, type MapEdge } from '../network'
+import { arrange, nodeColor, nodeLabel, type MapNode, type MapEdge } from '../network'
 import type { Graph } from '../types'
 import { compact } from '../format'
-import { qqName, requestQQ } from '../qq'
+import { isQQ, requestQQ } from '../qq'
 
-const props = defineProps<{ graph: Graph; selected: string; neighbors: string[]; path: string[] }>()
+const props = defineProps<{
+  graph: Graph
+  selected: string
+  neighbors: string[]
+  path: string[]
+  witnesses: string[]
+}>()
 const emit = defineEmits<{ select: [id: string] }>()
 const icons = {
   person: UserRound,
+  group: UsersRound,
   event: CalendarDays,
   place: MapPin,
   project: BriefcaseBusiness,
@@ -32,61 +40,118 @@ const icons = {
   memory: BookOpen,
 }
 const view = ref<SVGSVGElement>()
+const scene = ref<SVGGElement>()
 const width = ref(760)
 const height = ref(530)
 const layout = shallowRef<{ nodes: MapNode[]; edges: MapEdge[] }>({ nodes: [], edges: [] })
 const preparing = ref(true)
 const zoom = ref(1)
+const portrait = ref(false)
 const tx = ref(0)
 const ty = ref(0)
 const hover = ref('')
 let observer: ResizeObserver | undefined
 let sequence = 0
 
+// Transform the scene once per frame. Reflow labels and hit targets at rest.
+let frame = 0
+let settle: ReturnType<typeof setTimeout> | undefined
+let dx = 0
+let dy = 0
+let ratio = 1
+let movedNode = false
+function draw() {
+  frame = 0
+  if (movedNode) {
+    triggerRef(layout)
+    movedNode = false
+  }
+  if (dx || dy || ratio !== 1)
+    scene.value?.setAttribute('transform', `translate(${dx} ${dy}) scale(${ratio})`)
+  else scene.value?.removeAttribute('transform')
+}
+function commitView() {
+  clearTimeout(settle)
+  if (frame) cancelAnimationFrame(frame)
+  frame = 0
+  if (movedNode) {
+    triggerRef(layout)
+    movedNode = false
+  }
+  scene.value?.removeAttribute('transform')
+  if (!dx && !dy && ratio === 1) return
+  tx.value = tx.value * ratio + dx
+  ty.value = ty.value * ratio + dy
+  zoom.value *= ratio
+  dx = dy = 0
+  ratio = 1
+}
+function preview(x: number, y: number, factor: number, panX = 0, panY = 0) {
+  const next = Math.max(0.09 / zoom.value, Math.min(3.2 / zoom.value, ratio * factor))
+  dx = x + ((dx - x) * next) / ratio + panX
+  dy = y + ((dy - y) * next) / ratio + panY
+  ratio = next
+  if (ratio > 2.5 || ratio < 0.4) commitView()
+  else if (!frame) frame = requestAnimationFrame(draw)
+}
+
 function fit() {
+  commitView()
   const ns = layout.value.nodes
   if (!ns.length) return
   const minX = Math.min(...ns.map((n) => n.x - n.r))
   const maxX = Math.max(...ns.map((n) => n.x + n.r))
   const minY = Math.min(...ns.map((n) => n.y - n.r))
   const maxY = Math.max(...ns.map((n) => n.y + n.r))
-  zoom.value = Math.max(
-    0.09,
-    Math.min(1.3, (width.value - 108) / (maxX - minX), (height.value - 122) / (maxY - minY)),
-  )
-  tx.value = width.value / 2 - ((minX + maxX) * zoom.value) / 2
-  ty.value = height.value / 2 - ((minY + maxY) * zoom.value) / 2
+  const narrow = width.value < 520
+  const w = width.value - (narrow ? 46 : 108)
+  const h = height.value - (narrow ? 104 : 122)
+  const normal = Math.min(w / (maxX - minX), h / (maxY - minY))
+  const swapped = Math.min(w / (maxY - minY), h / (maxX - minX))
+  // Reuse the same positions in a tall viewport without running the forces again.
+  portrait.value = narrow && swapped > normal * 1.08
+  zoom.value = Math.max(0.09, Math.min(1.3, portrait.value ? swapped : normal))
+  const cx = ((minX + maxX) * zoom.value) / 2
+  const cy = ((minY + maxY) * zoom.value) / 2
+  tx.value = width.value / 2 - (portrait.value ? cy : cx)
+  ty.value = height.value / 2 - (portrait.value ? cx : cy) - (narrow ? 21 : 0)
 }
 function focus(id: string) {
+  commitView()
   const n = layout.value.nodes.find((v) => v.id === id)
   if (!n) return
   zoom.value = Math.max(zoom.value, 1)
-  tx.value = width.value / 2 - n.x * zoom.value
-  ty.value = height.value / 2 - n.y * zoom.value
+  tx.value = width.value / 2 - (portrait.value ? n.y : n.x) * zoom.value
+  ty.value = height.value / 2 - (portrait.value ? n.x : n.y) * zoom.value
 }
 defineExpose({ focus, fit })
 function scale(multiplier: number, x = width.value / 2, y = height.value / 2) {
+  commitView()
   const next = Math.max(0.09, Math.min(3.2, zoom.value * multiplier))
   tx.value = x - ((x - tx.value) * next) / zoom.value
   ty.value = y - ((y - ty.value) * next) / zoom.value
   zoom.value = next
 }
 function wheel(event: WheelEvent) {
+  if (pointers.size || !event.deltaY) return
   const box = view.value!.getBoundingClientRect()
-  scale(Math.exp(-Math.sign(event.deltaY) * 0.14), event.clientX - box.left, event.clientY - box.top)
+  preview(event.clientX - box.left, event.clientY - box.top, Math.exp(-Math.sign(event.deltaY) * 0.14))
+  clearTimeout(settle)
+  settle = setTimeout(commitView, 110)
 }
 
 const screen = computed(() =>
   layout.value.nodes.map((n) => {
-    const x = n.x * zoom.value + tx.value
-    const y = n.y * zoom.value + ty.value
+    const x = (portrait.value ? n.y : n.x) * zoom.value + tx.value
+    const y = (portrait.value ? n.x : n.y) * zoom.value + ty.value
     const r = Math.max(5, Math.min(40, n.r * Math.pow(zoom.value, 0.6)))
-    return { ...n, label: n.identity ? qqName(n.identity) : n.label, x, y, r }
+    return { ...n, label: nodeLabel(n), x, y, r }
   }),
 )
 const positions = computed(() => new Map(screen.value.map((n) => [n.id, n])))
 const highlighted = computed(
-  () => new Set(props.path.length ? props.path : [props.selected, ...props.neighbors]),
+  () =>
+    new Set(props.path.length ? [...props.path, ...props.witnesses] : [props.selected, ...props.neighbors]),
 )
 const focusId = computed(() => hover.value || props.selected)
 const connections = computed(() =>
@@ -96,10 +161,12 @@ const connections = computed(() =>
     let active = !!((props.selected || hover.value) && [a.id, b.id].some((id) => id === focusId.value))
     if (props.path.length)
       active =
-        props.path.includes(a.id) &&
-        props.path.includes(b.id) &&
-        Math.abs(props.path.indexOf(a.id) - props.path.indexOf(b.id)) === 1
-    return { a, b, active }
+        (props.path.includes(a.id) &&
+          props.path.includes(b.id) &&
+          Math.abs(props.path.indexOf(a.id) - props.path.indexOf(b.id)) === 1) ||
+        (props.witnesses.includes(a.id) && props.path.includes(b.id)) ||
+        (props.witnesses.includes(b.id) && props.path.includes(a.id))
+    return { a, b, active, kind: e.kind, width: Math.min(3.4, 1.25 + Math.log2(e.count || 1) * 0.6) }
   }),
 )
 const labels = computed(() => {
@@ -108,27 +175,44 @@ const labels = computed(() => {
       ? 10000
       : highlighted.value.has(n.id)
         ? 1000 + n.degree
-        : n.degree + (n.kind === 'memory' ? 0 : 4)
+        : n.degree + (n.kind === 'group' ? 90 : n.kind === 'person' ? 12 : n.kind === 'memory' ? 0 : 4)
   const placed: { x: number; y: number; half: number }[] = []
   const out: { id: string; x: number; y: number; label: string; emphasis: boolean }[] = []
   for (const n of [...screen.value].sort((a, b) => priority(b) - priority(a))) {
-    const emphasis = n.id === focusId.value || props.path.includes(n.id)
+    const emphasis = n.id === focusId.value || props.path.includes(n.id) || props.witnesses.includes(n.id)
     if (n.x < 0 || n.x > width.value || n.y < 0 || n.y > height.value) continue
     if (!emphasis && n.r < 10) continue
     const label = compact(n.label, emphasis ? 12 : 7)
     const half = Math.min([...label].length * 6.7 + 5, width.value / 2 - 2)
     const x = Math.max(half, Math.min(width.value - half, n.x))
-    const y = n.y + n.r + 17 > height.value - (x - half < 215 ? 65 : 8) ? n.y - n.r - 14 : n.y + n.r + 17
-    if (
-      n.id !== focusId.value &&
-      (placed.some((l) => Math.abs(l.y - y) < 17 && Math.abs(l.x - x) < l.half + half) ||
-        screen.value.some(
-          (m) => m.id !== n.id && Math.abs(m.y - y + 4) < m.r + 7 && Math.abs(m.x - x) < m.r + half,
-        ))
+    const spots = [
+      { x, y: n.y + n.r + 15 },
+      { x, y: n.y - n.r - 8 },
+    ]
+    if (n.kind === 'group' || emphasis) {
+      for (const shift of [-half * 0.58, half * 0.58]) {
+        spots.push({ x: x + shift, y: spots[0].y }, { x: x + shift, y: spots[1].y })
+      }
+      spots.push({ x: n.x - n.r - half - 4, y: n.y + 4 }, { x: n.x + n.r + half + 4, y: n.y + 4 })
+    }
+    const safe = spots.filter(
+      ({ x, y }) =>
+        x >= half && x <= width.value - half && y >= 13 && y <= height.value - (x - half < 215 ? 65 : 8),
     )
-      continue
-    placed.push({ x, y, half })
-    out.push({ x, y, id: n.id, label, emphasis })
+    const spot =
+      safe.find(
+        ({ x, y }) =>
+          !placed.some((l) => Math.abs(l.y - y) < 17 && Math.abs(l.x - x) < l.half + half) &&
+          !screen.value.some(
+            (m) =>
+              m.id !== n.id &&
+              Math.max(0, Math.abs(m.y - y + 4) - 7) ** 2 + Math.max(0, Math.abs(m.x - x) - half) ** 2 <
+                m.r ** 2,
+          ),
+      ) ?? (n.id === focusId.value ? safe[0] : undefined)
+    if (!spot) continue
+    placed.push({ ...spot, half })
+    out.push({ ...spot, id: n.id, label, emphasis })
   }
   return out
 })
@@ -140,7 +224,7 @@ watch(labels, (shown) => {
   const next = new Set<string>()
   for (const node of shown) {
     const identity = positions.value.get(node.id)?.identity
-    if (!identity) continue
+    if (!identity || !isQQ(identity)) continue
     const key = JSON.stringify(identity)
     next.add(key)
     if (!visibleNames.has(key)) {
@@ -168,6 +252,7 @@ function point(event: PointerEvent) {
 }
 function start(event: PointerEvent, id?: string) {
   if (event.button !== 0 || pointers.size >= 2) return
+  commitView()
   const p = point(event)
   view.value!.setPointerCapture(event.pointerId)
   pointers.set(event.pointerId, p)
@@ -185,31 +270,37 @@ function move(event: PointerEvent) {
   pointers.set(event.pointerId, p)
   if (pointers.size === 2) {
     const pair = [...pointers.values()]
-    scale(
+    preview(
+      (previous[0].x + previous[1].x) / 2,
+      (previous[0].y + previous[1].y) / 2,
       distance(pair) / Math.max(2, distance(previous)),
-      (pair[0].x + pair[1].x) / 2,
-      (pair[0].y + pair[1].y) / 2,
+      (p.x - old.x) / 2,
+      (p.y - old.y) / 2,
     )
     return
   }
   if (!drag.moved && distance([p, drag.initial]) < 4) return
   drag.moved = true
   if (drag.node) {
-    drag.node.x += (p.x - old.x) / zoom.value
-    drag.node.y += (p.y - old.y) / zoom.value
-    triggerRef(layout)
+    const horizontal = (p.x - old.x) / zoom.value
+    const vertical = (p.y - old.y) / zoom.value
+    drag.node.x += portrait.value ? vertical : horizontal
+    drag.node.y += portrait.value ? horizontal : vertical
+    movedNode = true
+    if (!frame) frame = requestAnimationFrame(draw)
   } else {
-    tx.value += p.x - old.x
-    ty.value += p.y - old.y
+    preview(0, 0, 1, p.x - old.x, p.y - old.y)
   }
 }
 function end(event: PointerEvent) {
   if (!pointers.has(event.pointerId)) return
+  commitView()
   if (event.type === 'pointerup' && drag && !drag.moved) emit('select', drag.node?.id ?? '')
   pointers.delete(event.pointerId)
   if (!pointers.size) drag = undefined
 }
 function keyboard(e: KeyboardEvent) {
+  commitView()
   if (e.key === '+') scale(1.2)
   else if (e.key === '-') scale(0.83)
   else if (e.key === 'Home') fit()
@@ -245,6 +336,8 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   ++sequence
+  clearTimeout(settle)
+  cancelAnimationFrame(frame)
   observer?.disconnect()
 })
 </script>
@@ -265,65 +358,69 @@ onBeforeUnmount(() => {
       @pointercancel="end"
       @lostpointercapture="end"
     >
-      <g aria-hidden="true" class="edges">
-        <line
-          v-for="({ a, b, active }, i) of connections"
-          :key="i"
-          :x1="a.x"
-          :x2="b.x"
-          :y1="a.y"
-          :y2="b.y"
-          :class="{ on: active, muted: !!selected && !active }"
-        />
-      </g>
-      <g
-        v-for="n in screen"
-        :key="n.id"
-        class="node"
-        role="button"
-        :aria-label="n.label"
-        :aria-pressed="selected === n.id"
-        tabindex="0"
-        :style="{ color: nodeColor[n.kind] }"
-        :class="{ fade: selected && !highlighted.has(n.id) && hover !== n.id }"
-        :transform="'translate(' + n.x + ',' + n.y + ')'"
-        @pointerdown.stop="start($event, n.id)"
-        @pointerenter="hover = n.id"
-        @pointerleave="hover = ''"
-        @keydown.enter.stop.prevent="emit('select', n.id)"
-        @keydown.space.stop.prevent="emit('select', n.id)"
-      >
-        <title>{{ n.label }}</title>
-        <circle :r="Math.max(n.r + 5, 12)" class="target" fill="transparent" />
-        <circle
-          v-if="n.id === focusId || path.includes(n.id)"
-          :r="n.r + 7"
-          fill="currentColor"
-          fill-opacity=".17"
-          stroke="currentColor"
-          stroke-width="1.4"
-        />
-        <circle :r="n.r" fill="currentColor" stroke="var(--surface)" stroke-width="2.4" />
-        <component
-          v-if="n.r > 10"
-          :is="icons[n.kind] ?? Box"
-          :x="-n.r * 0.53"
-          :y="-n.r * 0.53"
-          :size="n.r * 1.06"
-          stroke="var(--surface)"
-        />
-      </g>
-      <g class="node-label" aria-hidden="true">
-        <text
-          v-for="n in labels"
+      <g ref="scene">
+        <g aria-hidden="true" class="edges">
+          <line
+            v-for="({ a, b, active, kind, width }, i) of connections"
+            :key="i"
+            v-memo="[a.x, a.y, b.x, b.y, active, kind, width, !!selected]"
+            :x1="a.x"
+            :x2="b.x"
+            :y1="a.y"
+            :y2="b.y"
+            :class="[kind, { on: active, muted: !!selected && !active }]"
+            :style="{ strokeWidth: active ? Math.max(width, 2.5) : width }"
+          />
+        </g>
+        <g
+          v-for="n in screen"
           :key="n.id"
-          :x="n.x"
-          :y="n.y"
-          text-anchor="middle"
-          :class="{ faded: selected && !highlighted.has(n.id), bold: n.emphasis }"
+          class="node"
+          role="button"
+          :aria-label="n.label"
+          :aria-pressed="selected === n.id"
+          tabindex="0"
+          :style="{ color: nodeColor[n.kind] }"
+          :class="{ fade: selected && !highlighted.has(n.id) && hover !== n.id }"
+          :transform="'translate(' + n.x + ',' + n.y + ')'"
+          @pointerdown.stop="start($event, n.id)"
+          @pointerenter="hover = n.id"
+          @pointerleave="hover = ''"
+          @keydown.enter.stop.prevent="emit('select', n.id)"
+          @keydown.space.stop.prevent="emit('select', n.id)"
         >
-          {{ n.label }}
-        </text>
+          <title>{{ n.label }}</title>
+          <circle :r="Math.max(n.r + 5, 12)" class="target" fill="transparent" />
+          <circle
+            v-if="n.id === focusId || path.includes(n.id) || witnesses.includes(n.id)"
+            :r="n.r + 7"
+            fill="currentColor"
+            fill-opacity=".17"
+            stroke="currentColor"
+            stroke-width="1.4"
+          />
+          <circle :r="n.r" fill="currentColor" stroke="var(--surface)" stroke-width="2.4" />
+          <component
+            v-if="n.r > 10"
+            :is="icons[n.kind] ?? Box"
+            :x="-n.r * 0.53"
+            :y="-n.r * 0.53"
+            :size="n.r * 1.06"
+            stroke="var(--surface)"
+          />
+        </g>
+        <g class="node-label" aria-hidden="true">
+          <text
+            v-for="n in labels"
+            :key="n.id"
+            :x="n.x"
+            :y="n.y"
+            text-anchor="middle"
+            :class="{ faded: selected && !highlighted.has(n.id), bold: n.emphasis }"
+          >
+            {{ n.label }}
+          </text>
+        </g>
       </g>
     </svg>
     <div v-if="preparing" class="preparing row"><LoaderCircle class="spin" />正在排列节点</div>
@@ -384,6 +481,19 @@ onBeforeUnmount(() => {
 .edges line {
   stroke: color-mix(in srgb, var(--plot-gray) 58%, transparent);
   stroke-width: 1.3;
+}
+.edges .origin {
+  stroke: color-mix(in srgb, var(--plot-gray) 24%, transparent);
+}
+.edges .coevent {
+  stroke: color-mix(in srgb, var(--plot-blue) 68%, transparent);
+}
+.edges .appearance {
+  stroke: color-mix(in srgb, #198660 46%, transparent);
+}
+.edges .shared {
+  stroke: #198660;
+  stroke-dasharray: 6 4;
 }
 .edges line.on {
   stroke: var(--primary);

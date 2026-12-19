@@ -15,14 +15,14 @@ import {
 import { post, useLoad } from '../api'
 import { dayText, numberText, percent } from '../format'
 import { states, types, type MemoryKind } from '../types'
-import { changed, go } from '../workspace'
+import { changed, refreshing, go } from '../workspace'
 import JobList from '../components/JobList.vue'
 import MemoryLinks from '../components/MemoryLinks.vue'
 import State from '../components/State.vue'
 import TrendChart from '../components/TrendChart.vue'
 
 const days = ref(30)
-const lifecycle = useLoad(() => post('lifecycle', { days: days.value }))
+const lifecycle = useLoad((signal) => post('lifecycle', { days: days.value }, signal))
 const kind = ref<MemoryKind>('episode')
 const multiplier = ref(2)
 const curve = computed(
@@ -55,7 +55,7 @@ function setDay(n: number) {
   days.value = n
   void lifecycle.run(true)
 }
-watch(changed, () => void lifecycle.run(true))
+watch([changed, refreshing], () => void lifecycle.run(true))
 </script>
 <template>
   <div class="page">
@@ -216,7 +216,7 @@ watch(changed, () => void lifecycle.run(true))
 .top {
   grid-template-columns: minmax(0, 1.65fr) minmax(290px, 1fr);
 }
-.panel-head .choice {
+.panel-head :deep(.choice) {
   width: auto;
   max-width: 150px;
 }

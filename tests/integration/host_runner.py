@@ -466,6 +466,58 @@ async def check(
         ] == "雨帆"
         graph = await post("graph")
         assert graph["nodes"] and graph["edges"]
+        room_records = []
+        for gid in ("hiking", "art"):
+            example = {
+                **identity,
+                "group_id": gid,
+                "conversation_id": gid,
+                "source_session_id": f"{identity['adapter_id']}:GroupMessage:{gid}",
+            }
+            added = await post(
+                "save",
+                {
+                    "identity": example,
+                    "text": f"雨帆参加了 {gid} 的展览",
+                    "kind": "episode",
+                },
+            )
+            room_records.append(added["memory"]["id"])
+        await post("graph", {"kind": "group"}, username="viewer", expected=403)
+        local = await post("graph", {"group_id": "art"})
+        room = next(n for n in local["nodes"] if n["kind"] == "group")
+        assert not any(e.get("kind") == "shared" for e in local["edges"])
+        opened = await post("graph", {"focus": room["id"]})
+        assert any(
+            e.get("kind") == "shared" and set(e["memory_ids"]) == set(room_records)
+            for e in opened["edges"]
+        )
+        scope = {"focus": room["id"], "snapshot": ""}
+        packed = await post("graph", scope)
+        assert "edges" not in packed
+        nodes = packed["nodes"]
+        link = next(row for row in packed["links"] if row[3] == "shared")
+        assert {nodes[i]["kind"] for i in link[:2]} == {"group"}
+        assert set(link[5]) == set(room_records)
+        assert [nodes[i]["kind"] for i in link[6]] == ["person"]
+        scope["snapshot"] = packed["snapshot"]
+        assert await post("graph", scope) == {
+            "snapshot": packed["snapshot"],
+            "unchanged": True,
+        }
+        await post("graph", scope, username="viewer", expected=403)
+        home = await post("overview", {"snapshot": ""})
+        refreshed = await post("overview", {"snapshot": home["snapshot"]})
+        assert (
+            refreshed["unchanged"] and "recent" not in refreshed and "jobs" in refreshed
+        )
+        await post("batch", {"ids": room_records, "action": "delete", "confirm": True})
+        assert not (await post("graph", {"focus": room["id"]}))["nodes"]
+        after = await post("graph", scope)
+        assert after["snapshot"] != packed["snapshot"] and after["nodes"] == []
+        print(
+            "Graph room selection, shared account, authorization and cache invalidation: OK"
+        )
         assert (await post("lifecycle", {"days": 90}))["curves"]
         assert (await post("diagnostics"))["schema_version"] >= 1
         before = await post("usage")

@@ -501,10 +501,110 @@ test('graph highlights real paths, follows links and bounds a large neighborhood
   await f.getByLabel('用户 ID').fill('mori')
   await button(f, '应用').click()
   await expect(f.locator('.node')).toHaveCount(250)
+  await f.getByLabel('定位节点').click()
+  const options = f.getByRole('option')
+  expect(await options.count()).toBeLessThan(250)
+  const search = f.getByLabel('搜索选项')
+  await search.fill('演示节点 249')
+  await expect(options).toHaveCount(1)
+  await options.first().click()
+  await expect(f.locator('.node[aria-pressed="true"]')).toHaveAttribute('aria-label', '演示节点 249')
   await expect(f.getByText(/仅显示局部/)).toBeVisible()
-  expect(host.requests('graph').at(-1)).toEqual({ user_id: 'mori', limit: 250 })
+  expect(host.requests('graph').at(-1)).toEqual({ user_id: 'mori', limit: 250, snapshot: '' })
   await button(f.locator('.kinds'), '项目').click()
   await expect.poll(() => host.requests('graph').at(-1)?.kind).toBe('project')
+})
+
+test('navigation reuses a pending graph and drops unused large transfers', async ({ host }) => {
+  const f = await host.open()
+  const release = host.pauseResponses()
+  try {
+    await navigate(f, '图谱', '.graph-box')
+    await expect.poll(() => host.requests('graph').length).toBe(1)
+    await navigate(f, '设置', '.page-head')
+    await navigate(f, '用量', '.page-head')
+    await navigate(f, '图谱', '.graph-box')
+    expect(host.requests('settings')).toHaveLength(0)
+    expect(host.requests('usage')).toHaveLength(0)
+  } finally {
+    release()
+  }
+  await expect(f.locator('.node').first()).toBeVisible()
+  expect(host.requests('graph')).toHaveLength(1)
+  expect(host.requests('settings')).toHaveLength(0)
+  expect(host.requests('usage')).toHaveLength(0)
+})
+
+test('profile graph traces joint events and both sides of a shared group connection', async ({
+  host,
+  page,
+}) => {
+  const alice = 'p:a:demo',
+    bob = 'p:b:demo'
+  const x = 'g:["demo","a","bot","demo","101"]',
+    y = 'g:["demo","a","bot","demo","102"]'
+  host.network = {
+    nodes: [
+      { id: alice, label: '晴', kind: 'person', memory_id: null, detail: '' },
+      { id: bob, label: '雨', kind: 'person', memory_id: null, detail: '' },
+      { id: x, label: '一群', kind: 'group', memory_id: null, detail: '' },
+      { id: y, label: '二群', kind: 'group', memory_id: null, detail: '' },
+      { id: 'm:memory:1', label: '活动', kind: 'event', memory_id: 1, detail: '晴与雨讨论相机' },
+      { id: 'm:memory:2', label: '分享', kind: 'event', memory_id: 2, detail: '雨分享摄影经验' },
+    ],
+    edges: [
+      { source: alice, target: bob, kind: 'coevent', label: '共同事件', memory_ids: [1], count: 1 },
+      { source: bob, target: x, kind: 'appearance', label: '群内记录', memory_ids: [1], count: 1 },
+      { source: bob, target: y, kind: 'appearance', label: '群内记录', memory_ids: [2], count: 1 },
+      {
+        source: x,
+        target: y,
+        kind: 'shared',
+        label: '共同参与者',
+        memory_ids: [1, 2],
+        via: [bob],
+        count: 1,
+      },
+      { source: alice, target: 'm:memory:1', kind: 'participant', label: '参与' },
+      { source: bob, target: 'm:memory:2', kind: 'participant', label: '参与' },
+    ],
+    truncated: false,
+  }
+  const f = await host.open()
+  await navigate(f, '人物', '.profile')
+  await f.locator('.profile').first().click()
+  await button(f, '查看关系图谱').click()
+  await expect(f.locator('.node')).toHaveCount(6)
+  expect(host.requests('graph').at(-1)?.focus).toBe(alice)
+  await button(f, '查看关联依据 · 雨').click()
+  await f.locator('.sources').getByText('晴与雨讨论相机').click()
+  await expect(f.locator('.body-text')).toHaveText(sample(0).text)
+  await button(f, '关闭').click()
+  await button(f, '只看人物与群聊').click()
+  await expect(f.locator('.node')).toHaveCount(4)
+  await pick(f.getByLabel('定位节点'), x)
+  await button(f, '查看关联依据 · 二群').click()
+  await expect(f.locator('.sources')).toContainText('一群 · 晴与雨讨论相机')
+  await expect(f.locator('.sources')).toContainText('二群 · 雨分享摄影经验')
+  await expect(f.locator('.edges line.shared.on')).toHaveCount(1)
+  await expect(f.locator('.edges line.appearance.on')).toHaveCount(2)
+  await button(f, '放大').click()
+  const before = await f.locator('.map-controls span').innerText()
+  await button(f, '刷新页面数据').click()
+  await expect.poll(() => host.requests('graph').at(-1)).toMatchObject({ snapshot: 'a'.repeat(64) })
+  await expect(f.locator('.canvas')).toHaveAttribute('aria-busy', 'false')
+  await expect(f.locator('.map-controls span')).toHaveText(before)
+  await expect(f.locator('.edges line.shared.on')).toHaveCount(1)
+  await expect(f.locator('.sources')).toContainText('二群 · 雨分享摄影经验')
+  await button(f, '展开关联').click()
+  await expect.poll(() => host.requests('graph').at(-1)?.focus).toBe(x)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await button(f, '范围与数量').click()
+  await f.getByLabel('群聊 ID').fill('101')
+  await button(f, '应用').click()
+  await expect.poll(() => host.requests('graph').at(-1)?.group_id).toBe('101')
+  await expect(f.locator('.node')).toHaveCount(4)
+  expect(await f.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 
 test('recent lab identities switch both the chat form and the submitted scope', async ({ host }) => {
@@ -637,7 +737,10 @@ test('lifecycle simulation is read-only, usage separates estimates and sends loc
   await multiplier.press('ArrowRight')
   await expect(multiplier).toHaveValue('2.25')
   await expect(f.locator('.forecast .counts')).toHaveAttribute('aria-busy', 'false')
-  expect(host.requests('lifecycle')).toEqual([{ days: 30 }, { days: 365 }])
+  expect(host.requests('lifecycle')).toEqual([
+    { days: 30, snapshot: '' },
+    { days: 365, snapshot: '' },
+  ])
   expect(host.requests('configure')).toHaveLength(0)
   await button(f, '调整半衰期').click()
   await expect(f.locator('[data-setting=half_episode] input')).toBeFocused()
@@ -659,6 +762,7 @@ test('lifecycle simulation is read-only, usage separates estimates and sends loc
   await button(f, '估算').click()
   await expect(f.getByText('估算输入')).toBeVisible()
   expect(host.requests('usage').at(-1)).toEqual({
+    snapshot: '',
     persona_id: '云朵',
     model: 'bge-text',
     task: 'embedding',

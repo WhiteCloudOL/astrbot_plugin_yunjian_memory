@@ -5,11 +5,11 @@ import { computed, ref } from 'vue'
 import { CircleAlert } from '@lucide/vue'
 import { post } from '../api'
 import { compact, memoryOwner, percent } from '../format'
-import { speakerLabels, scopes, type BatchAction, type Memory } from '../types'
+import { speakerLabels, scopes, type BatchAction, type MemoryRow } from '../types'
 import { confirmAction, mutate, mutation, notify } from '../workspace'
 import DialogFrame from './DialogFrame.vue'
 
-const props = defineProps<{ items: Memory[]; action: BatchAction }>()
+const props = defineProps<{ items: MemoryRow[]; action: BatchAction }>()
 const emit = defineEmits<{ close: [] }>()
 const names = {
   delete: '彻底删除',
@@ -35,7 +35,7 @@ const issue = computed(() => {
   if (props.items.some((m) => m.subject !== first.subject)) return '所选记录的说话方不同，请分开整理'
   if (first.subject === 'reported' && props.items.some((m) => m.subject_name !== first.subject_name))
     return '转述涉及的当事人不同，请分开整理'
-  const keys: (keyof Memory)[] = [
+  const keys: (keyof MemoryRow)[] = [
     'platform_id',
     'adapter_id',
     'bot_id',

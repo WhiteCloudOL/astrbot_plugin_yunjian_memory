@@ -17,7 +17,7 @@ import {
 import { post, useLoad } from '../api'
 import { bounds, bytes, chartDays, duration, inputDate, numberText, percent } from '../format'
 import { taskLabels, type Routes, type TokenUsage } from '../types'
-import { changed, go, personaOptions } from '../workspace'
+import { changed, refreshing, go, personaOptions } from '../workspace'
 import State from '../components/State.vue'
 import TrendChart from '../components/TrendChart.vue'
 
@@ -33,7 +33,7 @@ const persona = ref('')
 const model = ref('')
 const task = ref('')
 const selected = shallowRef<Routes['usage'][0]>(bounds(start.value, end.value))
-const usage = useLoad(() => post('usage', selected.value))
+const usage = useLoad((signal) => post('usage', selected.value, signal))
 const data = computed(() => usage.value!)
 const modelList = computed(() => usage.value?.models ?? [])
 const tasks = computed(() => usage.value?.tasks ?? [])
@@ -73,7 +73,7 @@ function search() {
     model: model.value,
     task: task.value,
   }
-  void usage.run()
+  void usage.run(true)
 }
 function reset() {
   persona.value = ''
@@ -83,7 +83,7 @@ function reset() {
   end.value = today
   search()
 }
-watch(changed, () => void usage.run())
+watch([changed, refreshing], () => void usage.run(true))
 </script>
 <template>
   <div class="page">

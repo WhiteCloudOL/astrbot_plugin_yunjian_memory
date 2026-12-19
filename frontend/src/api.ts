@@ -1,5 +1,6 @@
 import { onMounted, onScopeDispose, ref, shallowReactive } from 'vue'
 import type { Routes } from './types'
+import { invalidateReads, readPage } from './reads'
 
 interface Host {
   ready(): Promise<{ target: string; isDark: boolean }>
@@ -15,6 +16,7 @@ declare global {
 
 let session = 0
 export const locked = ref('')
+export const loadingViews = ref(0)
 export const hostDark = ref(globalThis.document?.documentElement.dataset.theme === 'dark')
 
 export function explain(err: unknown) {
@@ -51,6 +53,7 @@ export async function connect() {
   const bridge = window.AstrBotPluginView
   if (!bridge) throw new Error('请从 AstrBot 管理面板的扩展功能中打开云笺记忆')
   ++session
+  invalidateReads()
   const ctx = await limited(bridge.ready(), 12000)
   if (ctx.target !== 'plugin_page') throw new Error('请在独立插件页面中打开云笺记忆')
   hostDark.value = ctx.isDark
@@ -62,6 +65,7 @@ export async function connect() {
 export async function post<K extends keyof Routes>(
   endpoint: K,
   payload: Routes[K][0],
+  signal?: AbortSignal,
 ): Promise<Routes[K][1]> {
   const bridge = window.AstrBotPluginView
   const id = session
@@ -74,18 +78,34 @@ export async function post<K extends keyof Routes>(
     const usesModels =
       (endpoint === 'lab' && body.allow_models === true) ||
       ((endpoint === 'memories' || endpoint === 'export') && body.semantic === true)
-    const request = bridge.apiPost<Routes[K][1]>(endpoint, body)
-    const response = usesModels
-      ? await request
-      : await limited(request, endpoint === 'maintenance' ? 120000 : 45000)
-    if (id !== session) throw new Error('当前请求已过期')
-    if (!response || typeof response !== 'object' || Array.isArray(response))
-      throw new Error('响应格式异常，请核对插件前后端版本')
-    return response
+    const send = async (data: Record<string, unknown>) => {
+      if (id !== session || locked.value) throw new Error('当前请求已过期')
+      const request = bridge.apiPost<Record<string, unknown>>(endpoint, data)
+      const response = usesModels
+        ? await request
+        : await limited(request, endpoint === 'maintenance' ? 120000 : 45000)
+      if (id !== session) throw new Error('当前请求已过期')
+      if (!response || typeof response !== 'object' || Array.isArray(response))
+        throw new Error('响应格式异常，请核对插件前后端版本')
+      return response
+    }
+    const writing =
+      ['save', 'batch', 'profile', 'import', 'maintenance', 'rebind_persona', 'configure'].includes(
+        endpoint,
+      ) ||
+      (endpoint === 'purge' && body.confirm === true)
+    const response =
+      writing || usesModels || endpoint === 'lab' || endpoint === 'purge'
+        ? await send(body)
+        : await readPage(endpoint, body, signal, send)
+    if (writing) invalidateReads()
+    return response as Routes[K][1]
   } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error
     const message = explain(error)
     if (id === session && message.startsWith('需要 AstrBot 控制台管理员权限')) {
       ++session
+      invalidateReads()
       locked.value = message
     }
     throw new Error(message)
@@ -93,26 +113,37 @@ export async function post<K extends keyof Routes>(
 }
 
 // A late response must never overwrite a newer filter, identity or detail view.
-export function useLoad<T>(load: () => Promise<T>, immediate = true) {
+export function useLoad<T>(load: (signal: AbortSignal) => Promise<T>, immediate = true) {
   let sequence = 0
+  let controller: AbortController | undefined
+  let disposed = false
   const result = shallowReactive({
     value: null as T | null,
     busy: immediate,
     error: '',
     async run(retain = false) {
+      if (disposed) return false
       const id = ++sequence
+      controller?.abort()
+      controller = new AbortController()
+      const signal = controller.signal
       result.busy = true
       result.error = ''
       if (!retain) result.value = null
+      loadingViews.value++
+      const finish = () => loadingViews.value--
+      signal.addEventListener('abort', finish, { once: true })
       try {
-        const next = await load()
+        const next = await load(signal)
         if (id === sequence) result.value = next
       } catch (e) {
-        if (id === sequence) {
+        if (id === sequence && !(e instanceof DOMException && e.name === 'AbortError')) {
           result.error = explain(e)
           result.value = null
         }
       } finally {
+        signal.removeEventListener('abort', finish)
+        if (!signal.aborted) finish()
         if (id === sequence) result.busy = false
       }
       return id === sequence
@@ -120,6 +151,8 @@ export function useLoad<T>(load: () => Promise<T>, immediate = true) {
   })
   if (immediate) onMounted(() => void result.run())
   onScopeDispose(() => {
+    disposed = true
+    controller?.abort()
     ++sequence
   })
   return result

@@ -38,7 +38,9 @@ def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> st
     }[detail]
     scene = "发言者用 @{实际的sender_id}，每次都写完整 ID。assistant 写作「我」"
     if group:
-        scene += "。按各自发言区分谁求助、谁回应。group_id 是群号，to 是被提及的人，reply_to 是被回复的消息编号"
+        scene += "。group_id 是群号，to 是被提及的人，reply_to 是被回复的消息编号"
+        if grouping:
+            scene += "。把同一件事的求助、回应和进展合写，evidence 列出各方实际参与的消息编号。穿插的其他话题分开记"
     if not grouping:
         example = (
             '输入 1 assistant“好呀，明天我来帮你装书架，到时见”\n输出 {"facts":[{"evidence":[1],"kind":"episode","note":"我明天帮你装书架","importance":0.5,"confidence":0.95}]}'

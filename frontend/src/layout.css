@@ -3,8 +3,37 @@
   top: 0;
   z-index: 20;
   background: var(--nav);
-  backdrop-filter: saturate(145%) blur(24px);
+  backdrop-filter: saturate(125%) blur(10px);
   border-bottom: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
+.topbar.loading::after {
+  content: '';
+  position: absolute;
+  bottom: -1px;
+  left: 0;
+  height: 2px;
+  width: 100%;
+  background: linear-gradient(90deg, transparent, var(--plot-blue), var(--plot-teal), transparent);
+  opacity: 0;
+  pointer-events: none;
+  animation: pending-read 1.5s 160ms ease-in-out infinite;
+}
+@keyframes pending-read {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.1);
+  }
+  45% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+    transform: scaleX(1);
+  }
+}
+.workspace [aria-busy='true'][inert] {
+  opacity: 0.64;
+  transition: opacity var(--ease) 140ms;
 }
 .top-inner,
 .workspace {

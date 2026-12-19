@@ -12,10 +12,21 @@ from ..recall.text import estimate_info
 from ..records import Config, Row, present
 from ..write import KINDS
 from . import forms as f
+from .network import PEOPLE
 
 
-def jobs(conn: sqlite3.Connection, *, include_failures: bool = False) -> list[Row]:
+def jobs(
+    conn: sqlite3.Connection, *, include_failures: bool = False, brief: bool = False
+) -> list[Row]:
     """Read a bounded task history with safe failure categories."""
+    selection = (
+        "WHERE id IN (SELECT id FROM jobs ORDER BY updated_at DESC,id DESC LIMIT 5) "
+        if brief
+        else "WHERE id IN (SELECT id FROM jobs ORDER BY updated_at DESC,id DESC LIMIT 24) "
+        "OR id IN (SELECT id FROM jobs WHERE state='running' ORDER BY updated_at DESC,id DESC LIMIT 16) "
+        "OR id=(SELECT max(id) FROM jobs WHERE kind='summarize') "
+        "OR id IN (SELECT id FROM jobs WHERE state='failed' ORDER BY updated_at DESC,id DESC LIMIT ?) "
+    )
     return [
         dict(r)
         for r in conn.execute(
@@ -27,12 +38,8 @@ def jobs(conn: sqlite3.Connection, *, include_failures: bool = False) -> list[Ro
             "CASE WHEN jobs.kind='summarize' THEN (SELECT count(*) FROM evidence e JOIN jobs w "
             "ON e.job_id=w.id WHERE e.summary_id=jobs.id AND w.state='failed') END AS failed "
             "FROM jobs LEFT JOIN job_reports r ON jobs.id=r.job_id "
-            "WHERE id IN (SELECT id FROM jobs ORDER BY updated_at DESC,id DESC LIMIT 24) "
-            "OR id IN (SELECT id FROM jobs WHERE state='running' ORDER BY updated_at DESC,id DESC LIMIT 16) "
-            "OR id=(SELECT max(id) FROM jobs WHERE kind='summarize') "
-            "OR id IN (SELECT id FROM jobs WHERE state='failed' ORDER BY updated_at DESC,id DESC LIMIT ?) "
-            "ORDER BY updated_at DESC,id DESC",
-            (128 if include_failures else 0,),
+            f"{selection}ORDER BY updated_at DESC,id DESC",
+            () if brief else (128 if include_failures else 0,),
         )
     ]
 
@@ -49,7 +56,9 @@ def storage(conn: sqlite3.Connection) -> Row:
     return {"db_bytes": size, "queue": waiting}
 
 
-def diagnostics(conn: sqlite3.Connection, config: Config) -> Row:
+def diagnostics(
+    conn: sqlite3.Connection, config: Config, *, brief: bool = False
+) -> Row:
     """Expose the latest integrity result without running a scan on every visit."""
     check = conn.execute(
         "SELECT value FROM maintenance WHERE key='integrity'"
@@ -100,9 +109,11 @@ def diagnostics(conn: sqlite3.Connection, config: Config) -> Row:
         warnings.append("今日模型请求配额已用完，待处理窗口将在配额恢复后继续")
     return {
         **storage(conn),
-        "jobs": jobs(conn, include_failures=True),
-        "counter": estimate_info(),
-        "failure_counts": [
+        "jobs": jobs(conn, include_failures=True, brief=brief),
+        "counter": None if brief else estimate_info(),
+        "failure_counts": []
+        if brief
+        else [
             dict(row)
             for row in conn.execute(
                 "SELECT category,total,last_at FROM failure_counts ORDER BY last_at DESC"
@@ -136,8 +147,26 @@ def diagnostics(conn: sqlite3.Connection, config: Config) -> Row:
     }
 
 
-def overview(conn: sqlite3.Connection, access: Access, config: Config) -> Row:
-    """Return a two-week daily trend, current state totals and real source identities."""
+def overview(
+    conn: sqlite3.Connection,
+    access: Access,
+    config: Config,
+    *,
+    brief: bool = False,
+    people_count: int | None = None,
+) -> Row:
+    """Read the current trend, totals, window status and source identities.
+
+    Args:
+        conn: Current read transaction.
+        access: Authenticated dashboard administrator.
+        config: Plugin settings for display and pending work.
+        brief: Limit task history to the five rows visible on the home page.
+        people_count: Previously counted accounts for the same grant and data version.
+
+    Returns:
+        Overview data with live job progress and usage counters.
+    """
     if not access.admin or not access.valid:
         raise PermissionError
     clause, args = access.sql()
@@ -173,10 +202,12 @@ def overview(conn: sqlite3.Connection, access: Access, config: Config) -> Row:
             args,
         ).fetchall()
     )
-    count = conn.execute(
-        f"SELECT count(*) FROM (SELECT 1 FROM memories m WHERE {clause} GROUP BY owner_id,persona_id)",
-        args,
-    ).fetchone()[0]
+    if people_count is None:
+        people_count = conn.execute(
+            f"SELECT count(*) FROM (SELECT 1 FROM ({PEOPLE}) a JOIN memories m ON m.id=a.id "
+            f"WHERE {clause} GROUP BY a.owner_id,m.persona_id)",
+            args,
+        ).fetchone()[0]
     perf = conn.execute(
         "SELECT avg(elapsed_ms),avg(injected),sum(cache_hits),sum(cache_checks) FROM usage "
         "WHERE task='recall' AND at>=?",
@@ -193,7 +224,7 @@ def overview(conn: sqlite3.Connection, access: Access, config: Config) -> Row:
     identities = []
     seen = set()
     for row in conn.execute(
-        f"SELECT m.* FROM memories m WHERE {clause} ORDER BY updated_at DESC LIMIT 600",
+        f"SELECT {','.join(IDENTITY)} FROM memories m WHERE {clause} ORDER BY updated_at DESC,id DESC LIMIT 600",
         args,
     ):
         identity = tuple(row[k] for k in IDENTITY)
@@ -211,10 +242,10 @@ def overview(conn: sqlite3.Connection, access: Access, config: Config) -> Row:
     ]
     latest = days[today.date().isoformat()]
     return {
-        **diagnostics(conn, config),
+        **diagnostics(conn, config, brief=brief),
         **{k: hist.get(k, 0) for k in ("active", "fading", "dormant", "archived")},
         "total": sum(hist.values()),
-        "people": count,
+        "people": people_count,
         "today_new": latest["new"],
         "today_hits": latest["hits"],
         "avg_tokens": perf[1] or 0,

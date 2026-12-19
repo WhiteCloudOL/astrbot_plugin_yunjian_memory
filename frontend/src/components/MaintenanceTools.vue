@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { jobErrors } from '../types'
-import { computed, watch } from 'vue'
+import { computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import {
   ArchiveRestore,
   Boxes,
@@ -18,17 +18,33 @@ import {
 import { post, useLoad } from '../api'
 import WindowList from './WindowList.vue'
 import { bytes, numberText, stamp } from '../format'
-import { changed, confirmAction, mutate, mutation, notify, overview } from '../workspace'
+import {
+  changed,
+  refreshing,
+  confirmAction,
+  mutate,
+  mutation,
+  notify,
+  overview,
+  overviewPoll,
+  monitoringJobs,
+} from '../workspace'
 import type { Maintenance } from '../types'
 import IndexProgress from './IndexProgress.vue'
 import JobList from './JobList.vue'
 import State from './State.vue'
 
-const diagnostics = useLoad(() => post('diagnostics', {}))
+const diagnostics = useLoad((signal) => post('diagnostics', {}, signal))
 const data = computed(() => diagnostics.value!)
-watch(changed, () => void diagnostics.run(true))
-watch(overview, (next, previous) => {
-  if (!next || !previous || diagnostics.busy) return
+onMounted(() => {
+  monitoringJobs.value = true
+})
+onBeforeUnmount(() => {
+  monitoringJobs.value = false
+})
+watch([changed, refreshing], () => void diagnostics.run(true))
+watch([overview, overviewPoll], ([next, tick], [previous, last]) => {
+  if (tick === last || !next || !previous || diagnostics.busy) return
   if (
     next.queue !== previous.queue ||
     next.window_counts.open !== previous.window_counts.open ||

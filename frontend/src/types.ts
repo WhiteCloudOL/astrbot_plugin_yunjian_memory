@@ -51,7 +51,7 @@ export const entityKinds = {
   topic: '主题',
   relation: '关系',
 } as const
-export const nodeKinds = { ...entityKinds, memory: '记忆' } as const
+export const nodeKinds = { ...entityKinds, group: '群聊', memory: '记忆' } as const
 export const speakerLabels: Record<string, string> = {
   assistant: '自身回复',
   reported: '转述',
@@ -158,6 +158,21 @@ export interface Memory extends Identity {
   revision: number
   deadline?: number
 }
+export type MemoryLink = Identity &
+  Pick<
+    Memory,
+    | 'id'
+    | 'text'
+    | 'kind'
+    | 'state'
+    | 'subject'
+    | 'pinned'
+    | 'event_at'
+    | 'created_at'
+    | 'updated_at'
+    | 'deadline'
+  >
+export type MemoryRow = MemoryLink & Pick<Memory, 'subject_name' | 'scope' | 'importance'>
 export interface Entity {
   name: string
   kind: keyof typeof entityKinds
@@ -168,8 +183,8 @@ export interface Detail {
   participants?: string[]
   speakers?: { user_id: string; label: string; said_at: number }[]
   entities: Entity[]
-  versions: Memory[]
-  related: Memory[]
+  versions: MemoryLink[]
+  related: MemoryLink[]
   reason: string
 }
 export interface MemoryFilter extends Partial<Identity> {
@@ -257,7 +272,7 @@ export interface Overview extends Counts {
   jobs: Job[]
   models: Model[]
   providers: Record<keyof typeof providerSlots, string>
-  recent: Memory[]
+  recent: MemoryLink[]
   trend: { day: string; new: number; recalls: number; hits: number; tokens: number }[]
   warnings: string[]
   identities: Identity[]
@@ -274,8 +289,9 @@ export interface Person extends Identity {
 }
 export interface Profile {
   person: Person
-  memories: Memory[]
-  relations: (Entity & { memory_id: number })[]
+  graph_focus?: string
+  memories: MemoryLink[]
+  relations: (Entity & { memory_id: number; identity?: Identity })[]
   history: { day: string; count: number }[]
 }
 export type QQLabels = { user?: string; group?: string }
@@ -291,6 +307,10 @@ export interface GraphEdge {
   source: string
   target: string
   label: string
+  kind?: 'origin' | 'participant' | 'coevent' | 'appearance' | 'shared'
+  count?: number
+  memory_ids?: number[]
+  via?: string[]
 }
 export interface Graph {
   nodes: GraphNode[]
@@ -337,8 +357,8 @@ export interface Curve {
 }
 export interface Lifecycle {
   curves: Curve[]
-  upcoming: Memory[]
-  protected: Memory[]
+  upcoming: MemoryLink[]
+  protected: MemoryLink[]
   jobs: Job[]
   forecast: Counts
 }
@@ -506,7 +526,7 @@ export interface PersonaEntry {
 }
 export type PurgeOption = { value: string; identity?: Identity }
 export type PurgePreview = Count & { evidence_count: number; profile_count: number; snapshot: string }
-type List = Page<Memory> & { page: number; size: number }
+type List<T = Memory> = Page<T> & { page: number; size: number }
 type Read = Record<string, never>
 export type Routes = {
   overview: [Read, Overview]
@@ -523,7 +543,7 @@ export type Routes = {
     { message: string },
   ]
   qq_display: [{ targets: Identity[] }, { items: QQLabels[] }]
-  memories: [MemoryFilter, List & { degraded: string[] }]
+  memories: [MemoryFilter, List<MemoryRow> & { degraded: string[] }]
   detail: [{ id: number }, Detail]
   save: [Omit<SaveInput, 'entities'> & { entities?: Entity[] }, { memory: Memory }]
   batch: [
@@ -551,7 +571,15 @@ export type Routes = {
     { person: Person },
   ]
   graph: [
-    { q?: string; kind?: NodeKind; focus?: string; limit?: number; persona_id?: string; user_id?: string },
+    {
+      q?: string
+      kind?: NodeKind
+      focus?: string
+      limit?: number
+      persona_id?: string
+      user_id?: string
+      group_id?: string
+    },
     Graph,
   ]
   lab: [LabInput, LabResult]

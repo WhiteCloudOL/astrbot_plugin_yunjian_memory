@@ -326,7 +326,7 @@ export function exampleGraph(): Graph {
     ['e:relation:15', '乐队成员', 'relation'],
     ['e:place:16', '湖畔书店', 'place'],
   ]
-  const nodes = labels.map(([id, label, kind], i) => ({
+  const nodes: Graph['nodes'] = labels.map(([id, label, kind], i) => ({
     id,
     label,
     kind,
@@ -369,11 +369,50 @@ export function exampleGraph(): Graph {
     [22, 23],
     [23, 24],
   ]
-  const edges = pairs.map(([a, b], i) => ({
+  const edges: Graph['edges'] = pairs.map(([a, b], i) => ({
     source: nodes[a].id,
     target: nodes[b].id,
     label: i % 2 ? '相关' : '提及',
   }))
+  const bridge = 'p:5:云朵'
+  nodes.push({ id: bridge, label: '青柠', kind: 'person', memory_id: null, detail: '云朵 · WebChat' })
+  for (const [room, other, mid, summary] of [
+    ['摄影社', 'p:1:云朵', 31, '青柠和小森选好了社区影展的照片'],
+    ['读书会', 'p:4:云朵', 32, '青柠与小禾约好周末整理读书笔记'],
+  ] as const) {
+    const group = 'g:' + room
+    const event = 'm:memory:' + mid
+    nodes.push(
+      { id: group, label: room, kind: 'group', memory_id: null, detail: '云朵 · WebChat' },
+      { id: event, label: summary, kind: 'event', memory_id: mid, detail: summary },
+    )
+    edges.push(
+      { source: group, target: event, label: '来源群聊', kind: 'origin' },
+      { source: other, target: bridge, label: '共同事件', kind: 'coevent', memory_ids: [mid], count: 1 },
+    )
+    for (const person of [other, bridge]) {
+      edges.push(
+        { source: person, target: event, label: '参与', kind: 'participant' },
+        {
+          source: person,
+          target: group,
+          label: '群内记录',
+          kind: 'appearance',
+          memory_ids: [mid],
+          count: 1,
+        },
+      )
+    }
+  }
+  edges.push({
+    source: 'g:摄影社',
+    target: 'g:读书会',
+    label: '共同参与者',
+    kind: 'shared',
+    count: 1,
+    memory_ids: [31, 32],
+    via: [bridge],
+  })
   return { nodes, edges, truncated: false }
 }
 

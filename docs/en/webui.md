@@ -10,6 +10,8 @@ The plugin includes the compiled interface. Opening the page through AstrBot req
 
 **Protect administrator access.** The dashboard shows memories and session identifiers for multiple people. Keep credentials, exports and backups private
 
+Overview, Memories and Maintenance poll while visible. The refresh control updates the current view in place. If the graph has not changed, it keeps the selection, path and zoom. Switching pages cancels queued reads for the previous view. Scroll to see more options in long menus or search the full list.
+
 ## Overview · 概览
 
 The visible dashboard refreshes even while messages are waiting for a window to close. Local memory lists follow background writes without resetting selected rows or repeating a paid semantic search. With event summaries enabled, messages in the same group conversation share one chronological window. Private chats and different conversation IDs remain separate.
@@ -59,13 +61,27 @@ New records follow the [default retrieval scope](../images/scope.png). You may a
 
 Profile cards fill complete rows except on the final page. Resizing the window or sidebar keeps the first profile from the previous layout on the current page
 
-Search by name, alias or user ID and filter by persona. A profile shows activity, linked entities and source records. Switch between the timeline, preferences, shared experiences and relationship or emotion entries. Profile tabs cover the most recent 160 records by event time. Use **全部** for the full list. Familiarity is an estimate. Follow relationship labels back to their source before treating them as verified.
+Search by name, alias or user ID and filter by persona. A joint event appears once in storage and can be opened from each verified participant's profile. Use **共同参与者与关联实体** to inspect a shared event or **查看关系图谱** to focus on this account. The timeline covers the latest 160 records by event time. Use **全部** for the full list. Familiarity is an estimate.
 
 Use **编辑档案** to correct names and aliases. Set a matching cross-platform binding only after verifying that the private accounts belong to the same person. It may allow sharing within the same persona. To unlink, clear the binding and save. **清理此人物的记忆** includes private and group conversations for that identity and persona. Review the preview before confirming.
 
+The profile timeline shows 24 records at a time. Select **再显示** to see more. In the detail panel for a current memory, use **关联记忆 → 查看关系图谱** to explore the event and its participants.
+
 ## Graph · 图谱
 
-Search people, projects and memories or toggle a category. **范围与数量** limits the graph by persona, user and node count. It starts at 80 nodes and supports 30–250. Select a node to highlight immediate neighbors. Use **定位节点** to locate a node, **聚焦** to center it, **展开关联** to load its neighborhood and **查看记忆** to open a source record.
+On a narrow screen, the graph adapts its orientation to the available space. Open a preview to read the complete memory.
+
+Search people, group IDs, projects and memories or toggle a category. **范围与数量** filters by persona, user ID and source group ID. It starts at 80 nodes and supports 30–250. The user ID filter also finds verified participants in a shared event.
+
+Use **只看人物与群聊** to hide event and memory nodes. Select a person or group, then click the book next to a neighbor in **直接关联** or choose that neighbor in **查看路径**. The **关联依据** panel shows the supporting records.
+
+| Link | Meaning |
+| --- | --- |
+| Solid blue | Both accounts contributed to the same recorded event |
+| Solid green | A record connects that account to the source group |
+| Dashed green | A verified account appears in both groups. The graph highlights the shared account and lists a supporting summary from each group |
+
+Counts cover only the displayed graph. Each link shows up to three records or three shared accounts. Large events connect participants through the event node. Use **定位节点** to locate a node and **展开关联** to explore its neighborhood. Clear the group ID filter before expanding a group to see other groups.
 
 Drag a node to move it or the background to pan. Zoom with the wheel, pinch or plus and minus controls. With the map focused, use the arrow keys, plus, minus and Home. Choose a destination in **查看路径** for the shortest connected path in the loaded graph. A missing path only describes the current subset.
 

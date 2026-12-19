@@ -25,7 +25,7 @@
 | 搜索、修订、批量处理、导入导出 | 记忆管理 | [列表](images/memories.png) · [详情](images/detail.png) |
 | 切换人格或按范围清理 | 记忆管理 | [人格绑定](images/personas.png) · [清理记忆](images/cleanup.png) |
 | 核对姓名、别名、身份绑定与关系来源 | 人物 | [档案列表](images/people.png) |
-| 查看关联、展开邻居、查找路径 | 图谱 | [浅色](images/graph.png) · [深色](images/graph-dark.png) |
+| 查看人物共同事件、群内记录与跨群联系，追溯路径和来源 | 图谱 | [浅色](images/graph.png) · [深色](images/graph-dark.png) |
 | 验证身份隔离与策略差异 | 召回实验室 | [单次实验](images/lab.png) |
 | 预测归档时间、调整半衰期 | 生命周期 | [衰减模拟](images/lifecycle-dark.png) |
 | 分析 Token、延迟、缓存和降级 | 用量 | [用量与性能](images/usage-dark.png) · [供应商缓存明细](images/cache.png) |

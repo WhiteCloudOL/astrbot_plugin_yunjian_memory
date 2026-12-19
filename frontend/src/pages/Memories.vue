@@ -29,11 +29,13 @@ import { post, useLoad, explain } from '../api'
 import { bounds, numberText, percent, stamp } from '../format'
 import {
   changed,
+  refreshing,
   confirmAction,
   createMemory,
   mutation,
   notify,
   overview,
+  overviewPoll,
   personaName,
   personaOptions,
   route,
@@ -46,7 +48,7 @@ import {
   types,
   visibilityLabels,
   type BatchAction,
-  type Memory,
+  type MemoryRow,
   type MemoryFilter,
 } from '../types'
 import BatchEdit from '../components/BatchEdit.vue'
@@ -70,7 +72,7 @@ const sort = ref<NonNullable<MemoryFilter['sort']>>('updated_at')
 const order = ref<'asc' | 'desc'>('desc')
 const selected = ref<number[]>([])
 const action = ref<BatchAction | ''>('')
-const batch = shallowRef<{ items: Memory[]; action: BatchAction } | null>(null)
+const batch = shallowRef<{ items: MemoryRow[]; action: BatchAction } | null>(null)
 const cleanup = ref(false)
 const binding = ref(false)
 const transfer = ref<'import' | 'export' | null>(null)
@@ -81,10 +83,17 @@ const query = computed(() => ({
   sort: timeline.value ? ('event_at' as const) : sort.value,
   order: order.value,
 }))
-const results = useLoad(() => post('memories', query.value))
+const results = useLoad((signal) => post('memories', query.value, signal))
+const shown = shallowRef({ timeline: timeline.value, sort: sort.value })
+watch(
+  () => results.busy,
+  (busy) => {
+    if (!busy && results.value) shown.value = { timeline: timeline.value, sort: sort.value }
+  },
+)
 const items = computed(() => results.value?.items ?? [])
 const chosen = computed(() =>
-  selected.value.map((id) => items.value.find((item) => item.id === id)).filter((m): m is Memory => !!m),
+  selected.value.map((id) => items.value.find((item) => item.id === id)).filter((m): m is MemoryRow => !!m),
 )
 const chosenAll = computed({
   get: () => !!items.value.length && selected.value.length === items.value.length,
@@ -143,7 +152,7 @@ async function loadPage(n: number) {
   selected.value = []
   action.value = ''
   page.value = n
-  const current = await results.run()
+  const current = await results.run(!applied.value.semantic)
   if (
     current &&
     !applied.value.semantic &&
@@ -152,7 +161,7 @@ async function loadPage(n: number) {
     page.value > 1
   ) {
     page.value = Math.max(1, Math.ceil(results.value.total / size.value))
-    await results.run()
+    await results.run(true)
   }
 }
 function stopWaiting() {
@@ -179,9 +188,17 @@ function runBatch() {
   if (!chosen.value.length || !action.value) return
   batch.value = { items: chosen.value, action: action.value }
 }
-watch(overview, (next, prev) => {
+watch([overview, overviewPoll], ([next, tick], [prev, previousTick]) => {
   // A background write must not reset a selection or repeat a paid search.
-  if (!next || !prev || results.busy || applied.value.semantic || selected.value.length || transfer.value)
+  if (
+    tick === previousTick ||
+    !next ||
+    !prev ||
+    results.busy ||
+    applied.value.semantic ||
+    selected.value.length ||
+    transfer.value
+  )
     return
   if (
     next.total !== prev.total ||
@@ -190,7 +207,7 @@ watch(overview, (next, prev) => {
   )
     void results.run(true)
 })
-watch(changed, () => {
+watch([changed, refreshing], () => {
   // Repeating a semantic query after an edit would silently start a paid call.
   if (applied.value.semantic) {
     filters.value.semantic = false
@@ -319,7 +336,7 @@ watch(changed, () => {
               type="checkbox"
               v-model="chosenAll"
               :indeterminate="!!selected.length && !chosenAll"
-              :disabled="!items.length"
+              :disabled="!items.length || results.busy"
               aria-label="选择当前页"
             />本页</label
           >
@@ -412,15 +429,23 @@ watch(changed, () => {
       >
         <button type="button" class="link" @click="reset">清除筛选</button>
       </State>
-      <div v-else :class="{ timeline }" class="entries">
-        <div v-if="!timeline" class="columns labels">
+      <div
+        v-else
+        :class="{ timeline: shown.timeline }"
+        class="entries"
+        :aria-busy="results.busy"
+        :inert="results.busy"
+      >
+        <div v-if="!shown.timeline" class="columns labels">
           <span>记忆与类型</span><span>所属用户与人格</span><span>状态</span><span>重要性</span
           ><span>{{
-            sort === 'created_at' ? '创建时间' : sort === 'event_at' ? '事件时间' : '更新时间'
+            shown.sort === 'created_at' ? '创建时间' : shown.sort === 'event_at' ? '事件时间' : '更新时间'
           }}</span>
         </div>
         <template v-for="(m, i) of items" :key="m.id">
-          <h3 class="group-title" v-if="timeline && groupDate(i)"><i class="dot" />{{ groupDate(i) }}</h3>
+          <h3 class="group-title" v-if="shown.timeline && groupDate(i)">
+            <i class="dot" />{{ groupDate(i) }}
+          </h3>
           <article class="entry row" :class="{ chosen: selected.includes(m.id) }">
             <input type="checkbox" :value="m.id" v-model="selected" :aria-label="'选择记忆 ' + m.id" />
             <button type="button" class="columns grow" @click="showMemory(m.id)">
@@ -457,9 +482,9 @@ watch(changed, () => {
               <span class="weight row tight"><Star />{{ percent(m.importance, 0) }}</span>
               <time class="muted">{{
                 stamp(
-                  timeline || sort === 'event_at'
+                  shown.timeline || shown.sort === 'event_at'
                     ? m.event_at
-                    : sort === 'created_at'
+                    : shown.sort === 'created_at'
                       ? m.created_at
                       : m.updated_at,
                   'short',
@@ -541,8 +566,9 @@ watch(changed, () => {
 .list-controls .check {
   color: var(--muted);
 }
-.sorter .choice {
-  width: 120px;
+.sorter :deep(.choice) {
+  width: 122px;
+  flex: none;
   padding-block: 6px;
   min-height: 34px;
 }
@@ -554,7 +580,7 @@ watch(changed, () => {
   margin-bottom: 12px;
   font-size: 13px;
 }
-.batch .choice {
+.batch :deep(.choice) {
   width: auto;
   color: var(--text);
 }
@@ -562,6 +588,8 @@ watch(changed, () => {
   margin-left: auto;
 }
 .entry {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 78px;
   border-bottom: 1px solid var(--line);
   gap: 14px;
   transition: background var(--ease);
@@ -758,7 +786,7 @@ time {
   .meta {
     gap: 4px 7px;
   }
-  .sorter .choice {
+  .sorter :deep(.choice) {
     flex: 1;
   }
   .sorter {

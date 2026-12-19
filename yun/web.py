@@ -10,7 +10,7 @@ from pydantic import ValidationError
 from . import PLUGIN, queue
 from .access import Access, Identity, digest
 from .admin import forms as f
-from .admin import library, people, stats
+from .admin import library, people, stats, views
 from .config import BOUNDS, DEFAULTS, FIELDS, GROUPS, PRESETS, SCHEMA, validate, version
 from .personas import options as persona_options
 from .prompts import context_header, extraction_prompt, guidance, verification_prompt
@@ -110,6 +110,14 @@ class Dashboard:
                     await self.memory.sync_personas(refresh=operation == "personas")
                     access = self._admin()
                 result = await self._dispatch(operation, data, access)
+                if (
+                    isinstance(data, f.View)
+                    and data.snapshot is not None
+                    and operation != "export"
+                ):
+                    result = await asyncio.to_thread(
+                        views.compact, operation, result, data.snapshot
+                    )
                 response = await asyncio.to_thread(
                     json_response, result, headers=_HEADERS
                 )
@@ -326,7 +334,16 @@ class Dashboard:
             return await self._maintenance(data)
         if op in {"overview", "diagnostics"}:
             if op == "overview":
-                result = await db.read(lambda c: stats.overview(c, access, cfg))
+                key = ("people", access.key, db.version)
+                count = mem.profiles.get(key)
+                brief = isinstance(data, f.View) and data.snapshot is not None
+                result = await db.read(
+                    lambda c: stats.overview(
+                        c, access, cfg, brief=brief, people_count=count
+                    )
+                )
+                if count is None and access.valid and db.version == key[2]:
+                    mem.profiles.put(key, result["people"])
                 result["persona_labels"] = mem.directory.labels
                 result["personas"] = list(
                     dict.fromkeys([*result["personas"], *mem.directory.active.values()])

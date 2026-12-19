@@ -184,6 +184,12 @@ def install_windows(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS event_owner ON event_participants(owner_id,memory_id)"
     )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS event_user ON event_participants(user_id,memory_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS memory_group ON memories(group_id,updated_at DESC,id DESC)"
+    )
     # A location inside the approved summary, never a second copy of user text.
     conn.execute(
         "CREATE TABLE IF NOT EXISTS event_speakers("

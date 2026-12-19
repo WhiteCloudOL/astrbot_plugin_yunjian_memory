@@ -15,11 +15,13 @@ import {
   Plus,
   Search,
   UserRound,
+  UsersRound,
 } from '@lucide/vue'
 import { post, useLoad } from '../api'
 import { chartDays, compact, identityOf, numberText, percent, stamp } from '../format'
 import {
   changed,
+  refreshing,
   confirmAction,
   createMemory,
   go,
@@ -45,9 +47,13 @@ const filters = shallowRef({ q: '', persona_id: '' })
 const profiles = ref<HTMLElement>()
 const page = ref(1)
 const size = ref(0)
-const list = useLoad(() => post('people', { ...filters.value, page: page.value, size: size.value }), false)
+const list = useLoad(
+  (signal) => post('people', { ...filters.value, page: page.value, size: size.value }, signal),
+  false,
+)
 let first = 0
 let observer: ResizeObserver | undefined
+let resizeTimer: ReturnType<typeof setTimeout> | undefined
 onMounted(() => {
   const grid = profiles.value!
   function fitPage() {
@@ -61,12 +67,21 @@ onMounted(() => {
     void list.run(true)
   }
   fitPage()
-  observer = new ResizeObserver(fitPage)
+  let width = grid.clientWidth
+  observer = new ResizeObserver(() => {
+    if (width === grid.clientWidth) return
+    width = grid.clientWidth
+    clearTimeout(resizeTimer)
+    resizeTimer = setTimeout(fitPage, 100)
+  })
   observer.observe(grid)
 })
-onUnmounted(() => observer?.disconnect())
+onUnmounted(() => {
+  observer?.disconnect()
+  clearTimeout(resizeTimer)
+})
 const identity = shallowRef<Identity | null>(null)
-const profile = useLoad(() => post('person', { identity: identity.value! }), false)
+const profile = useLoad((signal) => post('person', { identity: identity.value! }, signal), false)
 const edit = ref(false)
 const form = ref({ name: '', aliases: '', binding: '' })
 const colors = ['indigo', 'teal', 'purple', 'blue', 'amber']
@@ -81,6 +96,9 @@ const tabs: Record<string, { label: string; types?: MemoryKind[] }> = {
   events: { label: '共同经历', types: ['episode', 'important', 'plan', 'summary'] },
   relations: { label: '关系与情绪', types: ['relation', 'emotion', 'status'] },
 }
+const pageLinks = 24
+const shownLinks = ref(pageLinks)
+watch([currentTab, identity], () => (shownLinks.value = pageLinks))
 const memories = computed(() => {
   const match = tabs[currentTab.value].types
   return (profile.value?.memories ?? [])
@@ -91,7 +109,7 @@ function search(n = 1) {
   if (n === 1) filters.value = { q: q.value, persona_id: persona.value }
   first = (n - 1) * size.value
   page.value = n
-  void list.run()
+  void list.run(true)
 }
 function open(p: Person) {
   identity.value = identityOf(p)
@@ -156,7 +174,7 @@ function openAll() {
     },
   })
 }
-watch(changed, async () => {
+watch([changed, refreshing], async () => {
   await list.run(true)
   if (page.value > 1 && !list.value?.items.length) search(1)
   if (identity.value) await profile.run(true)
@@ -171,7 +189,7 @@ watch(changed, async () => {
       </div>
       <button type="button" class="btn" @click="go('graph')"><Network />探索图谱</button>
     </header>
-    <form class="row wrap search-bar" @submit.prevent="search()">
+    <form class="search-bar" @submit.prevent="search()">
       <label class="search grow"
         ><Search /><input
           v-model.trim="q"
@@ -183,7 +201,13 @@ watch(changed, async () => {
       <Choice v-model="persona" free aria-label="按人格筛选" :options="personaOptions()" />
       <button type="submit" class="btn primary" :disabled="list.busy">查找</button>
     </form>
-    <section ref="profiles" class="grid profiles" aria-label="人物档案">
+    <section
+      ref="profiles"
+      class="grid profiles"
+      aria-label="人物档案"
+      :aria-busy="list.busy"
+      :inert="list.busy && !!list.value"
+    >
       <State v-if="!list.value" :busy="list.busy" :error="list.error" @retry="list.run()" />
       <State
         v-else-if="!list.value.items.length"
@@ -215,6 +239,9 @@ watch(changed, async () => {
             <Link2 v-if="p.binding" class="accent" aria-label="已绑定身份" /><ChevronRight class="soft" />
           </span>
           <QQBadge v-if="p.group_id && isQQ(p)" class="muted" :identity="p" group show-id />
+          <span v-else-if="p.group_id" class="row muted tight">
+            <UsersRound /><span class="ellipsis" :title="p.group_id">群 {{ p.group_id }}</span>
+          </span>
           <span v-if="p.aliases.length" class="aliases ellipsis muted" :title="p.aliases.join('、')"
             >也叫 {{ p.aliases.join('、') }}</span
           >
@@ -275,10 +302,13 @@ watch(changed, async () => {
             <dt>平台身份</dt>
             <dd v-if="isQQ(profile.value.person)"><QQBadge :identity="profile.value.person" show-id /></dd>
             <dd v-else>{{ identity.platform_id }} · {{ identity.user_id }}</dd>
-            <template v-if="isQQ(profile.value.person) && profile.value.person.group_id"
+            <template v-if="profile.value.person.group_id"
               ><dt>来源群聊</dt>
-              <dd><QQBadge :identity="profile.value.person" group show-id /></dd
-            ></template>
+              <dd v-if="isQQ(profile.value.person)">
+                <QQBadge :identity="profile.value.person" group show-id />
+              </dd>
+              <dd v-else>{{ profile.value.person.group_id }}</dd></template
+            >
             <dt>适配器 / 机器人</dt>
             <dd>{{ identity.adapter_id }} / {{ identity.bot_id }}</dd>
             <dt>人格</dt>
@@ -332,7 +362,17 @@ watch(changed, async () => {
             />
           </section>
           <section class="stack">
-            <h3 class="row"><Network class="accent" />有关联的实体</h3>
+            <div class="row between wrap">
+              <h3 class="row"><Network class="accent" />共同参与者与关联实体</h3>
+              <button
+                v-if="profile.value.graph_focus"
+                type="button"
+                class="link"
+                @click="go('graph', { graphFocus: profile.value.graph_focus })"
+              >
+                查看关系图谱<ChevronRight />
+              </button>
+            </div>
             <p v-if="!profile.value.relations.length" class="hint">暂无可追溯的关系记录</p>
             <div v-else class="row wrap">
               <button
@@ -342,10 +382,11 @@ watch(changed, async () => {
                 class="entity"
                 @click="showMemory(r.memory_id)"
               >
-                {{ r.name }}{{ r.relation ? ' · ' + r.relation : '' }} <ChevronRight />
+                <QQBadge v-if="r.identity && isQQ(r.identity)" :identity="r.identity" show-id />
+                <span v-else>{{ r.name }}</span>{{ r.relation ? ' · ' + r.relation : '' }} <ChevronRight />
               </button>
             </div>
-            <p class="hint">关系标签来自记忆中的陈述。点开来源核实具体语境</p>
+            <p class="hint">共同参与表示双方出现在同一事件里。点击查看对应记忆</p>
           </section>
           <section class="stack tight">
             <div class="row between">
@@ -369,8 +410,21 @@ watch(changed, async () => {
               按事件时间显示最近
               {{ profile.value.memories.length }} 条记录中的匹配项。选择「全部」可继续查找
             </p>
-            <MemoryLinks v-if="memories.length" :items="memories" time="event_at" status />
+            <MemoryLinks
+              v-if="memories.length"
+              :items="memories.slice(0, shownLinks)"
+              time="event_at"
+              status
+            />
             <p v-else class="hint">当前类型暂无记录</p>
+            <button
+              class="btn small"
+              type="button"
+              v-if="shownLinks < memories.length"
+              @click="shownLinks += pageLinks"
+            >
+              再显示 {{ Math.min(pageLinks, memories.length - shownLinks) }} 条
+            </button>
           </section>
           <details class="fold">
             <summary class="danger">清理此人物的记忆</summary>
@@ -393,11 +447,14 @@ watch(changed, async () => {
   </div>
 </template>
 <style scoped>
-.search-bar .search {
-  min-width: min(100%, 260px);
+.search-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(180px, 20vw, 290px) auto;
+  align-items: stretch;
+  gap: 10px;
 }
-.search-bar > input[type='text'] {
-  width: min(220px, 100%);
+.search-bar .btn {
+  min-width: 84px;
 }
 .profiles {
   grid-template-columns: repeat(auto-fill, minmax(min(294px, 100%), 1fr));
@@ -407,13 +464,16 @@ watch(changed, async () => {
 }
 .profile {
   text-align: left;
-  gap: 16px;
+  gap: 13px;
   font-size: 13px;
-  padding: 22px;
+  padding: clamp(17px, 1.5vw, 23px);
+  transition:
+    box-shadow var(--ease),
+    border-color var(--ease);
 }
 .profile:hover {
-  box-shadow: var(--raised);
-  border-color: var(--border);
+  box-shadow: 0 5px 20px color-mix(in srgb, var(--primary) 10%, transparent);
+  border-color: color-mix(in srgb, var(--primary) 38%, var(--border));
 }
 .avatar {
   height: 48px;
@@ -437,8 +497,6 @@ watch(changed, async () => {
 }
 .persona {
   gap: 6px;
-}
-.strength {
   margin-top: auto;
 }
 .strength .progress {
@@ -462,11 +520,11 @@ watch(changed, async () => {
   height: 14px;
 }
 @media (max-width: 600px) {
-  .search-bar .search {
-    flex: 1 0 100%;
+  .search-bar {
+    grid-template-columns: minmax(0, 1fr) auto;
   }
-  .search-bar > input[type='text'] {
-    flex: 1;
+  .search-bar .search {
+    grid-column: 1 / -1;
   }
   .profile {
     padding: 18px;
