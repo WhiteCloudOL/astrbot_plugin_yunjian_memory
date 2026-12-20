@@ -189,7 +189,7 @@
         "description": "默认检索范围",
         "type": "string",
         "default": "persona_user",
-        "hint": "同人格跨会话可共享不同用户、群聊与私聊的记忆。会话按 AstrBot 来源会话区分。用户只查同一账号，可跨群和人格。实际共享还取决于下方的查询限制",
+        "hint": "同人格跨会话按授权回忆同人格的资料；会话按 AstrBot 来源会话区分；用户检索同一人格下本账号的资料。普通私聊内容需明确授权才可共享，强制隔离优先",
         "labels": ["同人格跨会话", "会话", "用户"],
         "options": [
           "persona_user",
@@ -260,7 +260,7 @@
         "description": "共享的机器人实例",
         "type": "list",
         "default": [],
-        "hint": "每行填一个 JSON 数组 [平台类型,适配器实例,机器人]。仅限同平台类型、同用户、同人格的指定机器人私聊",
+        "hint": "保留已有机器人实例设置。跨账号检索须在人物页面明确绑定同一人，单独配置机器人实例不会授予同人权限",
         "_advanced": true
       },
       "custom_rules": {
@@ -280,7 +280,27 @@
         "description": "启用插件联动",
         "type": "bool",
         "default": true,
-        "hint": "默认允许当前 AstrBot 中已启用的其他插件调用 Python 接口。按精确来源查询可跳过共享查询名单，仍受检索范围和单条授权限制。私聊跟进需本人确认"
+        "hint": "默认允许当前 AstrBot 中已启用的其他插件调用 Python 接口。按精确共享来源查询可跳过共享查询名单，仍受检索范围、单条授权和私聊披露限制。私聊跟进需本人确认"
+      },
+      "same_user_sessions": {
+        "description": "同用户跨会话检索",
+        "type": "bool",
+        "default": true,
+        "hint": "同人格、同账号的本人记忆可跨普通私聊会话使用。群聊仅使用已获准向当前群披露的内容，强制隔离和拒绝优先"
+      },
+      "role_life_enabled": {
+        "description": "角色生活事实联动",
+        "type": "bool",
+        "default": false,
+        "hint": "允许指定联动插件写入当前宿主人格已完成的活动、作品和日记事实，无需聊天事件。关闭后停止同步和角色事实召回"
+      },
+      "role_life_plugins": {
+        "description": "角色事实写入插件",
+        "type": "list",
+        "default": [
+          "astrbot_plugin_yunqi"
+        ],
+        "hint": "精确的已启用插件注册名，留空禁止所有角色写入。仍需满足全局联动授权"
       },
       "trusted_plugins": {
         "description": "联动插件白名单",

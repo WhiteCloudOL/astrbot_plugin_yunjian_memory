@@ -13,6 +13,7 @@ from .db import Database, connect, initialize
 from .ledger import revoke
 from .maintenance import prune_retained_data
 from .records import Config, erase_staged, stage_erasure
+from .role_life import install as install_role_life
 from .schema import VERSION, install_windows
 
 _NAME = re.compile(r"yj-(\d{18,20})-([0-9a-f]{24})\.sqlite3")
@@ -141,7 +142,18 @@ class Backups:
                 closing(connect(staging)) as out,
             ):
                 previous = old.execute("PRAGMA user_version").fetchone()[0]
-                if previous != VERSION:
+                if (
+                    previous not in (9, VERSION)
+                    or previous == 9
+                    and (
+                        not old.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+                        ).fetchone()
+                        or old.execute(
+                            "SELECT 1 FROM sqlite_master WHERE name='role_life'"
+                        ).fetchone()
+                    )
+                ):
                     raise ValueError("备份架构版本不受支持")
                 _check(old)
                 origin = old.execute(
@@ -162,6 +174,14 @@ class Backups:
                 db.execute("ATTACH DATABASE ? AS live", (str(path),))
                 db.execute("BEGIN IMMEDIATE")
                 install_windows(db)
+                install_role_life(db)
+                db.execute(f"PRAGMA user_version={VERSION}")
+                # The live source revision and tombstone ledger is authoritative.
+                db.execute("DELETE FROM main.role_life")
+                db.execute("INSERT INTO main.role_life SELECT * FROM live.role_life")
+                db.execute(
+                    "INSERT INTO main.role_life_terms SELECT * FROM live.role_life_terms"
+                )
                 db.execute(
                     "INSERT OR REPLACE INTO main.erasures SELECT * FROM live.erasures"
                 )

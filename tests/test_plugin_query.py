@@ -135,3 +135,75 @@ def test_reject_ambiguous_plugin_filters():
     ]:
         with pytest.raises(ValueError):
             Filters.parse(filters)
+
+
+async def test_recreated_verified_link_changes_reference_signature(db):
+    who = Identity(
+        "test", "demo", "bot", "rain", "u1", "", "c", "demo:FriendMessage:u1"
+    )
+    linked = Identity(
+        "other",
+        "other-adapter",
+        "other-bot",
+        "rain",
+        "u2",
+        "",
+        "d",
+        "other-adapter:FriendMessage:u2",
+    )
+
+    def setup(c):
+        for identity in (who, linked):
+            c.execute(
+                "INSERT INTO profiles(owner_id,persona_id,binding,platform_id,adapter_id,bot_id,user_id) VALUES(?,?,?,?,?,?,?)",
+                (
+                    identity.owner,
+                    identity.persona_id,
+                    "verified-link",
+                    identity.platform_id,
+                    identity.adapter_id,
+                    identity.bot_id,
+                    identity.user_id,
+                ),
+            )
+        now = time.time() - 10
+        row = source(c, linked, "link", "我完成了拼图", now, processed=True)
+        assert row
+        return remember(
+            c,
+            linked,
+            Draft("我完成了拼图", "episode", (row.id,)),
+            DEFAULTS,
+            scope="default",
+            now=now,
+        )
+
+    mid = await db.write(setup)
+    service = SimpleNamespace(
+        db=db, config=DEFAULTS, ledger=Ledger(None, db, lambda: None)
+    )
+    access = Access(
+        who,
+        DEFAULTS,
+        target={"user_id": who.user_id},
+        same_user_only=True,
+        same_user_sessions=True,
+        linked=[linked],
+    )
+    spec = Filters.parse({"ids": [mid]})
+    first, _ = await read_page(service, access, spec, "link", 2)
+    assert len(first) == 1
+
+    def change(c):
+        c.execute(
+            "UPDATE profiles SET binding='' WHERE owner_id=? AND persona_id=?",
+            (who.owner, who.persona_id),
+        )
+        c.execute(
+            "UPDATE profiles SET binding='verified-link' WHERE owner_id=? AND persona_id=?",
+            (who.owner, who.persona_id),
+        )
+
+    await db.write(change)
+    second, _ = await read_page(service, access, spec, "link", 2)
+    assert len(second) == 1 and second[0].signature != first[0].signature

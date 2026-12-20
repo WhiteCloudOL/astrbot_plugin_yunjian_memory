@@ -76,7 +76,8 @@ async def test_raw_wording_follows_exact_grants_after_rescope_and_erasure(
     user = replace(owner, user_id="guest")
     guest = Access(user, {**DEFAULTS, "shared_recall_whitelist": [user.user_id]})
     across = Access(
-        replace(owner, conversation_id="window2", source_session_id="new"), DEFAULTS
+        replace(owner, group_id="", conversation_id="window2", source_session_id="new"),
+        DEFAULTS,
     )
     engine = RecallEngine(db, Review(), DEFAULTS)
     key = await db.write(
@@ -95,14 +96,19 @@ async def test_raw_wording_follows_exact_grants_after_rescope_and_erasure(
     assert "青竹" not in json.dumps(original, ensure_ascii=False)
     assert not original["paths"].get("原文")
     assert not (await engine.search(guest, query, now=NOW))["paths"]
-    await db.write(lambda c: rescope(c, checked(c, across, key), scope, DEFAULTS))
+    if group:
+        assert not (await engine.search(Access(owner, DEFAULTS), query, now=NOW))[
+            "text"
+        ]
+    admin = Access(owner, DEFAULTS, admin=True)
+    await db.write(lambda c: rescope(c, checked(c, admin, key), scope, DEFAULTS))
     for _ in range(2):
         result = await engine.search(guest, query, now=NOW, lab=True)
         assert "石桥" in result["text"]
         assert "青竹" not in json.dumps(result, ensure_ascii=False)
         assert not result["paths"].get("原文")
     assert any(result["cache"].values())
-    await db.write(lambda c: rescope(c, checked(c, across, key), "user", DEFAULTS))
+    await db.write(lambda c: rescope(c, checked(c, admin, key), "user", DEFAULTS))
     assert not (await engine.search(guest, query, now=NOW, lab=True))["text"]
     assert (await engine.search(across, query, now=NOW))["text"] == original["text"]
     await db.write(lambda c: erase(c, [key]))

@@ -1,6 +1,7 @@
 """Plugin-only API. No registration as an agent tool, command or HTTP endpoint."""
 
 import asyncio
+import re
 import secrets
 import time
 from collections import OrderedDict
@@ -9,10 +10,11 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Plain
 
-from . import PLUGIN
+from . import PLUGIN, role_life
 from .access import Access, Identity, admitted, digest
 from .intake import CONFIRM, Arrival, Intake, require_host_access
 from .origin import HostTurn
@@ -53,6 +55,8 @@ class _Binding:
     until: float
     guards: dict[int, Row]
     linked: tuple[Identity, ...]
+    same_user_only: bool = False
+    same_user_sessions: bool | None = None
     invalid: list[int] = field(default_factory=list)
 
     def ref(self, ident: int) -> Row:
@@ -162,7 +166,12 @@ class PluginAPI:
                 *(t.grant for t in peer.tasks.values()),
             ):
                 access = Access(
-                    page.requester, config, target=page.source, linked=page.linked
+                    page.requester,
+                    config,
+                    target=page.source,
+                    linked=page.linked,
+                    same_user_only=page.same_user_only,
+                    same_user_sessions=page.same_user_sessions,
                 )
                 for ident, row in page.guards.items():
                     if ident in page.invalid:
@@ -184,6 +193,23 @@ class PluginAPI:
             for handle, task in list(peer.tasks.items()):
                 if task.ident in task.grant.invalid:
                     del peer.tasks[handle]
+
+    def _revoke_link(self, owner: str, persona: str) -> None:
+        """Invalidate receipts that depended on a changed administrator identity link."""
+        for peer in self._partners.values():
+            for grant in peer.grants.values():
+                if grant.requester.persona_id != persona:
+                    continue
+                for ident, row in grant.guards.items():
+                    if (
+                        row["owner_id"] != grant.requester.owner
+                        and any(
+                            other.owner == row["owner_id"] for other in grant.linked
+                        )
+                        and owner in (grant.requester.owner, row["owner_id"])
+                        and ident not in grant.invalid
+                    ):
+                        grant.invalid.append(ident)
 
     def _partner(self, caller: Any) -> _Partner:
         mem = self.memory
@@ -236,9 +262,31 @@ class PluginAPI:
         Raises:
             PermissionError: Caller is not authorized or no longer active.
         """
-        self._partner(caller)
+        peer = self._partner(caller)
+        enabled = self._role_allowed(peer)
         return {
             "contract_version": 1,
+            "features": {
+                "role_life_memory": {
+                    "version": 1,
+                    "enabled": enabled,
+                    "methods": ["write_role_life_fact", "revoke_role_life_fact"]
+                    if enabled
+                    else [],
+                    "owner": "role",
+                    "kinds": ["event", "work", "diary"],
+                    "visibility": ["character", "public"],
+                    "idempotent": True,
+                    "max_summary": 2000,
+                    "time_unit": "unix_seconds",
+                },
+                "same_user_cross_session": {
+                    "version": 1,
+                    "enabled": self.memory.config["same_user_sessions"],
+                    "parameter": "same_user_sessions",
+                    "default": True,
+                },
+            },
             "methods": [
                 "query_memories",
                 "resolve_refs",
@@ -246,6 +294,7 @@ class PluginAPI:
                 "resolve_followup",
                 "cancel_followup",
                 "poll_invalidations",
+                *(["write_role_life_fact", "revoke_role_life_fact"] if enabled else []),
             ],
             "source": ["user_id", "group_id", "source_session_id", "conversation_id"],
             "filters": list(Filters.model_fields),
@@ -279,6 +328,106 @@ class PluginAPI:
             },
         }
 
+    def _role_allowed(self, peer: _Partner) -> bool:
+        config = self.memory.config
+        return config["role_life_enabled"] and peer.name in config["role_life_plugins"]
+
+    def _role_current(self, peer: _Partner) -> bool:
+        mem = self.memory
+        config = mem.config
+        if (
+            not mem.ready
+            or peer.generation != mem.integration_generation
+            or not config["plugin_api_enabled"]
+            or not self._role_allowed(peer)
+            or config["trusted_plugins"]
+            and peer.name not in config["trusted_plugins"]
+            or self._partners.get(peer.name) is not peer
+        ):
+            return False
+        active = {
+            s.name: s.star_cls for s in mem.context.get_all_stars() if s.activated
+        }
+        return active.get(PLUGIN) is self and active.get(peer.name) is peer.instance
+
+    async def write_role_life_fact(
+        self, *, caller: Any, role: Mapping[str, Any], fact: Mapping[str, Any]
+    ) -> Row:
+        """Write an independently owned completed role fact by stable revision."""
+        peer = self._partner(caller)
+        if not self._role_allowed(peer):
+            raise PermissionError("未授权角色生活事实写入")
+        target, value = role_life.parse_role(role), role_life.parse_fact(fact)
+        mem = self.memory
+        try:
+            await mem.sync_personas()
+            owner = role_life.verify_role(mem, target)
+        except ValueError:
+            return {"status": "unavailable", "reason": "role_changed"}
+        epoch = mem.epoch
+
+        def write(conn: Any) -> Row:
+            if not self._role_current(peer) or epoch != mem.epoch:
+                return {"status": "unavailable", "reason": "authorization_changed"}
+            return role_life.write(conn, mem, peer.name, target, value, owner)
+
+        async with mem._lock:
+            if not self._role_current(peer) or epoch != mem.epoch:
+                return {"status": "unavailable", "reason": "authorization_changed"}
+            try:
+                async with asyncio.timeout(6):
+                    records = list(await mem.context.persona_manager.get_all_personas())
+                if (
+                    role_life.host_key(mem.context, target.persona_name, records)
+                    != target.persona_key
+                ):
+                    return {"status": "unavailable", "reason": "role_changed"}
+            except Exception as exc:
+                logger.debug(
+                    "Role identity verification unavailable (%s)", type(exc).__name__
+                )
+                return {"status": "unavailable", "reason": "role_changed"}
+            task = asyncio.create_task(mem.db.write(write))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await asyncio.shield(task)
+                raise
+            except ValueError:
+                return {"status": "unavailable", "reason": "role_or_capacity_changed"}
+
+    async def revoke_role_life_fact(
+        self, *, caller: Any, role: Mapping[str, Any], source_id: str, revision: int
+    ) -> Row:
+        """Withdraw a fact using its original verified source namespace."""
+        peer = self._partner(caller)
+        if not self._role_allowed(peer):
+            raise PermissionError("未授权角色生活事实撤回")
+        target = role_life.parse_role(role)
+        if (
+            not isinstance(source_id, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", source_id)
+            or type(revision) is not int
+            or not 1 <= revision < 2**53
+        ):
+            raise ValueError("无效的来源或版本")
+        mem = self.memory
+
+        def revoke(conn: Any) -> Row:
+            if not self._role_current(peer):
+                return {"status": "unavailable", "reason": "authorization_changed"}
+            return role_life.revoke(conn, peer.name, target, source_id, revision)
+
+        async with mem._lock:
+            if not self._role_current(peer):
+                return {"status": "unavailable", "reason": "authorization_changed"}
+            task = asyncio.create_task(mem.db.write(revoke))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await asyncio.shield(task)
+                raise
+
     async def _event(
         self, peer: _Partner, event: AstrMessageEvent
     ) -> tuple[Arrival, Identity]:
@@ -299,9 +448,17 @@ class PluginAPI:
         key: str,
         limit: int,
         position: Position | None = None,
+        *,
+        same_user_only: bool = False,
+        same_user_sessions: bool | None = None,
     ) -> tuple[list[Result], Position | None]:
         for _ in range(2):
-            access = await self.memory.access(who, target=source)
+            access = await self.memory.access(
+                who,
+                target=source,
+                same_user_only=same_user_only,
+                same_user_sessions=same_user_sessions,
+            )
             try:
                 records, after = await read_page(
                     self.memory, access, filters, key, limit, position
@@ -324,6 +481,7 @@ class PluginAPI:
         cursor: str | None = None,
         limit: int = 5,
         purpose: str = "recall",
+        same_user_sessions: bool | None = None,
     ) -> Row:
         """List authorized summaries, ordered by event time and record ID.
 
@@ -361,7 +519,31 @@ class PluginAPI:
             raise ValueError("无效的记忆查询条件")
         spec = Filters.parse(filters)
         origin, who = await self._event(peer, event)
-        key = digest(who.thread, sorted(target.items()), spec.model_dump(), purpose)
+        if same_user_sessions is not None and type(same_user_sessions) is not bool:
+            raise ValueError("同用户跨会话参数无效")
+        if same_user_sessions is True:
+            target.setdefault("user_id", who.user_id)
+        own = target.get("user_id") == who.user_id and (
+            not who.group_id or target.get("group_id", who.group_id) == who.group_id
+        )
+        if same_user_sessions is True and not own:
+            raise ValueError("同用户跨会话需要当前用户和目标群")
+        same = purpose == "recall" and own
+        enabled = (
+            same
+            and same_user_sessions is not False
+            and self.memory.config["same_user_sessions"]
+        )
+        # Explicitly requesting a source conversation still filters it in SQL.
+        key = digest(
+            who.thread,
+            sorted(target.items()),
+            spec.model_dump(),
+            purpose,
+            same,
+            enabled,
+            self.memory.epoch,
+        )
         position = None
         if cursor is not None:
             if (
@@ -372,7 +554,15 @@ class PluginAPI:
                 raise ValueError("请使用本次查询返回的有效游标")
         try:
             rows, after = await self._read(
-                peer, who, target, spec, key, limit, position
+                peer,
+                who,
+                target,
+                spec,
+                key,
+                limit,
+                position,
+                same_user_only=same,
+                same_user_sessions=enabled if same else None,
             )
         except StaleRead:
             return {
@@ -409,6 +599,8 @@ class PluginAPI:
             time.time() + _REF_TTL,
             {r.item["id"]: r.guard for r in rows},
             rows[0].linked,
+            same,
+            enabled if same else None,
         )
         if len(peer.grants) >= _MAX_BINDINGS:
             peer.grants.popitem(last=False)
@@ -418,7 +610,18 @@ class PluginAPI:
             continuation = secrets.token_urlsafe(24)
             peer.cursors.put(continuation, after)
         return {
-            "items": [{**r.item, "ref": grant.ref(r.item["id"])} for r in rows],
+            "items": [
+                {
+                    **r.item,
+                    "ref": grant.ref(r.item["id"]),
+                    **(
+                        {"disclosure": {"group_id": who.group_id, "allowed": True}}
+                        if same and who.group_id
+                        else {}
+                    ),
+                }
+                for r in rows
+            ],
             "next_cursor": continuation,
             "binding": token,
             "status": "ok",
@@ -467,7 +670,16 @@ class PluginAPI:
         candidates = {}
         if valid:
             spec = grant.policy.model_copy(update={"ids": ids})
-            records, _ = await self._read(peer, who, grant.source, spec, "", len(ids))
+            records, _ = await self._read(
+                peer,
+                who,
+                grant.source,
+                spec,
+                "",
+                len(ids),
+                same_user_only=grant.same_user_only,
+                same_user_sessions=grant.same_user_sessions,
+            )
             candidates = {row.item["id"]: row for row in records}
         found = {}
         for ident in ids:
@@ -524,7 +736,20 @@ class PluginAPI:
                     if not page:
                         continue
                     for ident, record in (await self._current(peer, page, ids)).items():
-                        resolved[ident] = {**record.item, "ref": page.ref(ident)}
+                        resolved[ident] = {
+                            **record.item,
+                            "ref": page.ref(ident),
+                            **(
+                                {
+                                    "disclosure": {
+                                        "group_id": who.group_id,
+                                        "allowed": True,
+                                    }
+                                }
+                                if page.same_user_only and who.group_id
+                                else {}
+                            ),
+                        }
                 self._still_live(peer, who.source_session_id)
                 if epoch != self.memory.epoch or version != self.memory.db.version:
                     return {"items": []}

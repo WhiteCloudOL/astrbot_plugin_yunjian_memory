@@ -22,10 +22,16 @@ from .types import KINDS, Draft, ExtractionStats, Message, OutputTruncated, Sett
 class ReviewUnavailable(RuntimeError):
     """A required decision failed. Only a fixed diagnostic code may leave this stage."""
 
-    def __init__(self, category: str = "ReviewUnavailable", detail: str = "") -> None:
+    def __init__(
+        self,
+        category: str = "ReviewUnavailable",
+        detail: str = "",
+        reasons: dict[str, int] | None = None,
+    ) -> None:
         super().__init__(category)
         self.category = category
         self.detail = detail
+        self.reasons = reasons or {}
 
 
 class _MissingExcerpt(UnboundCandidate):
@@ -784,12 +790,14 @@ def _window_note(item: dict, evidence: dict[int, Message], config: Settings) -> 
             raise UnboundCandidate("Expected a single synthesized account")
     latest = max(messages.values(), key=lambda msg: msg.at)
     when = item.get("time")
-    if when and (
-        not isinstance(when, str)
-        or len(when) > 48
-        or not any(contains_time(m.text, when) for m in messages.values())
-    ):
-        raise UnboundCandidate("Unsupported time qualifier", "time")
+    if when:
+        # An optional event hint can be absent, or can use an equivalent date
+        # spelling. The narrative itself was already checked against the window.
+        when = (
+            source_time(when.strip(), speakers)
+            if isinstance(when, str) and len(when) <= 48
+            else None
+        )
     if when and when not in text and not time_phrases(text):
         text = f"{when}，{text}"
     if clean(text) != text:
@@ -915,6 +923,11 @@ def _parse(
         kind = item.get("kind")
         refs = n if isinstance(n, list) else [n]
         scene = rank < data["event_count"]
+        if scene and isinstance(n, list) and all(type(ref) is int for ref in n):
+            # Repeated source numbers carry no additional authority.
+            refs = list(dict.fromkeys(n))
+            item = {**item, "evidence": refs}
+            n = refs
         if (
             len(refs) > 1
             and references(refs, len(evidence))
@@ -964,8 +977,18 @@ def _parse(
             item.pop("weekday", None)
             # The delivery timestamp is already authoritative. It is not a
             # literal event-time phrase which has to occur in the message.
-            hint_only = (scene or kind == "summary") and not item.get("plan_status")
             when = item.get("time")
+            hint_only = (
+                scene
+                or kind == "summary"
+                or (
+                    kind in _EXPERIENCES | {"fact"}
+                    and not {"quote", "whole", "part", "entities"}.intersection(item)
+                    and (not isinstance(when, str) or not time_phrases(when))
+                )
+            ) and not any(
+                item.get(key) for key in ("attribute", "value", "plan_status")
+            )
             if isinstance(when, str):
                 equivalent = source_time(
                     when.strip(), bound, pending=item.get("plan_status") == "pending"
@@ -1667,6 +1690,6 @@ async def extract(
             str(exc),
             "invalid_item" if reason in {"ReviewSchema", "ReviewEvidence"} else "",
         )
-        raise ReviewUnavailable(reason, detail) from exc
+        raise ReviewUnavailable(reason, detail, dict(stats.reasons)) from exc
     stats.model_status = "ok"
     return explicit + drafts

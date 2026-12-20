@@ -222,7 +222,7 @@ def validate(values: Mapping[str, Any], *, native: bool = False) -> dict[str, An
                 ):
                     raise ValueError(error)
                 value = list(dict.fromkeys(x.strip() for x in value))
-                if key == "trusted_plugins" and any(
+                if key in {"trusted_plugins", "role_life_plugins"} and any(
                     not re.fullmatch(r"[\w.-]{1,128}", item) for item in value
                 ):
                     raise ValueError("请填写精确的插件注册名，不支持通配符")

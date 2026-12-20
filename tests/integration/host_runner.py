@@ -661,9 +661,6 @@ async def check(
                         "allow_models": True,
                     },
                 )
-                if field == "group_id":
-                    assert "奶茶" in foreign["text"], (preset, field)
-                    continue
                 assert not any(
                     foreign[k] for k in ("selected", "text", "candidates", "paths")
                 ), (preset, field)

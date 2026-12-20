@@ -1332,3 +1332,60 @@ test('stopping a long semantic search returns to local results and ignores late 
   await expect(f.locator('article.entry')).toHaveCount(1)
   await expect(f.getByLabel('语义搜索')).not.toBeChecked()
 })
+
+test('role facts have a dedicated filtered and revocable management view', async ({ host, page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  host.roleFacts = [
+    {
+      receipt: 'fixture-receipt',
+      persona_id: 'rain',
+      persona_name: '雨',
+      caller: 'astrbot_plugin_yunqi',
+      source_world: 'workshop',
+      source_id: 'a'.repeat(64),
+      revision: 1,
+      scope: 'persona',
+      platform_id: null,
+      adapter_id: null,
+      bot_id: null,
+      kind: 'work',
+      visibility: 'public',
+      occurred_at: 1790000000,
+      start_at: null,
+      end_at: 1790000000,
+      timezone: 'Asia/Shanghai',
+      title: '制作银色书签',
+      summary: '我打磨了书签',
+      location: '工作室',
+      state: 'active',
+      updated_at: 1790000000,
+      subject: 'assistant',
+      owner_kind: 'role',
+      source_kind: 'partner_role_life',
+    },
+  ]
+  const f = await host.open()
+  await navigate(f, '记忆管理', '.entries')
+  await button(f, '角色生活事实').click()
+  const dialog = f.getByRole('dialog', { name: '角色生活事实', exact: true })
+  await expect(dialog.getByText('制作银色书签')).toBeVisible()
+  await pick(dialog.getByLabel('角色事实类型'), 'event')
+  await button(dialog, '搜索').click()
+  await expect(dialog.getByText('暂无角色生活事实')).toBeVisible()
+  await pick(dialog.getByLabel('角色事实类型'), 'work')
+  await button(dialog, '搜索').click()
+  await expect(dialog.getByText('制作银色书签')).toBeVisible()
+  await button(dialog, '限制为私聊').click()
+  const confirm = f.getByRole('dialog', { name: '限制为私聊', exact: true })
+  await button(confirm, '限制为私聊').click()
+  await expect(dialog.getByText('私聊', { exact: true })).toBeVisible()
+  expect(host.requests('role_fact_action')[0]).toMatchObject({
+    receipt: 'fixture-receipt',
+    revision: 1,
+    action: 'restrict',
+    confirm: true,
+  })
+  await expect(dialog.locator('select')).toHaveCount(0)
+  await button(dialog, '关闭').click()
+  await expect(dialog).toHaveCount(0)
+})

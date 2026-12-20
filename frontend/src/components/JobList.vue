@@ -42,14 +42,14 @@ function report(job: Job) {
   if (job.revised) details.push(`修订 ${job.revised}`)
   if (job.merged) details.push(`合并 ${job.merged}`)
   if (job.summaries) details.push(`其中摘要 ${job.summaries}`)
-  if (job.invalid) {
+  if (job.invalid || (job.error && job.review_counts)) {
     const reasons = Object.entries(job.review_counts || {})
     const skipped = reasons.reduce((total, [, n]) => total + n, 0)
     if (skipped) {
       const counts = reasons.map(([key, n]) => `${reviewLabels[key] || '其他'} ${n}`).join('、')
-      details.push(`核验跳过 ${skipped} 项候选（${counts}）`)
+      details.push(`${job.error ? '本次核验未通过' : '核验跳过'} ${skipped} 项候选（${counts}）`)
     }
-    if (job.invalid > skipped) details.push(`历史核验计数 ${job.invalid - skipped}`)
+    if ((job.invalid ?? 0) > skipped) details.push(`历史核验计数 ${(job.invalid ?? 0) - skipped}`)
   }
   return details.join(' · ')
 }

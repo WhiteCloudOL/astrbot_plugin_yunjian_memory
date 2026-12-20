@@ -4,7 +4,7 @@ import sqlite3
 import time
 import uuid
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import date
 
@@ -645,6 +645,7 @@ def claim(
         (now, job["ticket"], job["id"]),
     )
     if extraction:
+        conn.execute("DELETE FROM job_review WHERE job_id=?", (job["id"],))
         rows = conn.execute(
             "SELECT * FROM pending_window WHERE job_id=? ORDER BY at,id",
             (job["id"],),
@@ -703,7 +704,12 @@ def defer_unsent(conn: sqlite3.Connection, job: Row, delay: float) -> None:
 
 
 def finish(
-    conn: sqlite3.Connection, job: Row, error: str = "", *, config: Config | None = None
+    conn: sqlite3.Connection,
+    job: Row,
+    error: str = "",
+    *,
+    config: Config | None = None,
+    review: Mapping[str, int] | None = None,
 ) -> None:
     """Release a ticket with bounded backoff; failed jobs remain manually retryable."""
     max_attempts = (
@@ -747,6 +753,33 @@ def finish(
             job["ticket"],
         ),
     )
+    if updated.rowcount and error and review:
+        conn.execute(
+            "INSERT OR IGNORE INTO job_reports(job_id,total) VALUES(?,?)",
+            (job["id"], len(job.get("messages", ()))),
+        )
+        conn.execute("DELETE FROM job_review WHERE job_id=?", (job["id"],))
+        conn.executemany(
+            "INSERT INTO job_review(job_id,reason,n) VALUES(?,?,?)",
+            (
+                (job["id"], reason, n)
+                for reason, n in review.items()
+                if reason
+                in {
+                    "source",
+                    "identity",
+                    "number",
+                    "time",
+                    "state",
+                    "topic",
+                    "overlap",
+                    "content",
+                    "format",
+                    "score",
+                }
+                and n > 0
+            ),
+        )
     if updated.rowcount and state == "failed":
         _count_failure(conn, error, now)
         # A burst of failures can outrun the periodic maintenance page.
@@ -976,7 +1009,8 @@ def commit_batch(
         "SELECT summary_id FROM evidence WHERE job_id=? LIMIT 1", (job["id"],)
     ).fetchone()
     conn.execute(
-        "INSERT INTO job_reports(job_id,total) VALUES(?,?)", (job["id"], len(messages))
+        "INSERT INTO job_reports(job_id,total) VALUES(?,?) ON CONFLICT(job_id) DO UPDATE SET total=excluded.total",
+        (job["id"], len(messages)),
     )
     conn.execute(
         "UPDATE job_reports SET processed=processed+?,submitted=submitted+?,selected=selected+?,"
@@ -1050,7 +1084,8 @@ def retry(conn: sqlite3.Connection, job_id: int, config: Config) -> None:
     if job[0] == "instant" and not config["instant_llm"]:
         conn.execute("UPDATE jobs SET kind='extract' WHERE id=?", (job_id,))
     if not conn.execute(
-        "UPDATE jobs SET state='pending',ready_at=?,updated_at=?,attempts=0,error='' "
+        "UPDATE jobs SET state='pending',ready_at=?,updated_at=?,attempts=0,"
+        "error=CASE WHEN error IN ('ReviewEvidence','ReviewTruncated','ReviewSchema','ReviewJSON','ReviewEmpty') THEN error ELSE '' END "
         "WHERE id=? AND state='failed'",
         (time.time(), time.time(), job_id),
     ).rowcount:

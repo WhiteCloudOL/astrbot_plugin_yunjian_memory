@@ -191,8 +191,9 @@ def profile(
     ):
         raise ValueError("单个绑定最多包含 32 个身份")
     conn.execute(
-        "INSERT OR REPLACE INTO profiles(owner_id,persona_id,name,aliases,binding,platform_id,adapter_id,bot_id,user_id)"
-        " VALUES(?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO profiles(owner_id,persona_id,name,aliases,binding,platform_id,adapter_id,bot_id,user_id)"
+        " VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(owner_id,persona_id) DO UPDATE SET "
+        "name=excluded.name,aliases=excluded.aliases,binding=excluded.binding,platform_id=excluded.platform_id,adapter_id=excluded.adapter_id,bot_id=excluded.bot_id,user_id=excluded.user_id",
         (
             who.owner,
             who.persona_id,

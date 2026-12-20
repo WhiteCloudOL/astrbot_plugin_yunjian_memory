@@ -206,6 +206,9 @@ async def _invoke(
                 seen.add(row["id"])
                 if references:
                     exposed[row["id"]] = row["revision"]
+        if role := matched.get("role_context"):
+            if count_tokens("\n".join([*lines, role])) <= remaining:
+                lines.append(role)
         result = "\n".join(lines) if len(lines) > 1 else "暂无可靠记忆"
         if matched.get("miss_reason") == "group_unresolved":
             result = "无法唯一确定来源群，请核实群号后用 group_id 查询"

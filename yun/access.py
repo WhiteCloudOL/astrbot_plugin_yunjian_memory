@@ -54,6 +54,37 @@ def admitted(
     )
 
 
+def require_host_access(
+    effective: Any, umo: str, platform: str, group: str, *, admin: bool = False
+) -> None:
+    """Apply the host access lists to a live message or a private follow-up."""
+    # On both supported hosts these access stages run *after* wake
+    # detection. Unawakened events never reach either stage.
+    settings = effective.get("platform_settings", {})
+    denied = {
+        str(x).strip() for x in settings.get("id_blacklist", []) if str(x).strip()
+    }
+    allowed = {
+        str(x).strip() for x in settings.get("id_whitelist", []) if str(x).strip()
+    }
+    exempt = admin and settings.get(
+        "wl_ignore_admin_on_group" if group else "wl_ignore_admin_on_friend"
+    )
+    if (
+        umo in denied
+        or group in denied
+        or (
+            platform != "webchat"
+            and settings.get("enable_id_white_list")
+            and allowed
+            and not exempt
+            and umo not in allowed
+            and group not in allowed
+        )
+    ):
+        raise ValueError("宿主会话未获准入")
+
+
 @dataclass(frozen=True, slots=True)
 class Identity:
     """A resolved host principal. Empty optional strings never act as wildcards."""
@@ -194,6 +225,9 @@ class Access:
         paused: bool = False,
         zone: str = "",
         target: Mapping[str, str] | None = None,
+        same_user_sessions: bool | None = None,
+        same_user_only: bool = False,
+        source_allowed: Callable[[Identity], bool] | None = None,
     ) -> None:
         self.identity, self.admin = identity, admin
         # A plugin lookup can bypass the requester list only with exact source
@@ -215,6 +249,24 @@ class Access:
                 (key, getattr(verified, key))
                 for key in (*BOUNDARY[:4], *sorted(target))
             )
+        self._same_user_only = same_user_only
+        self._same_sessions = (
+            bool(config.get("same_user_sessions", True))
+            and same_user_sessions is not False
+        )
+        if (
+            self._same_user_only
+            and target
+            and (
+                target.get("user_id", identity.user_id) != identity.user_id
+                or (
+                    identity.group_id
+                    and target.get("group_id", identity.group_id) != identity.group_id
+                )
+            )
+        ):
+            raise ValueError("同用户查询需要当前真实用户和目标群")
+        self._source_allowed = source_allowed
         self.zone = zone
         self._epoch, self._current = epoch, current
         self._config = config
@@ -225,7 +277,7 @@ class Access:
         # Apply the list to the requester, independently of sender admission.
         self._local_only = (
             not admin
-            and not self._target
+            and (not self._target or self._same_user_only)
             and config["shared_recall_restricted"]
             and (
                 identity.user_id not in config["shared_recall_whitelist"]
@@ -239,6 +291,13 @@ class Access:
         )
         self._persona_groups = (
             not self._isolated and bool(identity.group_id) and config["cross_groups"]
+        )
+        self._linked_target = (
+            self._same_user_only
+            and self._same_sessions
+            and not identity.group_id
+            and target is not None
+            and set(target) == {"user_id"}
         )
         self._audiences: set[str] = set()
         self._linked: set[tuple[str, str]] = set()
@@ -261,6 +320,8 @@ class Access:
             self._local_only,
             self._target,
             self._mode,
+            self._same_sessions,
+            self._same_user_only,
             self._group_history,
             self._persona_groups,
             *(
@@ -281,16 +342,6 @@ class Access:
         if me.group_id and self._config["group_recall"]:
             self._audiences.add(me.audience("group"))
         if not me.group_id:
-            bots = [tuple(json.loads(item)) for item in self._config["shared_bots"]]
-            if me.principal[:3] in bots and self._mode != "session":
-                for platform, adapter, bot in bots:
-                    if platform == me.platform_id:
-                        other = replace(me, adapter_id=adapter, bot_id=bot)
-                        if other.owner != me.owner:
-                            self._linked.add(
-                                (other.audience("persona_user"), other.owner)
-                            )
-                            self._linked.add((other.audience("default"), other.owner))
             for other in linked:
                 if (
                     self._mode != "session"
@@ -336,6 +387,12 @@ class Access:
             self._current is None or self._current() == self._epoch
         )
 
+    def current_source_allowed(self) -> bool:
+        """Recheck the active host session before a role background can be exposed."""
+        return self.valid and (
+            self._source_allowed is None or self._source_allowed(self.identity)
+        )
+
     def sql(self, alias: str = "m") -> tuple[str, list[Any]]:
         """Constrain retrieval to readable audiences before ranking.
 
@@ -363,9 +420,14 @@ class Access:
             args.extend((self._general, me.source_session_id, me.group_id, me.owner))
         elif self._mode == "user":
             clauses.append(
-                f"({a}scope='default' AND ({a}owner_id=? OR {participant_sql(alias)} IS NOT NULL))"
+                f"({a}scope='default' AND {a}persona_id=? AND ({a}owner_id=? OR {participant_sql(alias)} IS NOT NULL))"
             )
-            args.extend((me.owner, me.owner))
+            args.extend((me.persona_id, me.owner, me.owner))
+        if self._same_sessions and not self._isolated and self._mode != "session":
+            clauses.append(
+                f"({a}scope='default' AND {a}owner_id=? AND {a}persona_id=? AND {a}group_id=?)"
+            )
+            args.extend((me.owner, me.persona_id, me.group_id))
         # Cross-instance links authorize only the bound account in private chat.
         if self._linked:
             clauses.append(
@@ -393,15 +455,83 @@ class Access:
             f"NOT EXISTS (SELECT 1 FROM pauses WHERE owner_id={a}owner_id)",
         ]
         args.extend((me.owner, me.group_id))
-        if self._local_only:
-            conditions.append(
-                f"({a}group_id=? AND "
-                f"({a}owner_id=? OR {participant_sql(alias)} IS NOT NULL))"
-            )
+        conditions.append(f"({a}scope NOT IN ('default','user') OR {a}persona_id=?)")
+        args.append(me.persona_id)
+        if self._local_only and not self._same_user_only:
+            local = f"({a}group_id=? AND ({a}owner_id=? OR {participant_sql(alias)} IS NOT NULL))"
             args.extend((me.group_id, me.owner, me.owner))
-        for column, value in self._target:
-            conditions.append(f"{a}{column}=?")
-            args.append(value)
+            if self._same_sessions and self._linked:
+                local += f" OR ({a}group_id='' AND ({a}audience,{a}owner_id) IN ({','.join('(?,?)' for _ in self._linked)}))"
+                for pair in sorted(self._linked):
+                    args.extend(pair)
+            if not me.group_id:
+                local += f" OR ({a}owner_id=? AND {a}persona_id=? AND {a}scope='user' AND {a}visibility='private')"
+                args.extend((me.owner, me.persona_id))
+            if self._same_sessions and self._group_history:
+                local += f" OR ({a}owner_id=? AND {a}persona_id=? AND {a}scope='group')"
+                args.extend((me.owner, me.persona_id))
+            conditions.append("(" + local + ")")
+        if self._same_user_only:
+            conditions.append(f"{a}source_session_id<>''")
+            own = f"({a}owner_id=? AND {a}persona_id=? AND ({a}group_id=?"
+            args.extend((me.owner, me.persona_id, me.group_id))
+            if not me.group_id:
+                own += f" OR ({a}scope='user' AND {a}visibility='private')"
+            if self._group_history:
+                own += f" OR ({a}group_id<>'' AND {a}scope='group' AND {a}visibility='group')"
+            if me.group_id and self._config["private_to_group"]:
+                own += f" OR ({a}group_id='' AND {a}scope='custom' AND {a}visibility='custom')"
+            if self._persona_groups:
+                own += f" OR ({a}group_id<>'' AND {a}scope='persona' AND {a}visibility='public')"
+            own += "))"
+            if self._linked_target and self._linked:
+                own += f" OR ({a}group_id='' AND ({a}audience,{a}owner_id) IN ({','.join('(?,?)' for _ in self._linked)}))"
+                for pair in sorted(self._linked):
+                    args.extend(pair)
+            conditions.append("(" + own + ")")
+            if me.group_id:
+                conditions.append(
+                    f"({a}visibility IN ('group','public','default','custom') AND {a}scope<>'user')"
+                    if self._config["group_recall"]
+                    else "0"
+                )
+            if not self._same_sessions or self._mode == "session":
+                conditions.append(f"{a}source_session_id=?")
+                args.append(me.source_session_id)
+        elif not self._same_sessions and not self._target:
+            conditions.append(
+                f"({a}owner_id<>? OR {a}scope<>'default' OR {a}source_session_id=?)"
+            )
+            args.extend((me.owner, me.source_session_id))
+        if self._isolated:
+            conditions.append(f"{a}source_session_id=? AND {a}group_id=?")
+            args.extend((me.source_session_id, me.group_id))
+        # Ordinary private-origin records are not a group disclosure grant.
+        if me.group_id:
+            conditions.append(
+                f"({a}group_id<>'' OR {a}scope='custom') AND {a}visibility<>'private'"
+            )
+        else:
+            conditions.append(
+                f"({a}group_id<>'' OR {a}owner_id=? OR {a}visibility='public' OR {a}scope='custom' "
+                + (
+                    f"OR ({a}audience,{a}owner_id) IN ({','.join('(?,?)' for _ in self._linked)})"
+                    if self._linked
+                    else ""
+                )
+                + ")"
+            )
+            args.append(me.owner)
+            for pair in sorted(self._linked):
+                args.extend(pair)
+        if self._target:
+            exact = " AND ".join(f"{a}{column}=?" for column, _ in self._target)
+            args.extend(value for _, value in self._target)
+            if self._linked_target and self._linked:
+                exact += f" OR ({a}group_id='' AND ({a}audience,{a}owner_id) IN ({','.join('(?,?)' for _ in self._linked)}))"
+                for pair in sorted(self._linked):
+                    args.extend(pair)
+            conditions.append("(" + exact + ")")
         blocked = ["EXISTS (SELECT 1 FROM pauses x WHERE x.owner_id=p.owner_id)"]
         for key, operator in (("deny_users", "IN"), ("allow_users", "NOT IN")):
             values = self._config[key]
@@ -438,10 +568,19 @@ class Access:
         if self.admin:
             return True
         src = Identity.from_row(row)
-        if any(getattr(src, key) != value for key, value in self._target):
+        linked = bool(
+            self._linked_target
+            and not src.group_id
+            and (row["audience"], src.owner) in self._linked
+        )
+        if not linked and any(
+            getattr(src, key) != value for key, value in self._target
+        ):
             return False
         scope = row["scope"]
-        if not src.permitted(self._config):
+        if not src.permitted(self._config) or (
+            self._source_allowed and not self._source_allowed(src)
+        ):
             return False
         if (
             src.source_session_id in self._config["isolated_sessions"]
@@ -451,13 +590,111 @@ class Access:
         if src.audience(scope) != row["audience"] or src.owner != row["owner_id"]:
             return False
         me = self.identity
+        if scope in {"default", "user"} and src.persona_id != me.persona_id:
+            return False
+        if me.group_id and row["visibility"] == "private":
+            return False
         participant = (
             "_participant" in row.keys()
             and row["source"] == "summary"
             and row["_participant"] == me.owner
         )
-        if self._local_only and (
-            src.group_id != me.group_id or (src.owner != me.owner and not participant)
+        if (
+            self._local_only
+            and not self._same_user_only
+            and (
+                src.group_id != me.group_id
+                or (src.owner != me.owner and not participant)
+            )
+            and not (
+                not me.group_id
+                and scope == "user"
+                and row["visibility"] == "private"
+                and src.owner == me.owner
+                and src.persona_id == me.persona_id
+            )
+            and not (
+                self._same_sessions
+                and (
+                    (not src.group_id and (row["audience"], src.owner) in self._linked)
+                    or (
+                        self._group_history
+                        and scope == "group"
+                        and src.owner == me.owner
+                        and src.persona_id == me.persona_id
+                    )
+                )
+            )
+        ):
+            return False
+        if self._isolated and (
+            src.source_session_id != me.source_session_id or src.group_id != me.group_id
+        ):
+            return False
+        if self._same_user_only:
+            if not src.source_session_id:
+                return False
+            if not linked and (
+                src.owner != me.owner
+                or src.persona_id != me.persona_id
+                or (
+                    src.group_id != me.group_id
+                    and not (
+                        (
+                            not me.group_id
+                            and scope == "user"
+                            and row["visibility"] == "private"
+                        )
+                        or (
+                            me.group_id
+                            and not src.group_id
+                            and self._config["private_to_group"]
+                            and scope == "custom"
+                            and row["visibility"] == "custom"
+                        )
+                        or (
+                            self._persona_groups
+                            and src.group_id
+                            and scope == "persona"
+                            and row["visibility"] == "public"
+                        )
+                        or (
+                            self._group_history
+                            and src.group_id
+                            and scope == "group"
+                            and row["visibility"] == "group"
+                        )
+                    )
+                )
+            ):
+                return False
+            if me.group_id and (
+                not self._config["group_recall"]
+                or row["visibility"] not in {"group", "public", "default", "custom"}
+                or scope == "user"
+            ):
+                return False
+            if (
+                not self._same_sessions or self._mode == "session"
+            ) and src.source_session_id != me.source_session_id:
+                return False
+        elif (
+            not self._same_sessions
+            and not self._target
+            and src.owner == me.owner
+            and scope == "default"
+            and src.source_session_id != me.source_session_id
+        ):
+            return False
+        if not src.group_id and (
+            (me.group_id and scope != "custom")
+            or (
+                not me.group_id
+                and src.owner != me.owner
+                and row["visibility"] != "public"
+                and scope != "custom"
+                and (row["audience"], src.owner) not in self._linked
+            )
         ):
             return False
         if (
@@ -475,7 +712,20 @@ class Access:
                     and src.source_session_id
                     and src.audience("session") == me.audience("session")
                 )
-            if self._mode == "user" and (src.owner == me.owner or participant):
+            if (
+                self._mode == "user"
+                and src.persona_id == me.persona_id
+                and (src.owner == me.owner or participant)
+            ):
+                return True
+            if (
+                self._same_sessions
+                and not self._isolated
+                and self._mode != "session"
+                and src.owner == me.owner
+                and src.persona_id == me.persona_id
+                and src.group_id == me.group_id
+            ):
                 return True
         if not src.group_id and (row["audience"], src.owner) in self._linked:
             return True

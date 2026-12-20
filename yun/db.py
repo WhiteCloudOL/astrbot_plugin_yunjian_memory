@@ -43,11 +43,23 @@ def initialize(path: Path, extract_retries: int = DEFAULTS["extract_retries"]) -
     """Check a current database or atomically initialize an empty store."""
     from .queue import recover
     from .recall.schema import install
+    from .role_life import install as install_role_life
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(connect(path)) as db:
         previous: int = db.execute("PRAGMA user_version").fetchone()[0]
-        if previous not in (0, VERSION):
+        if (
+            previous not in (0, 9, VERSION)
+            or previous == 9
+            and (
+                not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='memories'"
+                ).fetchone()
+                or db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='role_life'"
+                ).fetchone()
+            )
+        ):
             raise RuntimeError("Unsupported memory database schema")
         if previous and db.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
             raise RuntimeError("SQLite quick_check failed")
@@ -60,6 +72,8 @@ def initialize(path: Path, extract_retries: int = DEFAULTS["extract_retries"]) -
             if not previous:
                 create(db)
             install_windows(db)
+            install_role_life(db)
+            db.execute(f"PRAGMA user_version={VERSION}")
             db.execute(
                 "INSERT OR IGNORE INTO maintenance(key,value) "
                 "VALUES('persona_origin', lower(hex(randomblob(16))))"

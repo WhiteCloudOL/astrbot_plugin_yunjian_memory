@@ -74,7 +74,9 @@ class ActivityLog:
             result: Final authorized result, empty if a stale read was rejected.
             injected: Estimated tokens actually appended to the current chat request.
         """
-        self.mark("recalled" if result.get("selected") else "miss")
+        self.mark(
+            "recalled" if result.get("selected") or result.get("role_hits") else "miss"
+        )
         if self.level == "关闭":
             return
         if not result or (not result["budget"] and not result.get("miss_reason")):
@@ -84,6 +86,8 @@ class ActivityLog:
             return
         selected = len(result["selected"])
         summary = f"YunJian recall source={source} hits={selected}"
+        if result.get("role_hits"):
+            summary += f" role_hits={result['role_hits']}"
         if source == "chat":
             summary += f" injected_est_tokens={injected}"
             if "mode" in result:
@@ -91,7 +95,7 @@ class ActivityLog:
                 summary += f" mode={result['mode']} semantic_hits={semantic}"
         if result.get("group_filter"):
             summary += " scope=group"
-        if not selected and result.get("miss_reason"):
+        if not selected and not result.get("role_hits") and result.get("miss_reason"):
             summary += f" reason={result['miss_reason']}"
         if result["degraded"]:
             summary += " degraded=true"

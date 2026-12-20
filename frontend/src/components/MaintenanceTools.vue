@@ -151,6 +151,13 @@ async function run(action: Maintenance, name?: string, id?: number) {
         <dl class="kv">
           <dt>数据库版本</dt>
           <dd>{{ data.schema_version }}</dd>
+          <template v-if="data.role_life"
+            ><dt>角色生活事实</dt>
+            <dd>
+              {{ numberText(data.role_life.active ?? 0) }} 条 · 归档
+              {{ numberText(data.role_life.archived ?? 0) }} 条
+            </dd></template
+          >
           <dt>数据库体积</dt>
           <dd>{{ bytes(data.db_bytes) }}</dd>
           <dt>完整性检查</dt>

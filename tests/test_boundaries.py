@@ -305,21 +305,22 @@ async def test_dynamic_retrieval_modes_keep_one_store_and_respect_host_sessions(
         assert get(replace(peer, source_session_id="separate"), "session") == set()
         assert get(replace(ME, conversation_id=""), "session") == {other}
         assert get(outsider, "session") == set()
-        assert get(outsider, "persona_user", cross_groups=False) == {ordinary, other}
+        assert get(outsider, "persona_user", cross_groups=False) == {ordinary}
         assert get(outsider, "persona_user", deny_users=[room.user_id]) == set()
-        assert get(outsider, "persona_user", deny_groups=["room"]) == {other}
-        assert get(
-            outsider, "persona_user", isolated_sessions=[room.source_session_id]
-        ) == {other}
+        assert get(outsider, "persona_user", deny_groups=["room"]) == set()
+        assert (
+            get(outsider, "persona_user", isolated_sessions=[room.source_session_id])
+            == set()
+        )
         assert get(
             peer, "persona_user", isolated_sessions=[room.source_session_id]
         ) == {ordinary, fixed}
-        assert get(foreign, "user") == {ordinary, other}
+        assert get(foreign, "user") == set()
         assert get(foreign, "persona_user") == set()
         assert get(outsider, "user") == set()
         for field in ("bot_id", "adapter_id", "platform_id"):
             assert not get(replace(room, **{field: "other"}), "persona_user")
-        assert get(outsider, "persona_user") == {ordinary, other}
+        assert get(outsider, "persona_user") == {ordinary}
         assert c.execute("SELECT count(*) FROM memories").fetchone()[0] == 3
 
     await db.write(exercise)
@@ -341,7 +342,8 @@ async def test_requester_lists_narrow_every_grant_and_do_not_change_ownership(db
         same = save(c, room, key="two", scope="default")
         cross = save(c, other, key="three", scope="default")
         private = save(c, ME, key="four", scope="default")
-        all_ids = {own, same, cross, private}
+        all_ids = {own, same, cross}
+        assert private not in visible(c, Access(guest, allow))
         assert visible(c, Access(guest, DEFAULTS)) == {own}
         assert visible(c, Access(replace(guest, conversation_id="new"), DEFAULTS)) == {
             own

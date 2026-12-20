@@ -19,15 +19,25 @@ def _fingerprint(number: int, created: datetime) -> str:
     return digest("persona", number, created.astimezone(UTC).isoformat())
 
 
+def reserved_default(context: Any, name: str) -> bool:
+    """Only recognize the real host's non-deletable built-in default record."""
+    if name != "default":
+        return False
+    try:
+        from astrbot.core.persona_mgr import SYSTEM_DEFAULT_PERSONA_ID, PersonaManager
+
+        manager = context.persona_manager
+        return (
+            isinstance(manager, PersonaManager)
+            and name == SYSTEM_DEFAULT_PERSONA_ID
+            and manager.get_persona_v3_by_id(name) is not None
+        )
+    except (ImportError, AttributeError):
+        return False
+
+
 def catalog(context: Any) -> dict[str, str]:
-    """Read only host record identifiers and creation times from its loaded personas.
-
-    Args:
-        context: AstrBot context. No separate database or network call is made.
-
-    Returns:
-        Names mapped to unambiguous host identities. Built-in WebChat stays separate.
-    """
+    """Read host identifiers, preserving the established row-based slot mapping."""
     manager = getattr(context, "persona_manager", None)
     result: dict[str, str] = {}
     seen = set()
@@ -35,6 +45,7 @@ def catalog(context: Any) -> dict[str, str]:
         name = getattr(row, "persona_id", None)
         number = getattr(row, "id", None)
         created = getattr(row, "created_at", None)
+        stable = getattr(row, "stable_id", None)
         if (
             not isinstance(name, str)
             or not name
@@ -42,14 +53,18 @@ def catalog(context: Any) -> dict[str, str]:
             or name in (WEB_DEFAULT, "None", "[%None]")
             or name.strip() != name
             or any(ord(c) < 32 for c in name)
-            or type(number) is not int
-            or number <= 0
-            or not isinstance(created, datetime)
         ):
             continue
-        marker = _fingerprint(
-            number, created if created.tzinfo else created.replace(tzinfo=UTC)
-        )
+        if type(number) is int and number > 0 and isinstance(created, datetime):
+            marker = _fingerprint(
+                number, created if created.tzinfo else created.replace(tzinfo=UTC)
+            )
+        elif stable:
+            marker = digest("persona-stable", str(stable))
+        elif reserved_default(context, name):
+            marker = digest("persona-reserved-default")
+        else:
+            continue
         if name in result or marker in seen:
             raise ValueError("宿主人格记录存在冲突，请刷新人格列表")
         result[name] = marker
@@ -85,7 +100,7 @@ class Directory:
         # A stored name without a host identity needs an explicit binding.
         historical = conn.execute(
             "SELECT DISTINCT persona_id FROM memories UNION SELECT DISTINCT persona_id FROM evidence "
-            "UNION SELECT DISTINCT persona_id FROM profiles"
+            "UNION SELECT DISTINCT persona_id FROM profiles UNION SELECT DISTINCT persona_id FROM role_life"
         )
         for (slot,) in historical:
             if slot in rows or slot == WEB_DEFAULT:
@@ -138,6 +153,10 @@ def options(
         ),
         ("evidence", "count(*) evidence, sum(processed=0) pending, max(id) recent"),
         ("profiles", "count(*) profiles, sum(binding<>'') linked"),
+        (
+            "role_life",
+            "sum(state IN ('active','archived')) role_facts, max(updated_at) role_modified",
+        ),
     ):
         for row in conn.execute(
             f"SELECT persona_id,{expr} FROM {table}{clause} GROUP BY persona_id", slots
@@ -147,13 +166,13 @@ def options(
     # Changing a private account link can leave the total number of
     # linked profiles unchanged. The confirmation must still expire.
     links: dict[str, str] = {}
-    for slot, owner, binding in conn.execute(
-        f"SELECT persona_id,owner_id,binding FROM profiles{clause} "
+    for slot, owner, binding, link_revision in conn.execute(
+        f"SELECT persona_id,owner_id,binding,link_revision FROM profiles{clause} "
         + ("AND " if slots else "WHERE ")
         + "binding<>'' ORDER BY persona_id,owner_id",
         slots,
     ):
-        links[slot] = digest(links.get(slot, ""), owner, binding)
+        links[slot] = digest(links.get(slot, ""), owner, binding, link_revision)
     targets = {slot: name for name, slot in directory.active.items()}
     result = []
     for slot, name, key in conn.execute(
@@ -174,7 +193,14 @@ def options(
                 "version": digest(slot, name, key, active, stats, links.get(slot)),
                 **{
                     k: stats.get(k, 0)
-                    for k in ("memories", "evidence", "pending", "profiles", "linked")
+                    for k in (
+                        "memories",
+                        "evidence",
+                        "pending",
+                        "profiles",
+                        "linked",
+                        "role_facts",
+                    )
                 },
             }
         )

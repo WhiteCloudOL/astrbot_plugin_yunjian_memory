@@ -150,3 +150,7 @@ Click **刷新诊断** for open, queued, running and failed fragments, capacity 
 
 - **立即备份** creates a local backup on the server. To restore an existing backup, select it, type **恢复** and confirm. Restoration first backs up the current state and applies deletion protection. Old backup files may still contain subsequently deleted records. Protect them and remove obsolete copies separately.
 - **后台任务** lists the latest updates first. Follow a task by ID to check processed messages, skipped candidates by reason and actual writes. Each skipped candidate counts once regardless of how many messages support it. Failed tasks can be retried while their queued messages are available
+
+### Role life facts
+
+Open **角色生活事实** in Memory Management to filter by persona, source plugin, kind and keywords. Inspect event time, place and revision, export JSON, archive or restore, narrow disclosure to private chats, or delete a fact. Role facts are independently owned and do not appear in user profiles.

@@ -21,7 +21,137 @@ def memory_api(self):
 
 `capabilities` 是同步方法，返回 `methods`、`source`、`filters`、`kinds`、`subjects`、`plan_status`、`purposes`、`limits`、`offline_recheck` 和 `followup`。其他接口均使用 `await`。热重载后重新从宿主获取实例并探测，无法核实时停止依赖记忆的动作
 
-`offline_recheck=true` 表示已授权跟进可以在没有新消息时复核。云笺和宿主必须正在运行，复核仍会读本地数据库、会话和当前人格。所有接口都不调用模型、不自动发送消息、不强化记录
+`offline_recheck=true` 表示已授权跟进可以在没有新消息时复核。云笺和宿主必须正在运行，复核仍会读本地数据库、会话和当前人格。查询、复核与角色事实写入均不调用模型、不自动发送消息、不强化聊天记录
+
+### 契约 1 增量能力
+
+最小宿主版本仍为 AstrBot 4.30.0，实际宿主回归使用 4.30.5。新实现的 SQLite 格式为 10，格式 9 自动迁移，无需清空记忆库。调用方应探测特性版本及 enabled，并确认方法可调用。已有契约 1 调用的参数及返回字段继续保留
+
+在默认开启同用户跨会话、管理员已开启角色生活事实且当前插件位于写入名单时，`capabilities(caller=self)` 返回如下 JSON
+
+```json
+{
+  "contract_version": 1,
+  "features": {
+    "role_life_memory": {
+      "version": 1,
+      "enabled": true,
+      "methods": ["write_role_life_fact", "revoke_role_life_fact"],
+      "owner": "role",
+      "kinds": ["event", "work", "diary"],
+      "visibility": ["character", "public"],
+      "idempotent": true,
+      "max_summary": 2000,
+      "time_unit": "unix_seconds"
+    },
+    "same_user_cross_session": {
+      "version": 1,
+      "enabled": true,
+      "parameter": "same_user_sessions",
+      "default": true
+    }
+  },
+  "methods": ["query_memories", "resolve_refs", "bind_followup", "resolve_followup", "cancel_followup", "poll_invalidations", "write_role_life_fact", "revoke_role_life_fact"],
+  "source": ["user_id", "group_id", "source_session_id", "conversation_id"],
+  "filters": ["query", "kinds", "subjects", "plan_status", "event_at", "ids", "include_dormant", "include_participation", "include_timing"],
+  "kinds": ["working", "status", "emotion", "episode", "preference", "relation", "important", "core", "fact", "profile", "plan", "summary"],
+  "subjects": ["self", "context", "interaction", "image", "reported", "assistant", "dialogue"],
+  "plan_status": ["", "pending", "completed", "cancelled", "unknown"],
+  "purposes": ["recall", "followup"],
+  "offline_recheck": true,
+  "limits": {"page": 20, "refs": 20, "reference_seconds": 3600, "followup_seconds": 604800, "confirmation_seconds": 300},
+  "time_unit": "unix_seconds",
+  "lifetime": "activation",
+  "followup": {"audience": "private", "phases": ["generate", "send"], "max_sends": 1, "max_refs": 1}
+}
+```
+
+未启用角色写入时，role_life_memory.enabled 为 false，该特性的 methods 为 []，顶层 methods 省略两个写入方法。关闭同用户跨会话时 该特性的 enabled 为 false，default 仍表示产品默认值 true。关闭全局联动或调用方未获授权时 capabilities 抛出 PermissionError
+
+### 角色生活事实
+
+仅供真实注册且启用的同进程插件使用。设置中 `privacy.role_life_enabled` 默认 false，`privacy.role_life_plugins` 默认 ["astrbot_plugin_yunqi"]，空名单禁止角色写入。全局联动及白名单也必须通过。无聊天事件、无发送者、无伪造会话，角色事实独立归属
+
+```python
+async def write_role_life_fact(
+    *, caller: Any, role: Mapping[str, Any], fact: Mapping[str, Any]
+) -> dict[str, Any]: ...
+
+async def revoke_role_life_fact(
+    *, caller: Any, role: Mapping[str, Any], source_id: str, revision: int
+) -> dict[str, Any]: ...
+```
+
+```python
+import hashlib
+import json
+
+def digest(*parts):
+    raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":"),
+                     sort_keys=True, allow_nan=False)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+# record is the unique current host persona record
+if getattr(record, "stable_id", None):
+    persona_key = "stable:" + digest(str(record.stable_id))
+else:
+    persona_key = "row:" + digest(str(record.id), record.created_at.isoformat())
+
+role = {
+    "persona_name": record.persona_id,
+    "persona_key": persona_key,
+    "source_world": world_id,
+    "scope": "persona",
+}
+fact = {
+    "source_id": digest(world_id, "work", local_record_id),
+    "revision": 1,
+    "kind": "work",
+    "visibility": "character",
+    "occurred_at": completed_at,
+    "start_at": started_at,
+    "end_at": completed_at,
+    "timezone": "Asia/Shanghai",
+    "title": "完成玻璃杯的打磨",
+    "summary": "我整理了边缘并把成品放进展示柜",
+    "location": "工作室",
+}
+receipt = await api.write_role_life_fact(caller=self, role=role, fact=fact)
+# The source record must advance its own revision before a withdrawal.
+withdrawal = await api.revoke_role_life_fact(
+    caller=self, role=role, source_id=fact["source_id"], revision=2
+)
+```
+
+- role 的所有字段均严格校验，persona_name、source_world 及账号标识为 1–256 字符的非空可打印字符串。persona_key 取稳定 ID 或唯一记录编号及创建时间摘要，真实宿主保留 default 且无可靠行标识时才支持 reserved:default。云笺核对当前宿主名称、唯一 key 与自身的稳定 slot，不把调用方名称直接作为数据库归属
+- scope=persona 省略 platform_id、adapter_id、bot_id，允许同一人格在符合权限的各账号召回。scope=bot 必填三个真实标识，其中 bot_id 是适配器当前登录的原始账号 ID（如 event.get_self_id()），无需拼接云笺内部的配置文件后缀（云笺从真实会话身份中还原该账号再比较）。无法独立确认登录时拒绝，当前已支持从适配器现有登录状态核对；aiocqhttp 多账号或无活跃连接、WebChat 等无法确认的情况拒绝
+- fact.source_id 为 64 位小写十六进制，revision 为 1 至 9007199254740991 的整数。kind 取 event/work/diary，visibility 取 character/public。occurred_at 为已发生的 Unix 整数秒，start_at/end_at 可缺失或 null；event 必须提供非未来的 end_at，已知时间满足 start_at ≤ occurred_at ≤ end_at ≤ now（缺失端点不参与比较）。timezone 是有效 IANA 时区
+- title 1–120 字，summary 1–2000 字，location 0–120 字。只接受调用方确认的角色自身生活事实，不上传私密或面向指定真实用户的材料、原始聊天、凭据、提示词或二进制。未知字段拒绝；调用方根据原记录的状态及披露权限选择同步内容
+- character 仅可在同人格获准私聊作为角色自身背景召回，public 也允许该人格获准群聊使用。账号范围、暂停、宿主会话禁用、隔离开关和联动设置优先。角色事实保存在独立表中，搜索使用角色专用词索引和时间约束，普通全文与向量检索维持现有路径。角色事实不进入用户画像、聊天证据、关系图谱或跟进候选，Python 用户来源查询不返回角色事实
+- 唯一键为 caller 注册名 + persona slot + source_world + source_id，保存经过核对的宿主 key。成功返回 {"status":"ok","disposition":"created|duplicate|updated|revoked","receipt":"不透明凭据","revision":1}。重复相同版本及规范化 payload 返回原 receipt。高版本合法修订原子更新同一条。重新绑定到不同宿主不得转移历史来源。归档保留修订但停止召回，限制私聊后后续同步仍维持该限制
+- 低版本返回 {"status":"stale","reason":"stale_revision"}，同版本异内容或不一致的来源账号范围返回 {"status":"conflict","reason":"revision_conflict"}。角色变化、授权变化、容量不足、已撤回或未知来源返回 status=unavailable，reason 取 role_changed、authorization_changed、role_or_capacity_changed、withdrawn、unknown_source；无效参数抛出 ValueError，未授权抛出 PermissionError。调用方仅在核对 status=ok、disposition、receipt 和 revision 后确认同步
+- 对已知原始来源，角色改名或删除后仍可按原 persona_key、scope、source_world 和 source_id 撤回。撤回与管理员删除保留版本和来源标识，清空正文字段并同步移除词索引；同一已撤回来源永久停止写入，新的独立事实需使用新 source_id。恢复备份保留当前角色来源版本及撤回记录。重载后重新探测能力，持久 receipt 可用于核对重试结果
+- 管理后台「记忆管理 → 角色生活事实」按人格、来源插件、类型及关键词分页查询，并可导出 JSON、归档、恢复、限制私聊和删除
+
+### 默认同用户跨会话
+
+```python
+page = await api.query_memories(
+    event, caller=self, source={"user_id": str(event.get_sender_id())},
+    filters={"query": "关键词"}, purpose="recall",
+    same_user_sessions=True, limit=8,
+)
+fresh = await api.resolve_refs(
+    event, caller=self, refs=[item["ref"] for item in page["items"]],
+    purpose="recall",
+)
+```
+
+query_memories 新增可选关键字参数 `same_user_sessions: bool | None = None`，其余签名保持原样。None（省略）在精确本人来源 recall 查询时使用 `privacy.same_user_sessions`，默认 true。False 保留当前来源会话查询，显式 true 时由真实 event 推导本人 user_id；如提供 user_id，必须与本人相同，不能指定另一个用户或群聊受众；群聊中目标群始终为当前真实群。明确向该群共享的自定义事实与明确跨群公开的同人格本人事实仍可在对应授权下使用。配置关闭时 true 也不会扩大范围。显式 source_session_id、conversation_id 等继续取交集
+
+同一账号指当前平台、适配器、Bot 与配置组合及人格。私聊的跨账号只使用管理员已绑定的同人身份；如果指定了精确来源会话等条件，则继续匹配该条件。同群本人且具有群披露范围的记录会在查询项及 resolve_refs 对应项中包含 `"disclosure":{"group_id":"当前真实群号","allowed":true}`，普通私聊数据不能通过该模式进入群聊。群范围关闭、强制隔离、源或目标拒绝、暂停和时效均优先。其他用户与群级共享走原有授权规则，普通私人内容不可通过精确来源查询越权读取
+
+引用与游标保留实际模式和精确来源，每次重新核对可见性。设置变更、解绑、来源修订或删除会撤销受影响引用；原跟进仍使用 purpose=followup 及原私聊单次确认。角色生活事实不会进入这些用户引用或待办。
 
 ### 查询与续页
 
@@ -49,7 +179,7 @@ if page["next_cursor"]:
 ```
 
 - `source` 必填，至少指定一个精确标识。`user_id` 匹配来源账号，`group_id` 匹配来源群，`source_session_id` 匹配完整 UMO，`conversation_id` 匹配对话窗口。多项取交集，昵称、被转述的人和通配符都不能代替来源标识
-- 只跳过共享查询名单。人格、平台、适配器、Bot 配置、默认检索范围、单条授权、暂停、允许与拒绝名单、强制隔离仍生效。`purpose` 取 `recall`（默认）或 `followup`，引用不能跨用途使用
+- 既有精确共享来源查询可跳过共享查询名单。人格、平台、适配器、Bot 配置、默认检索范围、单条授权、暂停、允许与拒绝名单、强制隔离、私聊披露仍生效。`purpose` 取 `recall`（默认）或 `followup`，引用不能跨用途使用
 - 授权、有效期、休眠判断和筛选先于分页。按事件时间和记录 ID 降序，每页 1–20 条，默认 5 条。游标绑定调用方、请求身份、目标、用途和过滤条件，有效期 15 分钟。后续新增的记录不会插进当前序列
 - 参数错误抛出 `ValueError`，插件未授权抛出 `PermissionError`。没有可见结果时 `items` 为空，版本持续变化无法稳定读取时 `status` 为 `unavailable`
 

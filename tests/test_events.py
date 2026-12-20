@@ -1330,3 +1330,32 @@ async def test_reported_subject_is_a_label_never_an_account_or_preference(db):
     item.pop("about")
     with pytest.raises(ReviewUnavailable):
         await extract(job["messages"], CFG, model)
+
+
+async def test_event_optional_hint_and_repeated_evidence_do_not_fail_the_window():
+    at = datetime.fromisoformat("2026-12-18T20:00:00+08:00").timestamp()
+    rows = [
+        Message(1, "我昨天把木头雕成小船了", at, identity=ASK, zone="Asia/Shanghai"),
+        Message(
+            2, "我帮你把小船涂上颜色了", at + 1, identity=HELP, zone="Asia/Shanghai"
+        ),
+    ]
+
+    async def model(_):
+        return json.dumps(
+            {
+                "events": [
+                    {
+                        "evidence": [1, 2, 2],
+                        "scene": "@{u-1}昨天雕刻小船，@{u-2}帮忙上色",
+                        "time": "不确定",
+                    },
+                    {"evidence": [], "scene": "@{u-1}制作了木头小船", "time": "明年"},
+                ]
+            }
+        )
+
+    stats = ExtractionStats()
+    drafts = await extract(rows, CFG, model, stats=stats)
+    assert drafts and not stats.reasons
+    assert any("2026-12-17" in d.text for d in drafts)

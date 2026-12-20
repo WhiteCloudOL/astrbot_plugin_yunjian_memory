@@ -496,3 +496,28 @@ async def test_committed_withdrawal_preserves_independent_support_after_raw_expi
     assert await db.write(lambda c: revoke(c, [second])) == 1
     assert not await db.read(lambda c: c.execute("SELECT 1 FROM memories").fetchone())
     assert not any((await check_indexes(db)).values())
+
+
+async def test_review_error_retry_retains_specific_diagnostic(db):
+    config = {**DEFAULTS, "instant_llm": True, "extract_retries": 0}
+
+    def exercise(c):
+        assert queue.capture(c, ME, "review", "我整理了工作台", NOW, config)
+        job = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+        assert job
+        queue.finish(
+            c, job, "ReviewEvidence", config=config, review={"time": 1, "source": 2}
+        )
+        report = jobs(c)[0]
+        assert report["state"] == "failed" and report["review_counts"] == {
+            "time": 1,
+            "source": 2,
+        }
+        queue.retry(c, job["id"], config)
+        retry = queue.claim(c, extraction=True, now=NOW + 500, config=config)
+        assert retry["attempts"] == 1 and retry["error"] == "ReviewEvidence"
+        assert not c.execute(
+            "SELECT 1 FROM job_review WHERE job_id=?", (job["id"],)
+        ).fetchone()
+
+    await db.write(exercise)

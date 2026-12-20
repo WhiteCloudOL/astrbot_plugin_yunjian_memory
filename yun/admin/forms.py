@@ -297,7 +297,26 @@ class Operation(Form):
     confirm: bool = False
 
 
+class RoleFacts(Form):
+    persona_id: Short = ""
+    caller: Short = ""
+    kind: Literal["", "event", "work", "diary"] = ""
+    q: Short = ""
+    after: Short = ""
+    limit: Annotated[int, Field(ge=1, le=100)] = 20
+
+
+class RoleFactAction(Form):
+    receipt: Short
+    revision: RecordID
+    updated_at: float
+    action: Literal["archive", "restore", "delete", "restrict"]
+    confirm: bool
+
+
 FORMS: dict[str, type[Form]] = {
+    "role_facts": RoleFacts,
+    "role_fact_action": RoleFactAction,
     "overview": View,
     "memories": Filters,
     "detail": Item,

@@ -973,7 +973,7 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
         assert stored == await mem.db.read(snapshot)
         assert "乌龙茶" in await lookup(another, "乌龙茶")
         assert not access.valid
-        assert "乌龙茶" in await lookup(persona, "乌龙茶")
+        assert not await lookup(persona, "乌龙茶")
         assert "乌龙茶" in await lookup(here, "乌龙茶")
         assert await mem.capture(await mem.access(here), "three", "之后再聊")
         model.release.set()
@@ -994,9 +994,9 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
             ("昨天完成帆布背包", "default"),
         ]
         assert "木刻小船" in await lookup(another, "木刻小船")
-        assert "帆布背包" in await lookup(persona, "帆布背包")
+        assert not await lookup(persona, "帆布背包")
         await mem.note(await mem.access(here), "我喜欢喝乌龙茶", key="again")
-        assert "乌龙茶" in await lookup(persona, "乌龙茶")
+        assert not await lookup(persona, "乌龙茶")
         await change("persona_user")
         assert not await lookup(persona, "乌龙茶")
         other = replace(
@@ -1015,15 +1015,14 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
         )
         assert not restricted.valid and mem.intake_epoch == intake_epoch
         assert await mem.db.read(snapshot) == snapshot_before
-        assert "乌龙茶" in await lookup(other, "乌龙茶")
-        assert "其他用户" in await lookup(other, "乌龙茶")
+        assert not await lookup(other, "乌龙茶")
         assert not await lookup(other, "我喜欢喝什么")
-        assert "木刻小船" in await lookup(other, "木刻小船")
+        assert not await lookup(other, "木刻小船")
         await change("session")
         assert not await lookup(other, "乌龙茶")
         assert "乌龙茶" in await lookup(another, "乌龙茶")
         await change("persona_user")
-        assert "乌龙茶" in await lookup(other, "乌龙茶")
+        assert not await lookup(other, "乌龙茶")
         permitted = await mem.access(other)
         await mem.configure(
             {

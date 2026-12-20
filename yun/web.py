@@ -7,7 +7,7 @@ from typing import Any
 from astrbot.api.web import error_response, json_response, request
 from pydantic import ValidationError
 
-from . import PLUGIN, queue
+from . import PLUGIN, queue, role_life
 from .access import Access, Identity, digest
 from .admin import forms as f
 from .admin import library, people, stats, views
@@ -127,6 +127,7 @@ class Dashboard:
                     operation
                     in {
                         "overview",
+                        "role_facts",
                         "memories",
                         "export",
                         "detail",
@@ -232,6 +233,22 @@ class Dashboard:
             raise PermissionError
         mem = self.memory
         cfg, db = mem.config, mem.db
+        if isinstance(data, f.RoleFacts):
+            return await db.read(lambda c: role_life.listing(c, **data.model_dump()))
+        if isinstance(data, f.RoleFactAction):
+            if not data.confirm:
+                raise ValueError("需要确认角色事实变更")
+
+            def change_role(conn: Any) -> Row:
+                if not access.valid:
+                    raise PermissionError
+                return role_life.administer(
+                    conn, data.receipt, data.revision, data.updated_at, data.action
+                )
+
+            return await db.write(
+                change_role, on_commit=lambda: mem.invalidate(cancel_intake=False)
+            )
         if op == "personas":
             directory = mem.directory
             return {"items": await db.read(lambda c: persona_options(c, directory))}
@@ -439,7 +456,10 @@ class Dashboard:
 
         counts = WriteCounts()
 
+        link_changed: tuple[str, str] | None = None
+
         def update(conn: Any) -> Row:
+            nonlocal link_changed
             if not access.valid:
                 raise PermissionError
             if isinstance(data, f.Save):
@@ -449,12 +469,22 @@ class Dashboard:
             if isinstance(data, f.Import):
                 return library.load_items(conn, access, data, cfg, counts=counts)
             if isinstance(data, f.Profile):
-                return people.profile(conn, access, data, cfg)
+                who = data.identity.identity_value()
+                previous = conn.execute(
+                    "SELECT binding FROM profiles WHERE owner_id=? AND persona_id=?",
+                    (who.owner, who.persona_id),
+                ).fetchone()
+                result = people.profile(conn, access, data, cfg)
+                if (previous[0] if previous else "") != data.binding:
+                    link_changed = (who.owner, who.persona_id)
+                return result
             if isinstance(data, f.Purge):
                 return library.purge(conn, access, data)
             raise ValueError("未知管理操作")
 
         def committed() -> None:
+            if link_changed and mem.on_link_change:
+                mem.on_link_change(*link_changed)
             mem.invalidate()
             mem.scheduler.notify("vector")
             mem.activity.write("dashboard", counts)

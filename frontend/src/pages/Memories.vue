@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import Choice from '../components/Choice.vue'
+import RoleFacts from '../components/RoleFacts.vue'
 import { choices, suggestions as optionsFrom } from '../choices'
 import { isQQ } from '../qq'
 import QQBadge from '../components/QQBadge.vue'
@@ -74,6 +75,7 @@ const selected = ref<number[]>([])
 const action = ref<BatchAction | ''>('')
 const batch = shallowRef<{ items: MemoryRow[]; action: BatchAction } | null>(null)
 const cleanup = ref(false)
+const roleFacts = ref(false)
 const binding = ref(false)
 const transfer = ref<'import' | 'export' | null>(null)
 const query = computed(() => ({
@@ -225,6 +227,7 @@ watch([changed, refreshing], () => {
         <span class="badge indigo">{{ numberText(results.value?.total ?? overview?.total) }} 条</span>
       </div>
       <div class="row wrap memory-actions">
+        <button class="btn" type="button" @click="roleFacts = true"><Star />角色生活事实</button>
         <button class="btn" type="button" :disabled="mutation" @click="binding = true">
           <Link2 />人格绑定
         </button>
@@ -504,6 +507,7 @@ watch([changed, refreshing], () => {
       />
     </section>
     <PersonaDialog v-if="binding" @close="binding = false" />
+    <RoleFacts v-if="roleFacts" @close="roleFacts = false" />
     <DialogFrame v-if="cleanup" wide title="清理记忆" :busy="mutation" @close="cleanup = false">
       <PurgeForm @done="cleanup = false" />
     </DialogFrame>

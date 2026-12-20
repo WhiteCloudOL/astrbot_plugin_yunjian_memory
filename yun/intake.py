@@ -13,7 +13,15 @@ from urllib.parse import quote
 from astrbot.api.message_components import At, Forward, Node, Nodes, Plain, Reply
 
 from . import PLUGIN
-from .access import Access, Identity, admitted, digest
+from .access import (
+    Access,
+    Identity,
+    admitted,
+    digest,
+)
+from .access import (
+    require_host_access as require_host_access,
+)
 from .origin import WebOrigin
 from .personas import WEB_DEFAULT, catalog
 from .service import Memory
@@ -134,37 +142,6 @@ def _assignment(cfg: Any) -> str:
     if not isinstance(assigned, str) or not assigned or assigned == "[%None]":
         raise ValueError("没有可确认的人格配置")
     return assigned
-
-
-def require_host_access(
-    effective: Any, umo: str, platform: str, group: str, *, admin: bool = False
-) -> None:
-    """Apply the host access lists to a live message or a private follow-up."""
-    # On both supported hosts these access stages run *after* wake
-    # detection. Unawakened events never reach either stage.
-    settings = effective.get("platform_settings", {})
-    denied = {
-        str(x).strip() for x in settings.get("id_blacklist", []) if str(x).strip()
-    }
-    allowed = {
-        str(x).strip() for x in settings.get("id_whitelist", []) if str(x).strip()
-    }
-    exempt = admin and settings.get(
-        "wl_ignore_admin_on_group" if group else "wl_ignore_admin_on_friend"
-    )
-    if (
-        umo in denied
-        or group in denied
-        or (
-            platform != "webchat"
-            and settings.get("enable_id_white_list")
-            and allowed
-            and not exempt
-            and umo not in allowed
-            and group not in allowed
-        )
-    ):
-        raise ValueError("宿主会话未获准入")
 
 
 @dataclass(frozen=True, slots=True, repr=False)

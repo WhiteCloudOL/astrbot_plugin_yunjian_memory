@@ -45,7 +45,7 @@ const lists = computed({
   set: (value: string) => (v.value = value.split(/\r?\n/)),
 })
 const entry = ref('')
-const pluginList = computed(() => props.name === 'trusted_plugins')
+const pluginList = computed(() => ['trusted_plugins', 'role_life_plugins'].includes(props.name))
 const userList = computed(() =>
   ['shared_recall_whitelist', 'shared_recall_blacklist', 'allow_users', 'deny_users'].includes(props.name),
 )
@@ -235,7 +235,13 @@ function optionLabel(i: Identity) {
           v-model="lists"
           rows="2"
           spellcheck="false"
-          :placeholder="pluginList ? '留空允许全部已启用插件' : '每行一项，留空表示空列表'"
+          :placeholder="
+            name === 'role_life_plugins'
+              ? '留空禁止所有角色事实写入'
+              : pluginList
+                ? '留空允许全部已启用插件'
+                : '每行一项，留空表示空列表'
+          "
           :aria-invalid="!!issue"
         />
         <textarea
@@ -270,7 +276,11 @@ function optionLabel(i: Identity) {
         <Choice
           v-model="entry"
           :aria-label="
-            pluginList ? '选择受信任插件' : '选择' + field.description + (userList ? '用户' : '会话')
+            name === 'role_life_plugins'
+              ? '选择角色事实写入插件'
+              : pluginList
+                ? '选择受信任插件'
+                : '选择' + field.description + (userList ? '用户' : '会话')
           "
           :placeholder="
             pluginList ? '搜索已启用的插件' : userList ? '从最近的用户中选择' : '从最近的会话中选择'

@@ -99,6 +99,7 @@ export class Sandbox {
   controlClock = false
   settings = demoSettings()
   rows = Array.from({ length: 36 }, (_, i) => sample(i))
+  roleFacts: Routes['role_facts'][1]['items'] = []
   providers: Model[] = models
   user = person(0)
   profiles?: ReturnType<typeof person>[]
@@ -258,6 +259,28 @@ export class Sandbox {
       case 'configure': {
         this.settings = { ...this.settings, version: 'fixture-2', values: request.body.values }
         return this.settings
+      }
+      case 'role_facts': {
+        const filter = request.body
+        const items = this.roleFacts.filter(
+          (row) =>
+            (!filter.q || (row.title + row.summary).includes(filter.q)) &&
+            (!filter.kind || row.kind === filter.kind) &&
+            (!filter.caller || row.caller === filter.caller) &&
+            (!filter.persona_id || row.persona_id === filter.persona_id),
+        )
+        return { items, next_cursor: null, sources: [...new Set(this.roleFacts.map((row) => row.caller))] }
+      }
+      case 'role_fact_action': {
+        const row = this.roleFacts.find((row) => row.receipt === request.body.receipt)
+        if (row) {
+          if (request.body.action === 'delete')
+            this.roleFacts = this.roleFacts.filter((item) => item !== row)
+          else if (request.body.action === 'archive') row.state = 'archived'
+          else if (request.body.action === 'restore') row.state = 'active'
+          else row.visibility = 'character'
+        }
+        return { message: '角色事实已更新' }
       }
       case 'memories':
       case 'export': {

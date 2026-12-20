@@ -438,6 +438,7 @@ export interface Settings {
   bounds: Record<string, [number, number]>
 }
 export interface Diagnostics {
+  role_life?: Partial<Record<'active' | 'archived' | 'revoked' | 'deleted', number>>
   counter: { source: string; hits: number; checks: number }
   activity: { state: string; at: number }[]
   pending_evidence: number
@@ -532,7 +533,48 @@ export type PurgeOption = { value: string; identity?: Identity }
 export type PurgePreview = Count & { evidence_count: number; profile_count: number; snapshot: string }
 type List<T = Memory> = Page<T> & { page: number; size: number }
 type Read = Record<string, never>
+export type RoleFact = {
+  receipt: string
+  persona_id: string
+  persona_name: string
+  caller: string
+  source_world: string
+  source_id: string
+  revision: number
+  scope: 'persona' | 'bot'
+  platform_id: string | null
+  adapter_id: string | null
+  bot_id: string | null
+  kind: 'event' | 'work' | 'diary'
+  visibility: 'character' | 'public'
+  occurred_at: number
+  start_at: number | null
+  end_at: number | null
+  timezone: string
+  title: string
+  summary: string
+  location: string
+  state: 'active' | 'archived'
+  updated_at: number
+  subject: 'assistant'
+  owner_kind: 'role'
+  source_kind: 'partner_role_life'
+}
 export type Routes = {
+  role_facts: [
+    { persona_id?: string; caller?: string; kind?: string; q?: string; after?: string; limit?: number },
+    { items: RoleFact[]; next_cursor: string | null; sources?: string[] },
+  ]
+  role_fact_action: [
+    {
+      receipt: string
+      revision: number
+      updated_at: number
+      action: 'archive' | 'restore' | 'delete' | 'restrict'
+      confirm: true
+    },
+    { message: string },
+  ]
   overview: [Read, Overview]
   personas: [Read, { items: PersonaEntry[] }]
   rebind_persona: [

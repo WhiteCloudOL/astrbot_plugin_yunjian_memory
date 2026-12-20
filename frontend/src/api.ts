@@ -90,9 +90,16 @@ export async function post<K extends keyof Routes>(
       return response
     }
     const writing =
-      ['save', 'batch', 'profile', 'import', 'maintenance', 'rebind_persona', 'configure'].includes(
-        endpoint,
-      ) ||
+      [
+        'save',
+        'batch',
+        'profile',
+        'import',
+        'maintenance',
+        'rebind_persona',
+        'configure',
+        'role_fact_action',
+      ].includes(endpoint) ||
       (endpoint === 'purge' && body.confirm === true)
     const response =
       writing || usesModels || endpoint === 'lab' || endpoint === 'purge'

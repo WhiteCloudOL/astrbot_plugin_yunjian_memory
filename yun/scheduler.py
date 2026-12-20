@@ -150,9 +150,12 @@ class Scheduler:
                 delay = 1 if name == "extract" else 10
                 if leased := self._lease.pop(key, None):
                     try:
+                        reasons = (
+                            exc.reasons if isinstance(exc, ReviewUnavailable) else {}
+                        )
                         await self.db.write(
-                            lambda c, j=leased, e=category: queue.finish(
-                                c, j, e, config=self.config
+                            lambda c, j=leased, e=category, review=reasons: (
+                                queue.finish(c, j, e, config=self.config, review=review)
                             ),
                             changed=False,
                         )
@@ -190,7 +193,7 @@ class Scheduler:
             async def generate(prompt: str) -> str:
                 # Keep prior responses and chat text out of retry hints. Add
                 # the correction at the end to retain the reusable prefix.
-                if job["attempts"] > 1 and job["error"] in {
+                if job["error"] in {
                     "ReviewEvidence",
                     "ReviewTruncated",
                     "ReviewSchema",
@@ -199,7 +202,13 @@ class Scheduler:
                 }:
                     prefix, sep, rows = prompt.rpartition("\n")
                     if job["error"] == "ReviewEvidence":
-                        hint = "上次提炼的内容无法从原话核实。按 sender_id 标注发言者，按事件改写，编号不确定可用 evidence=[]。"
+                        hint = (
+                            "上次提炼的内容无法从原话核实。本次优先整理少量明确事件；使用实际发言者 ID，"
+                            "仅选择支持事件的编号，无法确定编号可留空。去掉不确定的姓名、"
+                            "数量、时间和完成状态，保留已确认的人物、行动和结果。"
+                            '例如 {"events":[{"scene":"@{实际ID}完成了手工作品","evidence":[1]}],"facts":[]}。'
+                            "不要使用示例中的占位符。"
+                        )
                     elif job["error"] == "ReviewTruncated":
                         hint = "上次输出被截断。先保留证据最充分的几件事，只写必要字段，省略解释、空字段与跳过清单，确保 JSON 完整。"
                     elif (
@@ -242,7 +251,7 @@ class Scheduler:
                         "extract_limit": max(
                             1,
                             settings["extract_limit"]
-                            // (2 ** min(job["attempts"] - 1, 3)),
+                            // (2 ** min(max(1, job["attempts"] - 1), 3)),
                         ),
                     }
                 proposals = await extract(

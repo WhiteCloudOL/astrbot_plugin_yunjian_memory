@@ -158,10 +158,22 @@ const warnings = computed(() => {
     const access = peers.length ? `仅允许白名单中的 ${peers.length} 个插件` : '允许所有已启用插件'
     messages.push(
       draft.value.plugin_api_enabled
-        ? `${access}调用联动接口。按精确来源查询可跳过共享查询名单。变更后需重新取得引用和跟进同意`
+        ? `${access}调用联动接口。按精确共享来源查询可跳过共享查询名单，仍受私聊披露限制。变更后需重新取得引用和跟进同意`
         : '所有插件联动调用将停用，已有引用与跟进授权将失效',
     )
   }
+  if (changedKeys.value.includes('same_user_sessions'))
+    messages.push(
+      draft.value.same_user_sessions
+        ? '同一已验证用户可跨普通私聊会话检索本人记忆'
+        : '普通本人记忆回到当前来源会话',
+    )
+  if (changedKeys.value.some((k) => ['role_life_enabled', 'role_life_plugins'].includes(k)))
+    messages.push(
+      draft.value.role_life_enabled
+        ? '允许配置名单中的已启用插件同步角色生活事实'
+        : '暂停角色生活事实同步和召回',
+    )
   if (changedKeys.value.includes('commands_enabled'))
     messages.push(
       draft.value.commands_enabled

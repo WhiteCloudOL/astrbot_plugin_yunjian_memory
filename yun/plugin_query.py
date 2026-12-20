@@ -223,6 +223,17 @@ async def read_page(
                 )
             ]
             row["_members"] = members
+            linked_revisions = []
+            if row["owner_id"] != who.owner and any(
+                other.owner == row["owner_id"] for other in access.linked_accounts
+            ):
+                linked_revisions = [
+                    tuple(r)
+                    for r in conn.execute(
+                        "SELECT owner_id,link_revision FROM profiles WHERE persona_id=? AND owner_id IN (?,?) ORDER BY owner_id",
+                        (who.persona_id, who.owner, row["owner_id"]),
+                    )
+                ]
             row["_signature"] = digest(
                 *(
                     row[f]
@@ -246,6 +257,7 @@ async def read_page(
                 ),
                 deps,
                 members,
+                linked_revisions,
             )
             if filters.include_participation:
                 speech = conn.execute(

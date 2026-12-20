@@ -2,7 +2,7 @@
 
 import sqlite3
 
-VERSION = 9
+VERSION = 10
 ORIGIN = """
     platform_id TEXT NOT NULL, adapter_id TEXT NOT NULL, bot_id TEXT NOT NULL,
     persona_id TEXT NOT NULL, user_id TEXT NOT NULL, group_id TEXT NOT NULL DEFAULT '',
@@ -164,6 +164,21 @@ def install_windows(conn: sqlite3.Connection) -> None:
         conn.execute(
             "ALTER TABLE memories ADD COLUMN subject_name TEXT NOT NULL DEFAULT ''"
         )
+    if "link_revision" not in {
+        r[1] for r in conn.execute("PRAGMA table_info(profiles)")
+    }:
+        conn.execute(
+            "ALTER TABLE profiles ADD COLUMN link_revision TEXT NOT NULL DEFAULT ''"
+        )
+        conn.execute(
+            "UPDATE profiles SET link_revision=lower(hex(randomblob(16))) WHERE binding<>''"
+        )
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS profile_link_insert AFTER INSERT ON profiles
+        WHEN new.binding<>'' AND new.link_revision='' BEGIN UPDATE profiles SET link_revision=lower(hex(randomblob(16)))
+        WHERE owner_id=new.owner_id AND persona_id=new.persona_id; END""")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS profile_link_update AFTER UPDATE OF binding ON profiles
+        WHEN new.binding<>old.binding BEGIN UPDATE profiles SET link_revision=lower(hex(randomblob(16)))
+        WHERE owner_id=new.owner_id AND persona_id=new.persona_id; END""")
     if "clock_known" not in {r[1] for r in conn.execute("PRAGMA table_info(evidence)")}:
         conn.execute(
             "ALTER TABLE evidence ADD COLUMN clock_known INTEGER NOT NULL DEFAULT 0"

@@ -103,12 +103,19 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             await super().send(message)
 
     def incoming(
-        text, *, group="", user="speaker", key=None, bot="robot", adapter="demo"
+        text,
+        *,
+        group="",
+        user="speaker",
+        key=None,
+        bot="robot",
+        adapter="demo",
+        session="",
     ):
         obj = AstrBotMessage()
         obj.type = MessageType.GROUP_MESSAGE if group else MessageType.FRIEND_MESSAGE
         obj.self_id = bot
-        obj.session_id = group or user
+        obj.session_id = session or group or user
         obj.message_id = uuid.uuid4().hex if key is None else key
         obj.sender = MessageMember(user, "同名")
         obj.message = [Plain(text)]
@@ -580,8 +587,11 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             else:
                 raise AssertionError("Invalid plugin query accepted")
         source = private.unified_msg_origin
-        [summary] = await lookup(
+        assert not await lookup(
             stranger, user_id="speaker", source_session_id=source, query="芒果"
+        )
+        [summary] = await lookup(
+            another, user_id="speaker", source_session_id=source, query="芒果"
         )
         assert summary["user_id"] == "speaker" and "芒果" in summary["text"]
         assert "evidence" not in summary and "owner_id" not in summary
@@ -618,7 +628,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         personal = await instance.search_memory(stranger, "你还记得我吗？")
         assert personal and "荔枝" in personal and "芒果" not in personal, personal
         cross = await instance.search_memory(stranger, "芒果", other_sessions=True)
-        assert cross and "芒果" in cross and "其他用户" in cross, cross
+        assert cross == "暂无可靠记忆", cross
         assert (
             await instance.search_memory(
                 stranger, "芒果", other_sessions=True, current_speaker=True
@@ -635,7 +645,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             await instance.search_memory(blocked, "芒果", other_sessions=True)
             == "暂无可靠记忆"
         )
-        assert await lookup(blocked, user_id="speaker", query="芒果")
+        assert not await lookup(blocked, user_id="speaker", query="芒果")
         await set_policy(deny_users=["speaker"])
         assert not await lookup(
             incoming("查询芒果", user="other"), user_id="speaker", query="芒果"
@@ -898,6 +908,9 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert grouped[1]["reply_to"] == question.message_obj.message_id
         assert grouped[1]["text"] == reply.message_str
         print("Passive group window, separate actors and reply attribution: OK")
+        from role_life import check_role_life
+
+        await check_role_life(instance, caller, peer_name, incoming, set_policy, post)
         print(
             "RespondStage delivery, failure, deduplication, attribution and summary command: OK"
         )

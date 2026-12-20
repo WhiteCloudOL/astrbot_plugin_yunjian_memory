@@ -167,9 +167,12 @@ YunJian recall source=chat hits=1 injected_est_tokens=85
 ## 数据与工具
 
 - `capture` 管理自动采集、批次、图片描述及情景摘要。关闭 `image_captions` 后不再处理新的描述。不会下载图片或主动调用识图服务。
-- `privacy.default_scope` 控制检索条件，所有普通记忆随当前设置检索。「同人格跨会话」允许同一人格跨群聊、私聊、用户共享。「会话」按 AstrBot 的来源会话标识（UMO）检索，同一群聊或私聊新开对话仍可回忆。「用户」只检索当前账号，可跨群和人格。固定范围不随选项变化
+- `privacy.default_scope` 控制检索条件，所有普通记忆随当前设置检索。「同人格跨会话」允许按实际授权检索同一人格下的会话。「会话」按 AstrBot 的来源会话标识（UMO）检索，同一群聊或私聊新开对话仍可回忆。「用户」只检索当前人格下的账号。固定范围不随选项变化
 - `privacy.shared_recall_restricted` 默认开启。受限用户在群聊中只查本人在本群的记忆及参与的事件，私聊中只查本人的私聊记忆。关闭后所有人按原有范围检索。此项只影响查询，保存会刷新权限与缓存，不打断窗口整理
 - `privacy.shared_recall_mode` 默认 `whitelist`，仅允许 `shared_recall_whitelist` 中的查询者共享检索，空名单表示所有人受限。选择 `blacklist` 后仅限制 `shared_recall_blacklist` 中的查询者，空名单表示无人受限。两个列表分别保存，填写平台原始用户 ID，每项精确匹配，最多各 100 项。预设不会改动这些设置
+- `privacy.same_user_sessions` 默认开启。在同人格、同账号的普通私聊会话间查询本人记忆，明确固定会话和强制隔离优先。关闭后，普通本人记忆回到当前来源会话
+- `privacy.role_life_enabled` 默认关闭，开启后允许获准插件独立同步角色生活事实，并在适当对话中召回
+- `privacy.role_life_plugins` 默认仅包含 `astrbot_plugin_yunqi`。留空禁止角色事实写入；同时遵循全局联动与联动白名单
 - `privacy.plugin_api_enabled` 默认开启，允许当前 AstrBot 实例中已启用的其他插件调用 [联动接口](API.md#插件间查询)。关闭后暂停全部联动
 - `privacy.trusted_plugins` 留空允许全部已启用插件，填入注册名后只允许名单内的插件。按精确来源查询时跳过共享查询名单，仍按检索范围和单条授权筛选。更改开关或名单会使已有引用和跟进许可失效
 - 允许和拒绝名单、暂停、受限会话以及显式共享继续约束读取。先读[范围矩阵](SCOPE_AND_PRIVACY.md#范围矩阵)再放宽限制

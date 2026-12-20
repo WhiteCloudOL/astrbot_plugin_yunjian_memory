@@ -10,8 +10,8 @@ from typing import Any
 
 from astrbot.api import logger
 
-from . import queue
-from .access import Access, Identity, digest
+from . import queue, role_life
+from .access import Access, Identity, digest, require_host_access
 from .backup import Backups
 from .config import nested, validate, version
 from .db import Database
@@ -48,6 +48,7 @@ class Memory:
         self.epoch = 0
         self.integration_generation = 0
         self.on_restrict: Callable[[Mapping[str, Any], str], None] | None = None
+        self.on_link_change: Callable[[str, str], None] | None = None
         self.intake_epoch = 0
         self.ready = False
         self._lock = asyncio.Lock()
@@ -155,6 +156,12 @@ class Memory:
                 and previous.active.get(name) != self.directory.active.get(name)
                 for name, key in host.items()
             )
+            if (
+                update is not None
+                or moved
+                or not set(previous.host.values()) <= set(host.values())
+            ):
+                self.integration_generation += 1
             self.invalidate(cancel_intake=update is not None or moved)
 
     async def sync_personas(self, *, refresh: bool = False) -> Directory:
@@ -232,6 +239,7 @@ class Memory:
             # A retrieval change revokes readers without disturbing active extraction.
             retrieval = (
                 "default_scope",
+                "same_user_sessions",
                 "shared_recall_restricted",
                 "shared_recall_mode",
                 "shared_recall_whitelist",
@@ -256,6 +264,11 @@ class Memory:
                         "allow_groups",
                         "isolated_sessions",
                         "default_scope",
+                        "same_user_sessions",
+                        "shared_recall_restricted",
+                        "shared_recall_mode",
+                        "shared_recall_whitelist",
+                        "shared_recall_blacklist",
                         "group_recall",
                         "group_to_private",
                         "private_to_group",
@@ -274,7 +287,12 @@ class Memory:
                     self.config = updated
                     if any(
                         old[key] != updated[key]
-                        for key in ("trusted_plugins", "plugin_api_enabled")
+                        for key in (
+                            "trusted_plugins",
+                            "plugin_api_enabled",
+                            "role_life_enabled",
+                            "role_life_plugins",
+                        )
                     ):
                         self.integration_generation += 1
             except BaseException:
@@ -310,7 +328,12 @@ class Memory:
                 await self.scheduler.start()
 
     async def access(
-        self, who: Identity, *, target: Mapping[str, str] | None = None
+        self,
+        who: Identity,
+        *,
+        target: Mapping[str, str] | None = None,
+        same_user_sessions: bool | None = None,
+        same_user_only: bool = False,
     ) -> Access:
         """Build a revocable grant from the live pause list and administrator bindings."""
         epoch, config = self.epoch, self.config
@@ -349,10 +372,31 @@ class Memory:
             else {}
         )
         zone = settings.get("timezone", "") if settings else ""
+
+        def source_allowed(src: Identity) -> bool:
+            if get_config is None or not src.source_session_id:
+                return True
+            from . import PLUGIN
+
+            try:
+                source_config = get_config(src.source_session_id)
+                require_host_access(
+                    source_config, src.source_session_id, src.platform_id, src.group_id
+                )
+                names = source_config.get("plugin_set", ["*"])
+                return PLUGIN not in source_config.get("disabled_plugins", []) and (
+                    "*" in names or PLUGIN in names
+                )
+            except (ValueError, KeyError, AttributeError):
+                return False
+
         return Access(
             who,
             config,
             target=target,
+            same_user_sessions=same_user_sessions,
+            same_user_only=same_user_only,
+            source_allowed=source_allowed,
             linked=linked,
             zone=zone if isinstance(zone, str) and len(zone) <= 80 else "",
             paused=paused,
@@ -602,6 +646,33 @@ class Memory:
             self.qq.warm(access.identity.adapter_id, access.identity.bot_id)
         if deadline is None and not active_recall:
             deadline = time.perf_counter() + self.config["chat_recall_ms"] / 1000
+        role_context = ""
+        role_version = self.db.version
+        allowance = (
+            self.config["max_tokens"]
+            if budget is None
+            else min(budget, self.config["max_tokens"])
+        )
+        if not speaker and not group_id and role_life.permitted_in_chat(self, access):
+            from .recall.text import count_tokens
+
+            role_context = await self.db.read(
+                lambda c: role_life.context(
+                    c,
+                    self,
+                    access,
+                    (question + " " + text if question and question != text else text)[
+                        :768
+                    ],
+                    allowance // 3,
+                    start,
+                    end,
+                )
+            )
+            if self.db.version != role_version or not access.valid:
+                role_context = ""
+            if role_context:
+                budget = max(0, allowance - count_tokens(role_context) - 2)
         key = active_model.set(provider)
         lane = foreground.set(deadline is not None)
         try:
@@ -635,6 +706,21 @@ class Memory:
             "语义" in row["paths"] for row in result["selected"]
         ):
             self.activity.mark("local_fallback" if result["selected"] else "miss")
+        if (
+            role_context
+            and role_version == self.db.version
+            and access.valid
+            and role_life.permitted_in_chat(self, access)
+        ):
+            from .recall.text import count_tokens
+
+            combined = "\n".join(s for s in (result.get("text", ""), role_context) if s)
+            if count_tokens(combined) <= allowance:
+                result["role_context"] = role_context
+                result["role_hits"] = max(1, role_context.count("\n- "))
+                result["text"] = combined
+                result["tokens"] = count_tokens(combined)
+                result["budget"] = max(result["budget"], result["tokens"])
         selected = result["selected"]
         found_version = self.db.version
         now = time.time()
@@ -666,7 +752,7 @@ class Memory:
             ],
             injected=0 if tool or active_recall else result["tokens"],
             elapsed_ms=result["elapsed_ms"],
-            hits=int(bool(selected)),
+            hits=int(bool(selected or result.get("role_context"))),
             cache_hits=sum(bool(s) for s in cache.values()),
             cache_checks=len(cache),
             degraded=int(bool(result["degraded"])),

@@ -42,7 +42,11 @@ def jobs(
             () if brief else (128 if include_failures else 0,),
         )
     ]
-    flagged = {row["id"]: row for row in results if row["submitted"] or row["invalid"]}
+    flagged = {
+        row["id"]: row
+        for row in results
+        if row["submitted"] or row["invalid"] or row["error"]
+    }
     if flagged:
         placeholders = ",".join("?" for _ in flagged)
         for job_id, reason, n in conn.execute(
@@ -65,7 +69,13 @@ def storage(conn: sqlite3.Connection) -> Row:
     waiting = conn.execute(
         "SELECT count(*) FROM jobs WHERE state IN ('pending','running')"
     ).fetchone()[0]
-    return {"db_bytes": size, "queue": waiting}
+    return {
+        "db_bytes": size,
+        "queue": waiting,
+        "role_life": dict(
+            conn.execute("SELECT state,count(*) FROM role_life GROUP BY state")
+        ),
+    }
 
 
 def diagnostics(
