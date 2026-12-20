@@ -92,6 +92,8 @@ const actions = {
   summarize: '整理待处理会话',
   check: '检查完整性',
   retry: '重试任务',
+  retry_failed: '全部重试',
+  ignore_failed: '忽略失败任务',
 }
 async function run(action: Maintenance, name?: string, id?: number) {
   const notices: Partial<Record<Maintenance, string>> = {
@@ -101,6 +103,8 @@ async function run(action: Maintenance, name?: string, id?: number) {
     summarize:
       '将整理当前所有待处理消息，已排队的内容不会重复提交。按设置的并发和间隔调用提取模型，可能产生费用。实际新增、合并和筛选结果可在任务记录查看',
     retry: '重新执行失败的后台任务，可能再次调用已配置的模型',
+    retry_failed: '按现有队列容量、并发和间隔重试所有可重试的失败任务',
+    ignore_failed: id ? '将忽略此任务并清理其待处理消息' : '将忽略所有失败任务并清理对应待处理消息',
   }
   const text = notices[action]
   if (
@@ -109,7 +113,7 @@ async function run(action: Maintenance, name?: string, id?: number) {
       actions[action] + '？',
       text,
       actions[action],
-      ['restore', 'remove_backup'].includes(action),
+      ['restore', 'remove_backup', 'ignore_failed'].includes(action),
       action === 'restore' ? '恢复' : '',
     ))
   )
@@ -290,9 +294,21 @@ async function run(action: Maintenance, name?: string, id?: number) {
     <section class="panel">
       <header class="panel-head">
         <h2><ListChecks />后台任务</h2>
-        <span class="hint">按最近更新时间排列</span>
+        <div v-if="data.jobs.some((j) => j.state === 'failed')" class="row wrap tight">
+          <button type="button" class="btn small" :disabled="mutation" @click="run('retry_failed')">
+            <RefreshCw />全部重试
+          </button>
+          <button type="button" class="btn small ghost" :disabled="mutation" @click="run('ignore_failed')">
+            <Trash2 />全部忽略
+          </button>
+        </div>
       </header>
-      <JobList :items="data.jobs" retryable @retry="run('retry', undefined, $event)" />
+      <JobList
+        :items="data.jobs"
+        retryable
+        @retry="run('retry', undefined, $event)"
+        @ignore="run('ignore_failed', undefined, $event)"
+      />
     </section>
   </div>
 </template>

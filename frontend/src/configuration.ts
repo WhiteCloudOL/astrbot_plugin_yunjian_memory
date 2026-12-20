@@ -8,7 +8,7 @@ export function normalized(field: Field, v: Value): Value {
 }
 
 function sharedEntries(key: string, rows: string[]) {
-  if (!['shared_bots', 'custom_rules'].includes(key)) return true
+  if (key !== 'custom_rules') return true
   const valid = (v: unknown, n: number) =>
     Array.isArray(v) &&
     v.length === n &&
@@ -19,9 +19,7 @@ function sharedEntries(key: string, rows: string[]) {
   try {
     return rows.every((line) => {
       const x = JSON.parse(line)
-      return key === 'shared_bots'
-        ? valid(x, 3)
-        : x && Object.keys(x).length === 2 && valid(x.from, 6) && valid(x.to, 6)
+      return x && Object.keys(x).length === 2 && valid(x.from, 6) && valid(x.to, 6)
     })
   } catch {
     return false
@@ -41,7 +39,7 @@ export function invalid(key: string, v: unknown, settings: Settings) {
   }
   if (f.type === 'list') {
     if (!Array.isArray(v) || !v.every((s) => typeof s === 'string')) return '请输入字符串列表'
-    const cap = ['custom_rules', 'shared_bots'].includes(key) ? 4096 : 256
+    const cap = key === 'custom_rules' ? 4096 : 256
     if (v.length > 100 || v.some((x) => !x.trim() || [...x].length > cap || x.includes('\0')))
       return '最多 100 项，每项 1 至 ' + cap + ' 字'
     if (
@@ -49,10 +47,7 @@ export function invalid(key: string, v: unknown, settings: Settings) {
       !v.every((s) => /^[^:\s]+:(?:GroupMessage|FriendMessage):[^\x00-\x1f]+$/.test(s))
     )
       return '请填写完整的群聊或私聊 UMO'
-    if (
-      ['trusted_plugins', 'role_life_plugins'].includes(key) &&
-      !v.every((s) => /^[\p{L}\p{N}_.-]{1,128}$/u.test(s))
-    )
+    if (key === 'trusted_plugins' && !v.every((s) => /^[\p{L}\p{N}_.-]{1,128}$/u.test(s)))
       return '请填写精确的插件注册名，不支持通配符'
     if (!sharedEntries(key, v)) return '请按说明填写每行 JSON 数据，检查字段数量及身份'
     return ''

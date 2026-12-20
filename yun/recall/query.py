@@ -828,9 +828,9 @@ def analyze(
     elif history or timed or raw:
         intent, cap = "历史事件" if not timed else "时间查询", 680
     elif len(compact) < 5 and not personal and not topic:
-        intent, cap = "简短交流", 100
+        intent, cap = "简短交流", 160
     else:
-        intent, cap = "普通交流", 280
+        intent, cap = "普通交流", 400
     if not kinds and topic_kinds:
         kinds = topic_kinds
     if not any(attribute.startswith(k + ".") for k in kinds):

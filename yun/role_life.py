@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .access import Access
 from .personas import catalog, reserved_default
+from .prompts import MEMORY_REFERENCE
 from .recall.query import analyze
 from .recall.text import count_tokens, terms, truncate_tokens
 from .records import require_room
@@ -444,7 +445,6 @@ def permitted_in_chat(memory: Any, access: Access) -> bool:
     """Require a live verified persona and the ordinary recipient grant."""
     if (
         not access.current_source_allowed()
-        or not memory.config["role_life_enabled"]
         or not memory.config["plugin_api_enabled"]
         or access.identity.source_session_id in memory.config["isolated_sessions"]
     ):
@@ -496,12 +496,8 @@ def context(
     if plan.speaker or (plan.first_person and not directed):
         return ""
     # The event interval, exact role and allowlist are applied before ranking.
-    peers = set(memory.config["role_life_plugins"])
-    if memory.config["trusted_plugins"]:
-        peers.intersection_update(memory.config["trusted_plugins"])
-    if not peers:
-        return ""
-    sql = f"SELECT r.* FROM role_life r WHERE persona_id=? AND host_key=? AND state='active' AND (scope='persona' OR (platform_id=? AND adapter_id=? AND bot_id=?)) AND caller IN ({','.join('?' for _ in peers)})"
+    peers = memory.config["trusted_plugins"]
+    sql = "SELECT r.* FROM role_life r WHERE persona_id=? AND host_key=? AND state='active' AND (scope='persona' OR (platform_id=? AND adapter_id=? AND bot_id=?))"
     # Arrival.bot_id includes the host configuration profile after an escaped
     # account ID. The wire bot scope describes the actual adapter login.
     raw_bot = unquote(who.bot_id.rsplit("@", 1)[0]) if "@" in who.bot_id else who.bot_id
@@ -511,8 +507,10 @@ def context(
         who.platform_id,
         who.adapter_id,
         raw_bot,
-        *sorted(peers),
     ]
+    if peers:
+        sql += f" AND caller IN ({','.join('?' for _ in peers)})"
+        args.extend(peers)
     if who.group_id:
         sql += " AND visibility='public'"
     if plan.start is not None:
@@ -558,7 +556,8 @@ def context(
         if hits or recent:
             ranked.append((hits, row["occurred_at"], row, content))
     output = [
-        "【角色自身生活事实（subject=assistant，owner_kind=role，source_kind=partner_role_life）】"
+        "【角色自身生活事实（subject=assistant，owner_kind=role，source_kind=partner_role_life）】",
+        MEMORY_REFERENCE,
     ]
     for _, at, row, content in sorted(ranked, key=lambda x: x[:2], reverse=True)[:4]:
         stamp = datetime.fromtimestamp(at, calendar_zone(row["timezone"])).isoformat(
@@ -569,7 +568,7 @@ def context(
         if remaining < 24:
             break
         output.append(truncate_tokens(line, remaining))
-    return "\n".join(output) if len(output) > 1 else ""
+    return "\n".join(output) if len(output) > 2 else ""
 
 
 def listing(

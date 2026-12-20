@@ -237,14 +237,7 @@ class Memory:
                 raise ValueError("配置已变化，请刷新后重试")
             old = self.config
             # A retrieval change revokes readers without disturbing active extraction.
-            retrieval = (
-                "default_scope",
-                "same_user_sessions",
-                "shared_recall_restricted",
-                "shared_recall_mode",
-                "shared_recall_whitelist",
-                "shared_recall_blacklist",
-            )
+            retrieval = ("default_scope",)
             live = {
                 key: updated[key]
                 for key in (*retrieval, "activity_log", "commands_enabled")
@@ -264,16 +257,7 @@ class Memory:
                         "allow_groups",
                         "isolated_sessions",
                         "default_scope",
-                        "same_user_sessions",
-                        "shared_recall_restricted",
-                        "shared_recall_mode",
-                        "shared_recall_whitelist",
-                        "shared_recall_blacklist",
-                        "group_recall",
-                        "group_to_private",
                         "private_to_group",
-                        "cross_groups",
-                        "shared_bots",
                         "custom_rules",
                     )
                 ):
@@ -290,8 +274,6 @@ class Memory:
                         for key in (
                             "trusted_plugins",
                             "plugin_api_enabled",
-                            "role_life_enabled",
-                            "role_life_plugins",
                         )
                     ):
                         self.integration_generation += 1

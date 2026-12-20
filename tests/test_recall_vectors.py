@@ -82,7 +82,7 @@ def test_invalid_batches_never_produce_partial_or_nonfinite_index_entries(
 async def test_dense_group_search_and_cache_only_see_the_requested_authorized_group(db):
     pytest.importorskip("numpy")
     model = AxisModel()
-    cfg = {**DEFAULTS, "shared_recall_whitelist": [ME.user_id]}
+    cfg = DEFAULTS.copy()
     access = Access(ME, cfg)
     engine = RecallEngine(db, model, cfg)
     ids = {}
@@ -102,7 +102,11 @@ async def test_dense_group_search_and_cache_only_see_the_requested_authorized_gr
         assert [row["id"] for row in found["selected"]] == [ids[group]]
     calls = len(model.calls)
     denied = await engine.search(
-        OWN, "青竹", mode="dense", group_id="123456", speaker=True
+        Access(ME, {**DEFAULTS, "default_scope": "session"}),
+        "青竹",
+        mode="dense",
+        group_id="123456",
+        speaker=True,
     )
     assert not denied["selected"] and len(model.calls) == calls
 

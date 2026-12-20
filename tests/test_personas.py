@@ -38,7 +38,6 @@ def _instance(path, *names, sharing=False):
                 **DEFAULTS,
                 "mode": "keyword",
                 "use_llm": False,
-                "shared_recall_restricted": not sharing,
             }
         ),
         path,

@@ -93,16 +93,17 @@ async def test_authorized_sharing_does_not_share_private_evidence(db):
     guest = replace(ME, user_id="other", group_id="room")
     author = replace(ME, group_id="room")
     other_group = replace(ME, group_id="another")
-    sharing = {**DEFAULTS, "shared_recall_restricted": False}
+    sharing = {
+        **DEFAULTS,
+    }
 
     def exercise(c):
         own = save(c, scope="session")
         shared = save(c, author, "我们计划明天去露营", scope="group")
-        assert not visible(c, Access(guest, DEFAULTS))
+        assert visible(c, Access(guest, DEFAULTS)) == {shared}
         assert visible(c, Access(guest, sharing)) == {shared}
         assert not visible(c, Access(other_group, sharing))
-        assert visible(c, Access(ME, sharing)) == {own}
-        assert visible(c, Access(ME, {**sharing, "group_to_private": True})) == {
+        assert visible(c, Access(ME, sharing)) == {
             own,
             shared,
         }
@@ -295,7 +296,6 @@ async def test_dynamic_retrieval_modes_keep_one_store_and_respect_host_sessions(
                     {
                         **DEFAULTS,
                         "default_scope": scope,
-                        "shared_recall_restricted": False,
                         **kw,
                     },
                 ),
@@ -305,13 +305,12 @@ async def test_dynamic_retrieval_modes_keep_one_store_and_respect_host_sessions(
         assert get(replace(peer, source_session_id="separate"), "session") == set()
         assert get(replace(ME, conversation_id=""), "session") == {other}
         assert get(outsider, "session") == set()
-        assert get(outsider, "persona_user", cross_groups=False) == {ordinary}
+        assert get(outsider, "persona_user") == {ordinary, other}
         assert get(outsider, "persona_user", deny_users=[room.user_id]) == set()
-        assert get(outsider, "persona_user", deny_groups=["room"]) == set()
-        assert (
-            get(outsider, "persona_user", isolated_sessions=[room.source_session_id])
-            == set()
-        )
+        assert get(outsider, "persona_user", deny_groups=["room"]) == {other}
+        assert get(
+            outsider, "persona_user", isolated_sessions=[room.source_session_id]
+        ) == {other}
         assert get(
             peer, "persona_user", isolated_sessions=[room.source_session_id]
         ) == {ordinary, fixed}
@@ -320,55 +319,51 @@ async def test_dynamic_retrieval_modes_keep_one_store_and_respect_host_sessions(
         assert get(outsider, "user") == set()
         for field in ("bot_id", "adapter_id", "platform_id"):
             assert not get(replace(room, **{field: "other"}), "persona_user")
-        assert get(outsider, "persona_user") == {ordinary}
+        assert get(outsider, "persona_user") == {ordinary, other}
         assert c.execute("SELECT count(*) FROM memories").fetchone()[0] == 3
 
     await db.write(exercise)
 
 
-async def test_requester_lists_narrow_every_grant_and_do_not_change_ownership(db):
+async def test_scope_modes_own_cross_group_and_public_group_memory(db):
     room = replace(ME, group_id="r", source_session_id="a:GroupMessage:r")
     guest = replace(room, user_id="guest")
-    other = replace(room, group_id="s", source_session_id="a:GroupMessage:s")
-    allow = {**DEFAULTS, "shared_recall_whitelist": ["guest"]}
-    deny = {
-        **allow,
-        "shared_recall_mode": "blacklist",
-        "shared_recall_blacklist": ["guest"],
-    }
+    elsewhere = replace(guest, group_id="s", source_session_id="a:GroupMessage:s")
 
     def exercise(c):
         own = save(c, guest, key="one", scope="default")
         same = save(c, room, key="two", scope="default")
-        cross = save(c, other, key="three", scope="default")
+        cross = save(c, elsewhere, key="three", scope="default")
         private = save(c, ME, key="four", scope="default")
-        all_ids = {own, same, cross}
-        assert private not in visible(c, Access(guest, allow))
-        assert visible(c, Access(guest, DEFAULTS)) == {own}
-        assert visible(c, Access(replace(guest, conversation_id="new"), DEFAULTS)) == {
-            own
+        shared = save(c, room, key="public", scope="group")
+        fixed = save(c, ME, key="fixed", scope="user")
+        all_ids = {own, same, cross, private, shared}
+        assert visible(c, Access(guest, DEFAULTS)) == all_ids
+        assert visible(c, Access(guest, {**DEFAULTS, "default_scope": "user"})) == {
+            own,
+            cross,
+            shared,
         }
-        assert visible(c, Access(room, allow)) == {same}
-        assert visible(c, Access(guest, allow)) == all_ids
-        assert visible(c, Access(guest, deny)) == {own}
-        assert visible(c, Access(room, deny)) == all_ids
-        assert (
-            visible(c, Access(guest, {**deny, "shared_recall_restricted": False}))
-            == all_ids
-        )
-        assert (
-            visible(c, Access(guest, {**deny, "shared_recall_blacklist": []}))
-            == all_ids
-        )
-        assert visible(c, Access(guest, {**allow, "deny_users": [ME.user_id]})) == {own}
-        assert visible(c, Access(guest, {**allow, "default_scope": "session"})) == {
+        assert visible(c, Access(guest, {**DEFAULTS, "default_scope": "session"})) == {
             own,
             same,
+            shared,
+        }
+        assert visible(c, Access(guest, {**DEFAULTS, "deny_users": [ME.user_id]})) == {
+            own,
+            cross,
         }
         assert visible(
-            c, Access(guest, {**allow, "isolated_sessions": [other.source_session_id]})
+            c,
+            Access(
+                guest, {**DEFAULTS, "isolated_sessions": [elsewhere.source_session_id]}
+            ),
         ) == all_ids - {cross}
-        assert Access(guest, allow).key != Access(guest, deny).key
+        assert fixed not in visible(c, Access(guest, DEFAULTS))
+        assert (
+            Access(guest, DEFAULTS).key
+            != Access(guest, {**DEFAULTS, "default_scope": "user"}).key
+        )
 
     await db.write(exercise)
 
@@ -384,16 +379,8 @@ async def test_plugin_target_is_a_filter_and_never_an_impersonated_account(db):
         save(c, replace(sender, user_id="else"), scope="default", key="else")
         save(c, ME, scope="default", key="private")
         save(c, replace(sender, persona_id="sun"), scope="bot", key="foreign")
-        for policy in (
-            DEFAULTS,
-            {
-                **DEFAULTS,
-                "shared_recall_mode": "blacklist",
-                "shared_recall_blacklist": [guest.user_id],
-            },
-        ):
-            assert not visible(c, Access(guest, policy))
-            assert visible(c, Access(guest, policy, target=ids)) == {same}
+        assert same in visible(c, Access(guest, DEFAULTS))
+        assert visible(c, Access(guest, DEFAULTS, target=ids)) == {same}
         for change in (
             {"default_scope": "user"},
             {"default_scope": "session"},

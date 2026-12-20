@@ -74,7 +74,7 @@ async def test_raw_wording_follows_exact_grants_after_rescope_and_erasure(
 ):
     owner = replace(ME, group_id=group)
     user = replace(owner, user_id="guest")
-    guest = Access(user, {**DEFAULTS, "shared_recall_whitelist": [user.user_id]})
+    guest = Access(user, DEFAULTS.copy())
     across = Access(
         replace(owner, group_id="", conversation_id="window2", source_session_id="new"),
         DEFAULTS,
@@ -359,6 +359,7 @@ async def test_custom_review_and_context_keep_prompts_separate_and_budgeted(db):
     assert "优先核对地点 {question}" in prompt and "只使用候选" in prompt
     assert "自然引用" not in prompt and "优先核对" not in result["text"]
     assert "自然引用 &lt;材料&gt;" in result["text"]
+    assert "结合当前请求和人设自主决定是否引用及披露方式" in result["text"]
     assert result["tokens"] <= result["budget"] and len(result["selected"]) == 1
     settings["prompt_inject"] = "很长的提示" * 40
     limited = await engine.search(
@@ -720,7 +721,7 @@ async def test_other_sessions_is_an_additional_filter_on_authenticated_private_g
         return local, earlier, earlier2
 
     local, earlier, earlier2 = await db.write(populate)
-    opts = {**DEFAULTS, "group_to_private": True, "mode": "keyword"}
+    opts = {**DEFAULTS, "mode": "keyword"}
     engine = RecallEngine(db, Review(), opts)
 
     async def ids(who=ME, policy=opts, other=True, excluded=()):
@@ -781,7 +782,7 @@ async def test_group_recap_binds_source_speaker_and_follow_up_without_topic_word
     lake = replace(
         me, group_id="234567", source_session_id="device:GroupMessage:234567"
     )
-    cfg = {**DEFAULTS, "shared_recall_whitelist": [me.user_id]}
+    cfg = DEFAULTS.copy()
     names = {park.group_id: "公园摄影丨周末活动", lake.group_id: "湖畔小屋☁️"}
     engine = RecallEngine(db, Review(), cfg, groups=lambda _: names)
     access = Access(me, cfg)
@@ -811,7 +812,9 @@ async def test_group_recap_binds_source_speaker_and_follow_up_without_topic_word
     assert not await ids("那昨天呢", recent=["今天我在公园摄影群提过工单 5081 吗"])
     assert not await ids("那昨天呢", recent=[dated], group_id=lake.group_id)
     assert not await ids("那昨天呢", recent=[dated], start=NOW - 60)
-    assert not await ids("那昨天呢", Access(me, DEFAULTS), recent=[dated])
+    assert not await ids(
+        "那昨天呢", Access(me, {**DEFAULTS, "default_scope": "session"}), recent=[dated]
+    )
     assert await ids("从前天到昨天我在公园摄影群里说了什么") == [first]
     assert await ids("最近三天我在公园摄影群里说了什么") == [first]
     assert not await ids("最近一天我在公园摄影群里说了什么")
@@ -825,7 +828,7 @@ async def test_group_recap_binds_source_speaker_and_follow_up_without_topic_word
     assert not await ids("我在公园摄影群里提过插件吗")
     assert not await ids(question, excluded=(first,))
     assert not await ids(question, start=NOW - 60)
-    assert not await ids(question, Access(me, DEFAULTS))
+    assert not await ids(question, Access(me, {**DEFAULTS, "default_scope": "session"}))
     assert not await ids(question, Access(me, {**cfg, "deny_groups": [park.group_id]}))
     assert not await ids(question, Access(me, {**cfg, "default_scope": "session"}))
     assert not await ids(
@@ -836,7 +839,12 @@ async def test_group_recap_binds_source_speaker_and_follow_up_without_topic_word
     assert not await ids("湖畔小屋群呢？", recent=["我在公园摄影群提过工单 5080 吗"])
     assert await ids("", question="我说了什么", group_id=lake.group_id) == [second]
     assert await ids("", speaker=True, group_id=lake.group_id) == [second]
-    assert not await ids("", Access(me, DEFAULTS), speaker=True, group_id=lake.group_id)
+    assert not await ids(
+        "",
+        Access(me, {**DEFAULTS, "default_scope": "session"}),
+        speaker=True,
+        group_id=lake.group_id,
+    )
     names["345678"] = "公园摄影丨棚拍"
     assert not await ids(question)
     assert not await ids("那昨天呢？", recent=[dated])

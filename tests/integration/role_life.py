@@ -15,7 +15,7 @@ async def check_role_life(instance, caller, peer_name, incoming, set_policy, pos
     peer = mem.context.get_registered_star(peer_name)
     assert (
         instance.capabilities(caller=caller)["features"]["role_life_memory"]["enabled"]
-        is False
+        is True
     )
     event = incoming("你完成过什么作品")
     who = await resolve(mem, event)
@@ -51,8 +51,9 @@ async def check_role_life(instance, caller, peer_name, incoming, set_policy, pos
             return
         raise AssertionError("Unapproved role write")
 
+    await set_policy(trusted_plugins=["other-plugin"])
     await deny(write)
-    await set_policy(role_life_enabled=True, role_life_plugins=[peer_name])
+    await set_policy(trusted_plugins=[])
     caps = instance.capabilities(caller=caller)
     assert (
         caps["contract_version"] == 1
@@ -141,11 +142,7 @@ async def check_role_life(instance, caller, peer_name, incoming, set_policy, pos
     )["receipt"] == receipt
     await set_policy(plugin_api_enabled=False)
     await deny(write)
-    await set_policy(
-        plugin_api_enabled=True,
-        role_life_enabled=False,
-        role_life_plugins=["astrbot_plugin_yunqi"],
-    )
+    await set_policy(plugin_api_enabled=True, trusted_plugins=[])
 
     # Create a separate verified identity and source UMO within the isolated fixture.
     old_event = incoming("以前的会话", session="fixture-past")
@@ -207,8 +204,9 @@ async def check_role_life(instance, caller, peer_name, incoming, set_policy, pos
         same_user_sessions=True,
         filters={"ids": [mid, group_mid]},
     )
-    [entry] = gp["items"]
-    assert entry["id"] == group_mid and entry["disclosure"] == {
+    assert {item["id"] for item in gp["items"]} == {mid, group_mid}
+    entry = next(item for item in gp["items"] if item["id"] == group_mid)
+    assert entry["disclosure"] == {
         "group_id": "A",
         "allowed": True,
     }
@@ -216,13 +214,13 @@ async def check_role_life(instance, caller, peer_name, incoming, set_policy, pos
         group_event, caller=caller, refs=[entry["ref"]], purpose="recall"
     )
     assert again["items"][0]["disclosure"] == entry["disclosure"]
-    await set_policy(same_user_sessions=False)
+    await set_policy(default_scope="session")
     event = incoming("查看我的拼图")
     assert not (
         await instance.resolve_refs(event, caller=caller, refs=refs, purpose="recall")
     )["items"]
     assert not (await instance.query_memories(event, **opts))["items"]
-    await set_policy(same_user_sessions=True)
+    await set_policy(default_scope="persona_user")
     assert (await instance.query_memories(incoming("我的拼图"), **opts))["items"]
     print(
         "Role life API: authenticated revision receipts, independent recall, deletion, same-user sessions and group disclosure: OK"

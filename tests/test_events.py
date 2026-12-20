@@ -95,10 +95,10 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
         return json.dumps(
             {
                 "facts": [
-                    {"kind": "episode", "note": "上传日志发出来了", "evidence": [3]},
+                    {"kind": "episode", "note": "上传日志", "evidence": [3]},
                     {
                         "kind": "summary",
-                        "note": "@{u-1}在群里请@{u-2}排查相册故障，@{u-2}看过日志后给出了处理建议",
+                        "note": "@{u-1}在群里请@{u-2}排查相册故障并上传日志，@{u-2}看过日志后给出了处理建议",
                         "evidence": [4, 1, 3],
                     },
                     {
@@ -125,7 +125,7 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
         event, personal = c.execute("SELECT * FROM memories ORDER BY id").fetchall()
         assert (
             event["text"]
-            == "小蕾在群里请阿远排查相册故障，阿远看过日志后给出了处理建议"
+            == "小蕾在群里请阿远排查相册故障并上传日志，阿远看过日志后给出了处理建议"
         )
         assert event["event_at"] == AT + 3
         assert Identity.from_row(event) == ASK and Identity.from_row(personal) == OTHER
@@ -153,7 +153,7 @@ async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
         Access(HELP, own), "我帮谁排查过相册故障？", now=AT + 6, explicit=True
     )
     assert "小蕾" in result["text"]
-    sharing = {**CFG, "shared_recall_whitelist": [HELP.user_id]}
+    sharing = CFG.copy()
     visitor = replace(HELP, group_id="", source_session_id="adapter:FriendMessage:u-2")
     scoped = await engine.search(
         Access(visitor, sharing),
@@ -305,7 +305,7 @@ async def test_scene_can_paraphrase_short_turns_without_copying_any_bigram():
     assert item.window_ids == (1, 2) and not item.evidence_ids
 
 
-async def test_grounded_paraphrases_survive_equivalent_formats_without_new_numbers():
+async def test_paraphrases_survive_calendar_and_number_format_variations():
     at = datetime.fromisoformat("2026-12-18T18:00:00+08:00").timestamp()
     rows = [
         Message(
@@ -352,8 +352,10 @@ async def test_grounded_paraphrases_survive_equivalent_formats_without_new_numbe
             "2.4.1" if reason == "number" else "明天20:30", fabricated
         )
         stats = ExtractionStats()
-        assert await extract(rows, CFG, model, stats=stats) == [frozen]
-        assert stats.reasons == {reason: 1}
+        changed, other = await extract(rows, CFG, model, stats=stats)
+        assert changed.evidence_ids == (31, 32) and other == frozen
+        assert not stats.reasons and stats.attempts == 1
+        assert changed.target_time is None
         event["scene"] = original
 
 
@@ -401,7 +403,7 @@ async def test_calendar_aliases_use_the_whole_expression_and_keep_the_original_a
     )
 
 
-async def test_time_substrings_do_not_change_a_day_clock_recurrence_or_duration():
+async def test_time_phrasing_never_blocks_a_window_or_creates_a_deadline():
     at = datetime.fromisoformat("2026-12-18T18:00:00+08:00").timestamp()
     cases = [
         ("大后天", "后天"),
@@ -430,9 +432,13 @@ async def test_time_substrings_do_not_change_a_day_clock_recurrence_or_duration(
         )
 
     stats = ExtractionStats()
-    drafts = await extract(rows, CFG, model, stats=stats)
-    assert stats.reasons == {"time": len(cases) - 1}
-    [draft] = drafts
+    drafts = await extract(
+        rows, {**CFG, "extract_limit": len(cases)}, model, stats=stats
+    )
+    assert not stats.reasons and len(drafts) == len(cases)
+    assert [d.evidence_ids for d in drafts] == [(i,) for i in range(1, len(cases) + 1)]
+    assert all(d.target_time is None for d in drafts)
+    draft = drafts[-1]
     assert draft.evidence_ids == (len(cases),) and "2026-12-21" in draft.text
     assert (
         draft.event_at
@@ -463,14 +469,15 @@ async def test_event_time_hint_does_not_override_a_verified_window_or_create_a_d
         )
 
     stats = ExtractionStats()
-    rehearsal, costume = await extract(rows, CFG, model, stats=stats)
+    rehearsal, costume, window = await extract(rows, CFG, model, stats=stats)
     assert (
         rehearsal.event_at
         == datetime.fromisoformat("2026-12-19T20:00:00+08:00").timestamp()
     )
     assert costume.event_at == at + 2
     assert not rehearsal.target_time and not costume.target_time
-    assert stats.reasons == {"time": 1}
+    assert window.window_ids == (1, 2) and window.target_time is None
+    assert not stats.reasons
 
 
 async def test_optional_model_tags_cannot_discard_grounded_plans_or_claim_personal_slots():
@@ -526,7 +533,9 @@ async def test_optional_model_tags_cannot_discard_grounded_plans_or_claim_person
     )
     plan.update(plan_status="completed", note="@{u-1}已完成周二带猫复查")
     remaining = await extract(rows, CFG, model)
-    assert all(1 not in d.evidence_ids for d in remaining)
+    assert any(
+        d.evidence_ids == (1,) and d.plan_status == "completed" for d in remaining
+    )
 
 
 async def test_mixed_speaker_labels_can_retain_events_without_creating_personal_fields():
@@ -575,7 +584,7 @@ async def test_mixed_speaker_labels_can_retain_events_without_creating_personal_
         for d in drafts
     )
     assert "小禾" in drafts[1].text and "小齐" in drafts[2].text
-    facts[0]["note"] = "@{u-2}在成都做插画"
+    facts[0]["note"] = "@{u-9}在成都做插画"
     facts[1]["target"] = "@{u-9}"
     facts[2]["note"] = "@{u-1}下周带猫复查"
     with pytest.raises(ReviewUnavailable):
@@ -596,7 +605,7 @@ async def test_review_counts_candidates_not_messages_and_reports_only_categories
         return json.dumps(
             {
                 "events": [
-                    {"scene": "@{u-1}准备了923顶帐篷", "evidence": [1, 2, 3]},
+                    {"scene": "@{unknown-user}准备好了露营装备", "evidence": [1, 2, 3]},
                     {"scene": "@{u-1}周日去爬山", "evidence": [4]},
                     {"scene": "@{u-1}周日去爬山", "evidence": [4]},
                 ]
@@ -613,7 +622,7 @@ async def test_review_counts_candidates_not_messages_and_reports_only_categories
         == 1
     )
     report = next(row for row in await db.read(jobs) if row["id"] == job["id"])
-    assert report["invalid"] == 1 and report["review_counts"] == {"number": 1}
+    assert report["invalid"] == 1 and report["review_counts"] == {"identity": 1}
     assert report["covered"] == 1
     assert report["processed"] == 4 and report["added"] == 1
     await db.write(
@@ -626,7 +635,7 @@ async def test_review_counts_candidates_not_messages_and_reports_only_categories
     )
 
 
-async def test_dubious_scene_is_filtered_locally_without_retrying_the_window(db):
+async def test_model_generated_scenes_are_committed_without_local_content_review(db):
     def claim(c):
         for i, (speaker, body) in enumerate(
             (
@@ -645,25 +654,14 @@ async def test_dubious_scene_is_filtered_locally_without_retrying_the_window(db)
     async def model(_):
         return json.dumps({"events": scenes})
 
-    suspicious = [
-        {"scene": "@{u-2}帮@{u-1}修好了打印机", "evidence": [1, 2]},
-        {"scene": "@{u-1}和@{u-2}一起去海边潜水", "evidence": [1, 2]},
-    ]
-    for dubious in suspicious:
-        scenes[:] = [dubious]
-        stats = ExtractionStats()
-        assert await extract(job["messages"], CFG, model, stats=stats) == []
-        assert stats.attempts == stats.omitted_parts == 1 and stats.model_status == "ok"
-        assert not stats.model_filtered
-
     scenes[:] = [
-        *suspicious,
         {"scene": "@{u-1}协助@{u-2}排除了设备故障", "evidence": [1, 2]},
         {"scene": "@{u-3}开始学摄影", "evidence": [3]},
     ]
     stats = ExtractionStats()
     drafts = await extract(job["messages"], CFG, model, stats=stats)
-    assert stats.attempts == 1 and stats.omitted_parts == 2
+    assert stats.attempts == 1 and stats.omitted_parts == 0
+    assert not stats.reasons and stats.model_status == "ok"
     assert len(drafts) == 2 and "协助" in drafts[0].text and "摄影" in drafts[1].text
     assert (
         await db.write(
@@ -676,15 +674,13 @@ async def test_dubious_scene_is_filtered_locally_without_retrying_the_window(db)
         Message(12, "我还没完成报告", AT + 1, identity=HELP),
     ]
     scenes[:] = [
-        {"scene": "@{u-1}昨天去苏州出差", "evidence": [1]},
-        {"scene": "@{u-1}昨天没有去南京出差", "evidence": [1]},
-        {"scene": "@{u-2}已完成报告", "evidence": [2]},
-        {"scene": "@{u-1}昨天并未前往苏州", "evidence": [1]},
+        {"scene": "@{u-1}昨日取消公务行程", "evidence": [1]},
+        {"scene": "@{u-2}报告仍在准备阶段", "evidence": [2]},
     ]
     stats = ExtractionStats()
-    [kept] = await extract(rows, CFG, model, stats=stats)
-    assert "并未前往苏州" in kept.text and kept.evidence_ids == (11,)
-    assert stats.reasons == {"state": 2, "content": 1}
+    kept = await extract(rows, CFG, model, stats=stats)
+    assert [d.evidence_ids for d in kept] == [(11,), (12,)]
+    assert not stats.reasons
 
 
 async def test_malformed_optional_facts_cannot_discard_an_independent_scene():
@@ -722,24 +718,24 @@ async def test_malformed_optional_facts_cannot_discard_an_independent_scene():
     async def model(_):
         return json.dumps(response)
 
-    [event] = await extract(rows, CFG, model)
+    event, ordinary = await extract(rows, CFG, model)
     assert event.text == "小禾遇到程序无响应，小宇建议重新启动"
     assert event.evidence_ids == (1, 2)
+    assert ordinary.evidence_ids == (3,) and ordinary.confidence == 0.65
     original = response
     response = {
         "事件": [{**scene, "speaker_id": ASK.user_id}],
         "事实": [{"note": "约球", "confidence": 10**400, "evidence": [3]}],
     }
-    assert await extract(rows, CFG, model) == [event]
+    scene_again, fact_again = await extract(rows, CFG, model)
+    assert scene_again == event and fact_again.text == ordinary.text
     response = original
     response["events"] = []
-    with pytest.raises(ReviewUnavailable) as error:
-        await extract(rows, CFG, model)
-    assert error.value.detail and "约球" not in str(error.value)
+    only_fact = await extract(rows, CFG, model)
+    assert len(only_fact) == 1 and only_fact[0].evidence_ids == (3,)
     response["events"] = [scene]
-    response["skip"] = [1]
-    with pytest.raises(ReviewUnavailable):
-        await extract(rows, CFG, model)
+    response["skip"] = [1, 999]
+    assert await extract(rows, CFG, model) == only_fact
 
 
 async def test_private_reply_preserves_the_actual_sender_and_does_not_expose_profile():
@@ -879,8 +875,8 @@ async def test_short_summary_is_searchable_by_verified_topic_and_each_speakers_d
         "BlenderPlus 怎么了",
     ):
         assert not (await lookup(question))["selected"]
-    assert not (await lookup("Blender 怎么了", OTHER))["selected"]
-    assert not (
+    assert (await lookup("Blender 怎么了", OTHER))["selected"]
+    assert (
         await lookup(
             "Blender 怎么了",
             replace(
@@ -895,7 +891,7 @@ async def test_short_summary_is_searchable_by_verified_topic_and_each_speakers_d
     assert not (await lookup("上次 BLENDER 怎么了"))["selected"]
 
 
-async def test_standalone_event_survives_overlapping_plan_without_double_counting():
+async def test_standalone_event_and_plan_can_share_the_same_message():
     message = Message(
         3,
         "周日去公园野餐的时间改到下午三点吧，上午场地要维护",
@@ -921,11 +917,14 @@ async def test_standalone_event_survives_overlapping_plan_without_double_countin
         )
 
     note = "周日公园野餐改到下午四点，上午场地维护"
-    [result] = await extract([message], CFG, reply)
-    assert result.text == scene.replace("@{u-3}", "小夏") and result.kind == "episode"
+    results = await extract([message], CFG, reply)
+    assert {result.kind for result in results} == {"plan", "episode"}
+    plan = next(result for result in results if result.kind == "plan")
+    assert plan.target_time is None
     note = "周日公园野餐改到下午三点，上午场地维护，尚待确认"
-    [result] = await extract([message], CFG, reply)
-    assert result.kind == "plan" and result.evidence_ids == (3,)
+    results = await extract([message], CFG, reply)
+    assert {result.kind for result in results} == {"plan", "episode"}
+    assert all(result.evidence_ids == (3,) for result in results)
 
 
 async def test_one_deadline_change_keeps_the_plan_and_only_anchors_reliable_days():
@@ -1085,10 +1084,8 @@ async def test_a_pending_scene_is_searchable_but_not_a_completed_task(db):
     async def model(_):
         return json.dumps({"events": [candidate]})
 
-    with pytest.raises(ReviewUnavailable):
-        await extract(job["messages"], CFG, model)
     candidate.update(
-        scene="@{u-1}计划明天写完报告，目前还没写完", plan_status="pending"
+        scene="@{u-1}计划明日写完报告，尚未确认完成", plan_status="pending"
     )
     [draft] = await extract(job["messages"], CFG, model)
     assert draft.subject_name == "云" and draft.text.endswith("尚未确认完成")
@@ -1294,7 +1291,7 @@ async def test_reported_subject_is_a_label_never_an_account_or_preference(db):
     visitor = replace(
         OTHER, group_id="other", source_session_id="adapter:GroupMessage:other"
     )
-    shared = {**CFG, "shared_recall_whitelist": [visitor.user_id]}
+    shared = CFG.copy()
     for question in (
         "能告诉我小周吃辣吗",
         "我想知道小周有什么忌口",
@@ -1313,23 +1310,23 @@ async def test_reported_subject_is_a_label_never_an_account_or_preference(db):
             Access(visitor, shared), question, now=AT + 4, explicit=True
         )
         assert not answer["text"]
-    assert not (
-        await engine.search(
-            Access(visitor, CFG), "小周吃辣吗", now=AT + 4, explicit=True
-        )
-    )["text"]
+    assert (
+        "小周"
+        in (
+            await engine.search(
+                Access(visitor, CFG), "小周吃辣吗", now=AT + 4, explicit=True
+            )
+        )["text"]
+    )
     own_policy = {**CFG, "default_scope": "user"}
     outsider = await engine.search(
         Access(OTHER, own_policy), "小周有什么忌口", now=AT + 4, explicit=True
     )
     assert "小周" not in outsider["text"]
     item["target"] = "其他人"
-    with pytest.raises(ReviewUnavailable):
-        await extract(job["messages"], CFG, model)
-    item.pop("target")
-    item.pop("about")
-    with pytest.raises(ReviewUnavailable):
-        await extract(job["messages"], CFG, model)
+    [unmatched] = await extract(job["messages"], CFG, model)
+    assert unmatched.subject == "reported" and not unmatched.subject_name
+    assert unmatched.evidence_ids == draft.evidence_ids
 
 
 async def test_event_optional_hint_and_repeated_evidence_do_not_fail_the_window():
@@ -1359,3 +1356,119 @@ async def test_event_optional_hint_and_repeated_evidence_do_not_fail_the_window(
     drafts = await extract(rows, CFG, model, stats=stats)
     assert drafts and not stats.reasons
     assert any("2026-12-17" in d.text for d in drafts)
+
+
+async def test_independent_events_share_message_ids_and_unrelated_time_is_not_added():
+    at = datetime(2026, 12, 20, 16, tzinfo=ZoneInfo("Asia/Shanghai")).timestamp()
+    one = Message(
+        1, "我今天完成了模型绘图。平时喜欢种花", at, identity=ASK, zone="Asia/Shanghai"
+    )
+    two = Message(
+        2,
+        "摄影展报名成功，报告的图表也改完了",
+        at + 2,
+        identity=ASK,
+        zone="Asia/Shanghai",
+    )
+    output = {
+        "facts": [
+            {"evidence": 1, "kind": "episode", "note": "完成模型绘图"},
+            {"evidence": 1, "kind": "fact", "note": "平日爱好园艺"},
+        ],
+    }
+
+    async def model(_):
+        return json.dumps(output, ensure_ascii=False)
+
+    stats = ExtractionStats()
+    drafts = await extract([one], CFG, model, stats=stats)
+    assert len(drafts) == 2 and not stats.reasons
+    assert all(d.evidence_ids == (1,) for d in drafts)
+    assert "2026" not in drafts[1].text
+    output = {
+        "events": [{"evidence": [1], "scene": "@{u-1}完成模型绘图"}],
+        "facts": [
+            {
+                "evidence": [1],
+                "kind": "preference",
+                "note": "喜欢种花",
+                "attribute": "preference.like",
+                "value": "种花",
+            },
+        ],
+    }
+    mixed = await extract([one], CFG, model)
+    assert {d.kind for d in mixed} == {"preference", "episode"}
+    output = {
+        "events": [
+            {"evidence": [1, 2], "scene": "@{u-1}报名摄影展"},
+            {"evidence": [1, 2], "scene": "@{u-1}完成模型绘图和图表调整"},
+            {"evidence": [1, 2], "scene": "@{u-1}报名摄影展"},
+        ]
+    }
+    stats = ExtractionStats()
+    events = await extract([one, two], CFG, model, stats=stats)
+    assert len(events) == 2 and stats.covered == 1 and not stats.reasons
+    assert all(d.evidence_ids == (1, 2) for d in events)
+
+
+async def test_distinct_overlapping_events_commit_once_with_shared_sources(db):
+    config = {**CFG, "batch_messages": 2}
+
+    def collect(c):
+        assert queue.capture(
+            c, ASK, "first", "我报名了摄影展，还在准备报告", AT, config
+        )
+        assert queue.capture(
+            c,
+            HELP,
+            "second",
+            "我周末去帮你布置展位，报告的图表也改好了",
+            AT + 1,
+            config,
+        )
+        return queue.claim(c, extraction=True, now=AT + 2, config=config)
+
+    job = await db.write(collect)
+
+    async def model(_):
+        return json.dumps(
+            {
+                "events": [
+                    {
+                        "evidence": [1, 2],
+                        "scene": "@{u-1}报名摄影展，@{u-2}答应布置展位",
+                    },
+                    {"evidence": [1, 2], "scene": "@{u-1}准备报告，@{u-2}完成图表调整"},
+                ]
+            }
+        )
+
+    stats = ExtractionStats()
+    drafts = await extract(job["messages"], config, model, stats=stats)
+    assert len(drafts) == 2 and not stats.reasons
+    assert (
+        await db.write(
+            lambda c: queue.commit_batch(
+                c, job, drafts, config, stats=stats, now=AT + 3
+            )
+        )
+        == 2
+    )
+    assert (
+        await db.write(lambda c: queue.commit_batch(c, job, drafts, config, now=AT + 4))
+        == 0
+    )
+    assert (
+        await db.read(
+            lambda c: c.execute("SELECT count(*) FROM memories").fetchone()[0]
+        )
+        == 2
+    )
+    assert await db.read(
+        lambda c: tuple(
+            c.execute(
+                "SELECT count(*),count(DISTINCT evidence_id) FROM memory_evidence"
+            ).fetchone()
+        )
+    ) == (4, 2)

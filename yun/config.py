@@ -215,14 +215,13 @@ def validate(values: Mapping[str, Any], *, native: bool = False) -> dict[str, An
                         not isinstance(v, str)
                         or not v.strip()
                         or "\0" in v
-                        or len(v)
-                        > (4096 if key in ("custom_rules", "shared_bots") else 256)
+                        or len(v) > (4096 if key == "custom_rules" else 256)
                         for v in value
                     )
                 ):
                     raise ValueError(error)
                 value = list(dict.fromkeys(x.strip() for x in value))
-                if key in {"trusted_plugins", "role_life_plugins"} and any(
+                if key == "trusted_plugins" and any(
                     not re.fullmatch(r"[\w.-]{1,128}", item) for item in value
                 ):
                     raise ValueError("请填写精确的插件注册名，不支持通配符")
@@ -233,16 +232,13 @@ def validate(values: Mapping[str, Any], *, native: bool = False) -> dict[str, An
                     for item in value
                 ):
                     raise ValueError("采集白名单需要完整的群聊或私聊 UMO")
-                if key in ("custom_rules", "shared_bots"):
+                if key == "custom_rules":
                     for item in value:
                         try:
                             rule = json.loads(item)
                         except (ValueError, RecursionError) as exc:
                             raise ValueError(error) from exc
-                        if key == "shared_bots":
-                            if not _identifiers(rule, 3):
-                                raise ValueError(error)
-                        elif (
+                        if (
                             not isinstance(rule, dict)
                             or set(rule) != {"from", "to"}
                             or not all(_identifiers(v, 6) for v in rule.values())

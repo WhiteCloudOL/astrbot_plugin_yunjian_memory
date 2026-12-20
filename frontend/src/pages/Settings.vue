@@ -85,13 +85,8 @@ const matching = computed(() => {
       )
       const basic = entries.filter((k) => {
         if (term) return true
-        if (k === 'shared_recall_mode') return draft.value.shared_recall_restricted
-        if (k === 'shared_recall_whitelist' || k === 'shared_recall_blacklist')
-          return (
-            (draft.value.shared_recall_restricted &&
-              k === 'shared_recall_' + draft.value.shared_recall_mode) ||
-            invalid(k, normalizedDraft.value[k], data.value)
-          )
+        if (k === 'trusted_plugins')
+          return draft.value.plugin_api_enabled || invalid(k, normalizedDraft.value[k], data.value)
         return !g.advanced.includes(k)
       })
       return { ...g, basic, advanced: term ? [] : g.advanced }
@@ -115,16 +110,9 @@ const needsEncoder = computed(
     ),
 )
 const sharing = computed(() => {
-  const open = '所有人都可在现有检索范围内跨用户、跨群查询'
-  if (!draft.value.shared_recall_restricted) return '查询限制已关闭，' + open
-  const allow = draft.value.shared_recall_mode === 'whitelist'
-  const users = normalizedDraft.value[allow ? 'shared_recall_whitelist' : 'shared_recall_blacklist']
-  const count = Array.isArray(users) ? users.length : 0
-  if (allow)
-    return count
-      ? `仅白名单中的 ${count} 位用户可在现有检索范围内共享查询`
-      : '共享查询白名单为空，所有人仅能回忆本人在本群或本人私聊中的记忆和参与的事件'
-  return count ? `黑名单中的 ${count} 位用户受到共享查询限制` : '共享查询黑名单为空，' + open
+  if (draft.value.default_scope === 'user') return '回忆同一用户跨会话、跨群的经历及本群公共记忆'
+  if (draft.value.default_scope === 'session') return '回忆当前来源会话及本群公共记忆'
+  return '同一人格可回忆不同用户、群聊和会话的记忆'
 })
 const emptyWhitelist = computed(
   () =>
@@ -137,48 +125,30 @@ const warnings = computed(() => {
     .filter((g) => g.keys.some((k) => k !== 'activity_log' && changedKeys.value.includes(k)))
     .map((g) => g.key)
   const messages = []
-  if (groups.includes('prompts'))
-    messages.push('提示词只对后续请求生效，不会重写已有记忆。在线模型会收到相应提示词，请勿填入密钥')
+  if (groups.includes('prompts')) messages.push('更新后的提示词将在后续模型请求中生效')
   if (groups.includes('capture') && draft.value.auto_capture) {
-    if (!draft.value.use_llm) messages.push('模型处理暂停，暂存消息仍占用队列，到期后清理')
-    else if (draft.value.instant_llm)
-      messages.push('即时 LLM 会逐条排队发送新消息，活跃群聊可能显著增加模型费用')
+    if (!draft.value.use_llm) messages.push('模型处理暂停，暂存消息按队列容量与保留期管理')
+    else if (draft.value.instant_llm) messages.push('即时 LLM 逐条整理消息，请求次数随消息量增长')
   }
   if (draft.value.auto_capture && draft.value.full_capture && groups.includes('capture'))
-    messages.push('未唤醒的群消息也可能被采集')
+    messages.push('全量记忆覆盖未唤醒的群消息')
   if (draft.value.auto_capture && emptyWhitelist.value)
-    messages.push('采集白名单已开启且为空，所有自动采集将停止')
+    messages.push('采集白名单已开启且为空，当前采集范围为空')
   if (changedKeys.value.includes('capture_whitelist_enabled') && !draft.value.capture_whitelist_enabled)
-    messages.push('采集白名单将停用，原有准入和拒绝规则继续生效')
-  if (changedKeys.value.includes('default_scope'))
-    messages.push('新旧普通记忆立即按新范围检索，不改写记忆或重建向量。固定范围和强制隔离仍然生效')
-  if (changedKeys.value.some((k) => k.startsWith('shared_recall_'))) messages.push(sharing.value)
+    messages.push('采集将采用常规会话范围')
+  if (changedKeys.value.includes('default_scope')) messages.push('新旧记忆立即按新检索范围查询')
   if (changedKeys.value.some((k) => ['trusted_plugins', 'plugin_api_enabled'].includes(k))) {
     const peers = normalizedDraft.value.trusted_plugins as string[]
     const access = peers.length ? `仅允许白名单中的 ${peers.length} 个插件` : '允许所有已启用插件'
     messages.push(
       draft.value.plugin_api_enabled
-        ? `${access}调用联动接口。按精确共享来源查询可跳过共享查询名单，仍受私聊披露限制。变更后需重新取得引用和跟进同意`
-        : '所有插件联动调用将停用，已有引用与跟进授权将失效',
+        ? `${access}调用联动接口及同步角色生活事实，更新后重新建立引用与跟进授权`
+        : '插件联动及角色事实召回将停用，引用与跟进授权同步结束',
     )
   }
-  if (changedKeys.value.includes('same_user_sessions'))
-    messages.push(
-      draft.value.same_user_sessions
-        ? '同一已验证用户可跨普通私聊会话检索本人记忆'
-        : '普通本人记忆回到当前来源会话',
-    )
-  if (changedKeys.value.some((k) => ['role_life_enabled', 'role_life_plugins'].includes(k)))
-    messages.push(
-      draft.value.role_life_enabled
-        ? '允许配置名单中的已启用插件同步角色生活事实'
-        : '暂停角色生活事实同步和召回',
-    )
   if (changedKeys.value.includes('commands_enabled'))
     messages.push(
-      draft.value.commands_enabled
-        ? '仅 AstrBot 管理员可以使用云笺聊天命令'
-        : '所有云笺聊天命令将静默关闭，仍可在管理页重新开启',
+      draft.value.commands_enabled ? 'AstrBot 管理员可使用云笺聊天命令' : '所有云笺聊天命令将静默关闭',
     )
   if (
     groups.includes('tools') ||
@@ -186,18 +156,15 @@ const warnings = computed(() => {
       (g) =>
         g.key === 'privacy' &&
         g.keys.some(
-          (k) =>
-            !k.startsWith('shared_recall_') &&
-            !['default_scope', 'commands_enabled'].includes(k) &&
-            changedKeys.value.includes(k),
+          (k) => !['default_scope', 'commands_enabled'].includes(k) && changedKeys.value.includes(k),
         ),
     )
   )
-    messages.push('访问范围或工具权限将变化，请核对允许的身份与授权对象')
+    messages.push('访问范围或工具权限将变化')
   if (groups.includes('retention') || groups.includes('forgetting'))
-    messages.push('缩短保留期可能在下一轮维护时清理暂存消息、来源标识、摘要或备份')
+    messages.push('下一轮维护按新保留期限清理暂存消息、来源标识、摘要和备份')
   if (groups.some((g) => ['models', 'retrieval', 'limits'].includes(g)))
-    messages.push('调整模型和检索参数可能增加模型调用费用或触发索引重建')
+    messages.push('模型和检索参数将影响请求量与索引更新')
   return messages
 })
 const currentPreset = computed(() =>
@@ -435,9 +402,9 @@ async function toggle(value: boolean) {
       >
         <TriangleAlert />
         <div>
-          <p v-if="!draft.auto_capture">自动采集已关闭，手动记住与召回仍可用</p>
-          <p v-if="emptyWhitelist">采集白名单已开启且为空，不会自动采集任何会话</p>
-          <p v-if="draft.full_capture">全量记忆开启时，未唤醒的群消息也可能被采集</p>
+          <p v-if="!draft.auto_capture">自动采集已关闭，手动记住和召回照常运行</p>
+          <p v-if="emptyWhitelist">采集白名单已开启且为空，当前采集范围为空</p>
+          <p v-if="draft.full_capture">全量记忆开启时，未唤醒的群消息也参与采集</p>
         </div>
         <button v-if="dirty" type="button" class="link" @click="review">
           预览 {{ changedKeys.length }} 项修改
@@ -480,22 +447,20 @@ async function toggle(value: boolean) {
           <section v-for="g in matching" :key="g.key" class="panel config">
             <header class="panel-head">
               <h2><component :is="icons[g.key] || Settings2" />{{ g.title }}</h2>
-              <small v-if="g.key === 'models'" class="muted"
-                >自动入库需要可用的对话模型，可复用 AstrBot 已配置的服务。无需安装本地推理引擎</small
-              >
+              <small v-if="g.key === 'models'" class="muted">自动入库使用 AstrBot 已配置的对话模型</small>
             </header>
             <p class="hint" v-if="g.key === 'privacy'">{{ sharing }}</p>
             <p class="hint" v-if="g.key === 'capture'">
-              全量记忆决定采集范围，白名单按会话筛选。自动入库由 LLM 判断，手动记住直接保存
+              全量记忆控制采集范围，白名单选择来源会话，LLM 整理窗口记忆
             </p>
             <p class="notice warning" v-if="g.key === 'capture' && draft.auto_capture && !draft.use_llm">
-              <TriangleAlert />自动模型处理已暂停，队列满后将拒收新消息，过期消息会被清理
+              <TriangleAlert />自动模型处理已暂停，消息按队列容量和保留期限暂存
             </p>
             <p
               class="notice warning"
               v-else-if="g.key === 'capture' && draft.auto_capture && draft.instant_llm"
             >
-              <TriangleAlert />即时 LLM 会逐条排队。活跃群聊建议关闭此项，以合并请求并保留上下文
+              <TriangleAlert />即时 LLM 逐条整理消息；窗口 LLM 合并请求并保留上下文
             </p>
             <p class="hint" v-else-if="g.key === 'capture' && draft.auto_capture">
               窗口 LLM · 每批最多 {{ draft.batch_messages }} 条，达到 {{ draft.batch_chars }} 字或空闲
@@ -511,10 +476,10 @@ async function toggle(value: boolean) {
               模型总并发大于 1 时为聊天保留一个名额
             </p>
             <p class="hint" v-if="g.key === 'prompts'">
-              可调整取舍和表达方式。同一话题可以合并为一条或几条记忆。会话、用户和群聊由插件根据消息来源确定。预览使用虚构示例，不发起模型请求
+              自定义记忆提取、摘要与引用方式。使用示例消息预览实际提示词
             </p>
             <p class="notice warning" v-if="g.key === 'prompts' && (!draft.use_llm || !draft.auto_capture)">
-              <TriangleAlert />当前不会调用提取模型，提取和摘要提示词可先保存备用
+              <TriangleAlert />自动提取已暂停，提示词保存后将在恢复提取时使用
             </p>
             <div>
               <SettingField

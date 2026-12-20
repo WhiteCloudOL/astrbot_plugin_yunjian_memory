@@ -203,9 +203,9 @@ class Scheduler:
                     prefix, sep, rows = prompt.rpartition("\n")
                     if job["error"] == "ReviewEvidence":
                         hint = (
-                            "上次提炼的内容无法从原话核实。本次优先整理少量明确事件；使用实际发言者 ID，"
-                            "仅选择支持事件的编号，无法确定编号可留空。去掉不确定的姓名、"
-                            "数量、时间和完成状态，保留已确认的人物、行动和结果。"
+                            "上次候选的身份、来源或格式无法确认。本次通读窗口，使用真实发言者 ID，"
+                            "消息编号无法确定时可留空，按事件提炼，"
+                            "保留关键人物、时间、行动和结果。"
                             '例如 {"events":[{"scene":"@{实际ID}完成了手工作品","evidence":[1]}],"facts":[]}。'
                             "不要使用示例中的占位符。"
                         )
@@ -223,7 +223,7 @@ class Scheduler:
                         prefix
                         + sep
                         + hint
-                        + '没有可以核实的内容就返回 {"facts":[]}\n'
+                        + '没有值得记录的事实或事件时返回 {"facts":[]}\n'
                         + rows
                     )
                 return await self.provider.complete(

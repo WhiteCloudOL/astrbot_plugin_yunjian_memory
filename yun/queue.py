@@ -1069,6 +1069,14 @@ def retry(conn: sqlite3.Connection, job_id: int, config: Config) -> None:
     ).fetchone()
     if not job:
         raise ValueError("该任务不可重试")
+    if (
+        job[0] in ADMIN_JOBS
+        and conn.execute(
+            "SELECT 1 FROM jobs WHERE kind=? AND state IN ('pending','running')",
+            (job[0],),
+        ).fetchone()
+    ):
+        raise ValueError("已有同类后台任务正在等待或运行")
     if job[0] in ("extract", "instant"):
         rows = conn.execute(
             "SELECT * FROM pending_window WHERE job_id=?", (job_id,)
@@ -1090,3 +1098,50 @@ def retry(conn: sqlite3.Connection, job_id: int, config: Config) -> None:
         (time.time(), time.time(), job_id),
     ).rowcount:
         raise ValueError("该任务不可重试")
+
+
+def retry_failed(conn: sqlite3.Connection, config: Config) -> tuple[int, int]:
+    """Requeue failed work oldest-first within the current queue capacity."""
+    ids = [
+        row[0]
+        for row in conn.execute(
+            "SELECT id FROM jobs WHERE state='failed' ORDER BY created_at,id"
+        )
+    ]
+    accepted = 0
+    for ident in ids:
+        try:
+            retry(conn, ident, config)
+        except ValueError:
+            continue
+        accepted += 1
+    return accepted, len(ids) - accepted
+
+
+def ignore_failed(
+    conn: sqlite3.Connection, job_id: int | None = None
+) -> tuple[int, int]:
+    """Retire only terminal failures and their unprocessed evidence."""
+    ids = [
+        row[0]
+        for row in conn.execute(
+            "SELECT id FROM jobs WHERE state='failed' AND (? IS NULL OR id=?)",
+            (job_id, job_id),
+        )
+    ]
+    if job_id is not None and not ids:
+        raise ValueError("该任务不可忽略")
+    if not ids:
+        return 0, 0
+    evidence = [
+        row[0]
+        for ident in ids
+        for row in conn.execute(
+            "SELECT id FROM evidence WHERE job_id=? AND processed=0", (ident,)
+        )
+    ]
+    removed = discard_fragments(conn, evidence) if evidence else 0
+    conn.executemany(
+        "DELETE FROM jobs WHERE id=? AND state='failed'", ((i,) for i in ids)
+    )
+    return len(ids), removed

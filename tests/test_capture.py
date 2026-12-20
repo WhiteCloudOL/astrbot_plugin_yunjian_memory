@@ -521,3 +521,43 @@ async def test_review_error_retry_retains_specific_diagnostic(db):
         ).fetchone()
 
     await db.write(exercise)
+
+
+async def test_bulk_retry_and_ignore_leave_active_jobs_and_memories_intact(db):
+    config = {**DEFAULTS, "queue_limit": 3, "instant_llm": True, "extract_retries": 0}
+
+    def exercise(c):
+        for key in ("one", "two"):
+            assert queue.capture(c, ME, key, "我喜欢骑车", NOW, config)
+            job = queue.claim(c, extraction=True, now=NOW + 300, config=config)
+            queue.finish(c, job, "ReviewProvider", config=config)
+        assert queue.capture(c, ME, "active", "我喜欢游泳", NOW, config)
+        accepted, remaining = queue.retry_failed(c, {**config, "queue_limit": 2})
+        assert (accepted, remaining) == (1, 1)
+        assert queue.ignore_failed(c) == (1, 1)
+        assert not c.execute("SELECT 1 FROM jobs WHERE state='failed'").fetchone()
+        assert queue.pending_count(c) == 2
+        assert not queue.capture(c, ME, "two", "我喜欢骑车", NOW, config)
+
+    await db.write(exercise)
+
+
+async def test_bulk_retry_skips_duplicate_active_administrative_task(db):
+    def exercise(c):
+        c.execute(
+            "INSERT INTO jobs(kind,state,created_at,updated_at,ready_at) VALUES ('backup','failed',?,?,?)",
+            (NOW, NOW, NOW),
+        )
+        c.execute(
+            "INSERT INTO jobs(kind,state,created_at,updated_at,ready_at) VALUES ('backup','pending',?,?,?)",
+            (NOW, NOW, NOW),
+        )
+        assert queue.retry_failed(c, DEFAULTS) == (0, 1)
+        assert (
+            c.execute(
+                "SELECT count(*) FROM jobs WHERE kind='backup' AND state='pending'"
+            ).fetchone()[0]
+            == 1
+        )
+
+    await db.write(exercise)

@@ -45,10 +45,8 @@ const lists = computed({
   set: (value: string) => (v.value = value.split(/\r?\n/)),
 })
 const entry = ref('')
-const pluginList = computed(() => ['trusted_plugins', 'role_life_plugins'].includes(props.name))
-const userList = computed(() =>
-  ['shared_recall_whitelist', 'shared_recall_blacklist', 'allow_users', 'deny_users'].includes(props.name),
-)
+const pluginList = computed(() => props.name === 'trusted_plugins')
+const userList = computed(() => ['allow_users', 'deny_users'].includes(props.name))
 const userOptions = computed(() => {
   const users = new Map<string, Identity>()
   for (const identity of overview.value?.identities ?? []) {
@@ -110,21 +108,13 @@ function pickRule() {
     i.group_id,
   ]
   const source = principal(all[tag.value])
-  const rule =
-    props.name === 'shared_bots'
-      ? source.slice(0, 3)
-      : { from: source, to: principal(all[recipient.value]) }
+  const rule = { from: source, to: principal(all[recipient.value]) }
   lists.value = [...new Set([...lists.value.split('\n').filter(Boolean), JSON.stringify(rule)])].join('\n')
   tag.value = -1
   recipient.value = -1
 }
 function optionLabel(i: Identity) {
-  return [
-    i.platform_id,
-    i.adapter_id,
-    i.bot_id,
-    ...(props.name === 'custom_rules' ? [memoryOwner(i)] : []),
-  ].join(' · ')
+  return [i.platform_id, i.adapter_id, i.bot_id, memoryOwner(i)].join(' · ')
 }
 </script>
 <template>
@@ -235,13 +225,7 @@ function optionLabel(i: Identity) {
           v-model="lists"
           rows="2"
           spellcheck="false"
-          :placeholder="
-            name === 'role_life_plugins'
-              ? '留空禁止所有角色事实写入'
-              : pluginList
-                ? '留空允许全部已启用插件'
-                : '每行一项，留空表示空列表'
-          "
+          :placeholder="pluginList ? '留空允许全部已启用插件' : '每行一项，留空表示空列表'"
           :aria-invalid="!!issue"
         />
         <textarea
@@ -276,11 +260,7 @@ function optionLabel(i: Identity) {
         <Choice
           v-model="entry"
           :aria-label="
-            name === 'role_life_plugins'
-              ? '选择角色事实写入插件'
-              : pluginList
-                ? '选择受信任插件'
-                : '选择' + field.description + (userList ? '用户' : '会话')
+            pluginList ? '选择受信任插件' : '选择' + field.description + (userList ? '用户' : '会话')
           "
           :placeholder="
             pluginList ? '搜索已启用的插件' : userList ? '从最近的用户中选择' : '从最近的会话中选择'
@@ -290,10 +270,7 @@ function optionLabel(i: Identity) {
         />
         <button type="button" class="btn" :disabled="!entry" @click="addEntry"><Plus />加入</button>
       </div>
-      <div
-        v-if="['shared_bots', 'custom_rules'].includes(name) && overview?.identities.length"
-        class="rule-builder input-line"
-      >
+      <div v-if="name === 'custom_rules' && overview?.identities.length" class="rule-builder input-line">
         <Choice
           v-model="tag"
           aria-label="选择共享来源"
@@ -308,7 +285,6 @@ function optionLabel(i: Identity) {
           ]"
         />
         <Choice
-          v-if="name === 'custom_rules'"
           v-model="recipient"
           aria-label="选择授权对象"
           :options="[
@@ -321,12 +297,7 @@ function optionLabel(i: Identity) {
             })),
           ]"
         />
-        <button
-          type="button"
-          class="btn"
-          :disabled="tag < 0 || (name === 'custom_rules' && recipient < 0)"
-          @click="pickRule"
-        >
+        <button type="button" class="btn" :disabled="tag < 0 || recipient < 0" @click="pickRule">
           <Plus />加入
         </button>
       </div>

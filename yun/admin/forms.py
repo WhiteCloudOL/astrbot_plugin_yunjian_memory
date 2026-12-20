@@ -291,6 +291,8 @@ class Operation(Form):
         "summarize",
         "check",
         "retry",
+        "retry_failed",
+        "ignore_failed",
     ]
     name: Short = ""
     id: RecordID | None = None

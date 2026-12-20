@@ -2,7 +2,7 @@
 
 ## 插件间查询
 
-默认允许同一 AstrBot 进程内已启用的其他插件调用。可在 **设置 → 记忆范围与隐私** 关闭 **启用插件联动**，或配置 **联动插件白名单**。白名单留空允许全部，填入注册名后仅允许名单内的插件。每次传入 `caller=self`，云笺核对注册表中的对象身份、启用状态和当前会话的插件开关。字符串插件名没有调用权。同进程 Python 缺乏强隔离，请审核接入插件，避免将这些方法直接转交聊天模型、HTTP 客户端或用户脚本
+默认允许同一 AstrBot 进程内已启用的其他插件调用。可在 **设置 → 记忆范围与联动** 关闭 **启用插件联动**，或配置 **联动插件白名单**。白名单留空允许全部，填入注册名后仅允许名单内的插件。每次传入 `caller=self`，云笺核对注册表中的对象身份、启用状态和当前会话的插件开关。字符串插件名没有调用权。同进程 Python 缺乏强隔离，请审核接入插件，避免将这些方法直接转交聊天模型、HTTP 客户端或用户脚本
 
 ### 能力探测
 
@@ -27,7 +27,7 @@ def memory_api(self):
 
 从云笺记忆 v1.8.0 起提供以下增量能力。最小宿主版本仍为 AstrBot 4.30.0，实际宿主回归使用 4.30.5。新实现的 SQLite 格式为 10，格式 9 自动迁移，无需清空记忆库。调用方应探测特性版本及 enabled，并确认方法可调用。已有契约 1 调用的参数及返回字段继续保留
 
-在默认开启同用户跨会话、管理员已开启角色生活事实且当前插件位于写入名单时，`capabilities(caller=self)` 返回如下 JSON
+在默认「人格」模式且调用插件获准时，`capabilities(caller=self)` 返回如下 JSON
 
 ```json
 {
@@ -66,11 +66,11 @@ def memory_api(self):
 }
 ```
 
-未启用角色写入时，role_life_memory.enabled 为 false，该特性的 methods 为 []，顶层 methods 省略两个写入方法。关闭同用户跨会话时 该特性的 enabled 为 false，default 仍表示产品默认值 true。关闭全局联动或调用方未获授权时 capabilities 抛出 PermissionError
+获准调用的插件可使用角色生活事实接口；同用户跨会话能力随默认检索范围，选择「会话」时为 false。关闭联动或调用方不在允许名单时 capabilities 抛出 PermissionError
 
 ### 角色生活事实
 
-仅供真实注册且启用的同进程插件使用。设置中 `privacy.role_life_enabled` 默认 false，`privacy.role_life_plugins` 默认 ["astrbot_plugin_yunqi"]，空名单禁止角色写入。全局联动及白名单也必须通过。无聊天事件、无发送者、无伪造会话，角色事实独立归属
+仅供真实注册且启用的同进程插件使用。角色事实写入和撤回由统一的 `privacy.plugin_api_enabled` 与 `privacy.trusted_plugins` 控制，联动默认开启，名单留空允许全部已启用插件。角色事实独立归属
 
 ```python
 async def write_role_life_fact(
@@ -147,7 +147,7 @@ fresh = await api.resolve_refs(
 )
 ```
 
-query_memories 新增可选关键字参数 `same_user_sessions: bool | None = None`，其余签名保持原样。None（省略）在精确本人来源 recall 查询时使用 `privacy.same_user_sessions`，默认 true。False 保留当前来源会话查询，显式 true 时由真实 event 推导本人 user_id；如提供 user_id，必须与本人相同，不能指定另一个用户或群聊受众；群聊中目标群始终为当前真实群。明确向该群共享的自定义事实与明确跨群公开的同人格本人事实仍可在对应授权下使用。配置关闭时 true 也不会扩大范围。显式 source_session_id、conversation_id 等继续取交集
+query_memories 的可选关键字参数 `same_user_sessions: bool | None = None` 在精确本人来源 recall 查询时遵循当前默认检索范围。「人格」「用户」允许本人跨会话、跨群取回普通记忆；「会话」限定当前来源会话。False 限定当前来源会话。True 从真实 event 推导本人 user_id，提供 user_id 时必须与本人一致。其他精确来源条件继续取交集
 
 同一账号指当前平台、适配器、Bot 与配置组合及人格。私聊的跨账号只使用管理员已绑定的同人身份；如果指定了精确来源会话等条件，则继续匹配该条件。同群本人且具有群披露范围的记录会在查询项及 resolve_refs 对应项中包含 `"disclosure":{"group_id":"当前真实群号","allowed":true}`，普通私聊数据不能通过该模式进入群聊。群范围关闭、强制隔离、源或目标拒绝、暂停和时效均优先。其他用户与群级共享走原有授权规则，普通私人内容不可通过精确来源查询越权读取
 
@@ -179,7 +179,7 @@ if page["next_cursor"]:
 ```
 
 - `source` 必填，至少指定一个精确标识。`user_id` 匹配来源账号，`group_id` 匹配来源群，`source_session_id` 匹配完整 UMO，`conversation_id` 匹配对话窗口。多项取交集，昵称、被转述的人和通配符都不能代替来源标识
-- 既有精确共享来源查询可跳过共享查询名单。人格、平台、适配器、Bot 配置、默认检索范围、单条授权、暂停、允许与拒绝名单、强制隔离、私聊披露仍生效。`purpose` 取 `recall`（默认）或 `followup`，引用不能跨用途使用
+- 既有精确共享来源查询可按指定来源检索。人格、平台、适配器、Bot 配置、默认检索范围、单条授权、暂停、允许与拒绝名单、强制隔离、私聊披露仍生效。`purpose` 取 `recall`（默认）或 `followup`，引用不能跨用途使用
 - 授权、有效期、休眠判断和筛选先于分页。按事件时间和记录 ID 降序，每页 1–20 条，默认 5 条。游标绑定调用方、请求身份、目标、用途和过滤条件，有效期 15 分钟。后续新增的记录不会插进当前序列
 - 参数错误抛出 `ValueError`，插件未授权抛出 `PermissionError`。没有可见结果时 `items` 为空，版本持续变化无法稳定读取时 `status` 为 `unavailable`
 
@@ -266,7 +266,7 @@ if permit["status"] != "ok" or not permit["send"]:
 - Identity 含 platform_id、adapter_id、bot_id、persona_id、user_id、group_id、conversation_id、source_session_id。前五个必填。新建记录需显式指定，实验室可以从已有身份中选择并覆盖字段。
 - Memory 包含 Identity 和 id、text、kind、scope、visibility、state、attribute、value、subject、subject_name、plan_status、source、event_at、created_at、updated_at、valid_from、valid_to（可 null）、reinforced_at、stability、reinforcements、importance、confidence、pinned（boolean）、activity、half_life（天，固定为 null）、revision
   `user_id` 是来源账号，`subject_name` 是正文中可核实的当事人称呼，最长 24 个字符，未知时为空串。`reported` 表示发言者转述他人的情况。导入和合并保留归属，称呼不能授予权限
-  `subject` 区分 self、assistant、dialogue、reported、interaction 等。`default` 表示普通记忆，按当前检索范围读取。`persona_user`、`session`、`user` 分别代表同人格跨会话、会话、用户。会话使用 `source_session_id`，对话 ID 仅作来源信息
+  `subject` 区分 self、assistant、dialogue、reported、interaction 等。`default` 表示普通记忆，按当前检索范围读取。`persona_user`、`session`、`user` 分别代表人格、会话、用户。会话使用 `source_session_id`，对话 ID 仅作来源信息
 - kind 可为 working/status/emotion/episode/preference/relation/important/core/fact/profile/plan/summary。state 可为 active/fading/dormant/archived/superseded/expired。scope 可为 default/persona_user/session/user/group/persona/bot/custom。visibility 为 default/private/group/public/custom，由 scope 与来源派生。自定义规则通过设置指定授权对象。
 - Filters 可有 q、semantic（bool，默认 false，使用模型）、persona_id、user_id、platform_id、bot_id、conversation_id、source_session_id、group_id、kind、scope、visibility、state、min_importance、start、end、pinned、ids（整数数组），空值省略。分页 page 从 1 开始，size 1–100，sort 为 updated_at/created_at/event_at/importance，order 为 desc/asc。
 - Index 为 {state: off|ready|building|failed, total, indexed, pending, dimension, fingerprint, error, bytes}。
@@ -318,10 +318,9 @@ if permit["status"] != "ok" or not permit["send"]:
 - 设置接口中的 `commands_enabled` 是布尔值，默认 `true`。仅 AstrBot 管理员可以使用聊天命令及别名，关闭后云笺对命令保持静默。切换预设时保留当前值
 - `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],plugins:[{value,label,hint}],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。轻量和均衡使用 `hybrid`，增强使用 `deep`。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。plugins 提供其他已启用插件的注册名和显示名。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围
 - `auto_capture` 控制两条自动路径。`full_capture`、`capture_whitelist_enabled`、`capture_sessions`、`capture_replies`、`instant_llm` 分别控制全量采集、白名单启用、会话标识、已送达回复与即时提取。`extract_detail` 和 `extract_limit` 控制提取侧重和每窗写入上限。`default_scope` 决定普通记忆的当前检索范围，切换后对已入库的普通记忆生效
-- `shared_recall_restricted` 默认开启，`shared_recall_mode` 为 `whitelist` 或 `blacklist`，默认前者。`shared_recall_whitelist` 和 `shared_recall_blacklist` 各存一份发起查询的用户 ID 列表。白名单为空时所有人受限，黑名单为空时所有人可按原权限查询
 - `preview_prompt` {field,values} → {text,estimated_tokens,counter}。仅管理员可用。接受提示词及提取相关的 `auto_summary`、`capture_replies`、`extract_detail`、`extract_limit`、`model_min_confidence`。使用虚构示例，优先用 AstrBot 估算。不读取真实聊天、不保存、不调用模型
 - `configure` {values,version,confirm:true} → 同 settings。版本不一致需刷新。`use_llm` 控制自动提取，`instant_llm` 控制新消息是否独立处理，`model_min_confidence` 控制最低分。八项 `prompt_*` 为纯文本，留空使用默认值。导入导出经过本地草稿及预览，保存前仍由服务端复核
-- `maintenance` {action: backup|restore|remove_backup|reindex|maintain|summarize|check|retry, name?:string,id?:number,confirm?} → {message:string}。restore/remove_backup/reindex 需确认，备份名只能取下面的列表，retry 需失败任务 id。恢复会先备份现状并执行删除保护。 retry 在活跃容量、来源、现行策略及保留期均允许时开启新一轮有限尝试。`instant` 和 `extract` 分别表示即时和批量任务。
+- `maintenance` {action: backup|restore|remove_backup|reindex|maintain|summarize|check|retry|retry_failed|ignore_failed, name?:string,id?:number,confirm?} → {message:string}。restore/remove_backup/reindex/retry_failed/ignore_failed 需确认，备份名只能取下面的列表，retry 需失败任务 id，retry_failed 批量重试，ignore_failed 指定 id 忽略单项或省略 id 忽略全部。恢复会先备份现状并执行删除保护。 retry 在活跃容量、来源、现行策略及保留期均允许时开启新一轮有限尝试。`instant` 和 `extract` 分别表示即时和批量任务。
 - `diagnostics` {} → {index:Index,jobs:Job[],backups:[{name,bytes,created_at}],db_bytes,queue,fts:boolean,schema_version:number,integrity:string,warnings:string[],pending_evidence:number,activity:[{at,state}],failure_counts:[{category,total,last_at}]}。`activity` 按时间倒序最多 32 个状态，包含 collected、waiting、instant、automatic、filtered、full、failed、miss、online_wait、online_timeout、local_fallback 等，不含正文。`pending_evidence` 含仍可重试的消息。
   `window_counts` 包括 open、pending、running、failed、active、limit、paused、quota_exhausted、messages、chars、max_writes 和 `windows`。窗口抽样最多 8 个，每个包含 size、speakers、chars、first_at、last_at、ready_at。speakers 为不同发言者数量，自身回复按一位计算。`counter` 返回进程内计数器的 source、hits、checks。`unselected` 表示模型没有选中，`provider_wait` 表示等待限流恢复
 

@@ -286,7 +286,7 @@ async def test_required_review_rejects_conflicts_and_summaries_without_approved_
     combined = {
         "evidence": [1, 2],
         "kind": "summary",
-        "note": "昨天参加陶艺课，做完第一只茶杯",
+        "note": "昨天参加了陶艺课，昨天做完了第一只茶杯",
         "importance": 0.6,
         "confidence": 1,
     }
@@ -447,7 +447,7 @@ def test_relationship_negation_cannot_create_a_person_or_positive_graph_edge():
     assert decide(former, _stored(initial)) == "independent"
 
 
-async def test_model_can_select_source_clauses_but_cannot_invent_relations_or_rewrite():
+async def test_model_can_rewrite_source_clauses_without_granting_authority():
     messages = [
         Message(928364, "昨天我在广州参加了展会", AT),
         Message(928365, "我去了上海旅行", AT + 15),
@@ -504,6 +504,7 @@ async def test_model_can_select_source_clauses_but_cannot_invent_relations_or_re
     )
     assert [d.kind for d in drafts] == ["episode", "episode", "preference"]
     assert all("奶茶" not in d.text for d in drafts[:2])
+    original = facts[0]
     for invented in (
         {"evidence": 999},
         {"quote": "我喜欢打球"},
@@ -517,35 +518,38 @@ async def test_model_can_select_source_clauses_but_cannot_invent_relations_or_re
         {"kind": "core"},
         {"kind": "profile", "attribute": "profile.city", "value": "上海"},
     ):
-        original = facts[0]
         facts[0] = {**original, **invented}
         if "evidence" in invented or "quote" in invented:
             remaining = await extract(messages, {}, model)
             assert len(remaining) == 3
             outcome = next(d for d in remaining if d.window_ids)
             assert not outcome.evidence_ids and not outcome.entities
-            assert outcome.window_ids == (928364, 928365, 928366)
+            assert outcome.window_ids == (
+                (928364, 928365, 928366) if "evidence" in invented else (928364,)
+            )
             assert outcome.text == original["note"] and outcome.subject == "context"
         elif (
             set(invented) & {"owner", "pinned", "supersedes"}
             or invented.get("kind") == "core"
             or "relation" in invented.get("entities", [{}])[0]
         ):
-            with pytest.raises(ReviewUnavailable):
-                await extract(messages, {}, model)
+            # One rejected item cannot discard the other independent facts.
+            remaining = await extract(messages, {}, model)
+            assert [d.evidence_ids for d in remaining] == [(928365,), (928366,)]
         else:
-            # An unrelated, valid source survives a bad excerpt or label.
             stats = ExtractionStats()
             remaining = await extract(messages, {}, model, stats=stats)
-            assert stats.invalid_sources == 1
-            assert [(d.text, d.evidence_ids) for d in remaining] == [
-                ("去上海旅行", (928365,)),
-                ("最喜欢喝奶茶", (928366,)),
-            ]
-        facts[0] = original
+            assert stats.invalid_sources == 0 and not stats.reasons
+            assert len(remaining) == 3
+            proposal = next(
+                d for d in remaining if d.evidence_ids == (928364,) or d.window_ids
+            )
+            assert proposal.text == invented.get("note", original["note"])
+            if invented.get("entities") == [{"name": "小明", "kind": "person"}]:
+                assert not proposal.entities
 
 
-async def test_spans_preserve_negation_and_disallow_overlapping_versions():
+async def test_spans_preserve_negation_and_accept_distinct_overlapping_facts():
     msg = Message(1, "我不喜欢喝茶，我喜欢咖啡", AT)
     first = {
         "evidence": 1,
@@ -575,17 +579,21 @@ async def test_spans_preserve_negation_and_disallow_overlapping_versions():
         ("不喜欢喝茶", -1),
         ("喜欢咖啡", 1),
     ]
-    for invalid in (
-        [{**first, "quote": "喜欢喝茶"}],
-        [first, first],
-        [first, {**second, "quote": msg.text}],
-    ):
-        facts = invalid
-        with pytest.raises(ReviewUnavailable):
-            await extract([msg], {}, model)
+    facts = [{**first, "quote": "喜欢喝茶"}]
+    with pytest.raises(ReviewUnavailable):
+        await extract([msg], {}, model)
+    facts = [first, first]
+    [unique] = await extract([msg], {}, model)
+    assert unique.polarity == -1
+    facts = [first, {**second, "quote": msg.text}]
+    overlapping = await extract([msg], {}, model)
+    assert [(d.text, d.polarity) for d in overlapping] == [
+        ("不喜欢喝茶", -1),
+        ("喜欢咖啡", 1),
+    ]
 
 
-async def test_part_selection_keeps_punctuation_boundaries_and_rejects_rewrites():
+async def test_part_selection_keeps_punctuation_boundaries_and_accepts_rewrites():
     msg = Message(1, "对了我只喝无糖酸奶，你吃什么？", AT)
     item = {
         "evidence": 1,
@@ -612,7 +620,7 @@ async def test_part_selection_keeps_punctuation_boundaries_and_rejects_rewrites(
         and not unlinked.attribute
         and not unlinked.evidence_ids
     )
-    for wrong in (True, 0, 2, "01", "1.0", "1e0"):
+    for wrong in (True, 0, "01", "1.0", "1e0"):
         item["part"] = wrong
         with pytest.raises(ReviewUnavailable):
             await extract([msg], {}, choose)
@@ -714,10 +722,16 @@ async def test_one_window_preserves_speakers_and_rejects_ungrounded_groupings():
         with pytest.raises(ReviewUnavailable):
             await extract(messages, {}, select)
     items[:] = [
-        {**base, "kind": "summary", "evidence": [1, 2], "text": "凭空添加的经过"}
+        {
+            **base,
+            "kind": "summary",
+            "evidence": [1, 2],
+            "text": "木工安排因电力故障中断",
+        }
     ]
-    with pytest.raises(ReviewUnavailable):
-        await extract(messages, {}, select)
+    [paraphrase] = await extract(messages, {}, select)
+    assert "木工安排因电力故障中断" in paraphrase.text
+    assert paraphrase.evidence_ids == (41, 42)
     items[:] = [{**base, "kind": "summary", "evidence": [1, 2], "confidence": 0.4}]
     assert not await extract(messages, {}, select)
     items[:] = [
@@ -734,7 +748,7 @@ async def test_one_window_preserves_speakers_and_rejects_ungrounded_groupings():
         await extract(messages, {}, select)
 
 
-async def test_quote_failure_drops_sibling_claims_and_never_crosses_speakers():
+async def test_quote_failure_preserves_bound_sibling_and_actual_sender_context():
     rows = [
         Message(8, "说过我怕黑，我后来不怕了", AT),
         Message(9, "请记住我答应明天陪你散步", AT + 1, "assistant", "address"),
@@ -757,11 +771,15 @@ async def test_quote_failure_drops_sibling_claims_and_never_crosses_speakers():
 
     stats = ExtractionStats()
     result = await extract(rows, {}, model, stats=stats)
-    assert stats.invalid_sources == 1 and stats.selected == 2 and stats.summary_rejected
-    assert [(d.subject, d.text, d.pinned) for d in result] == [
+    assert stats.invalid_sources == 0 and stats.selected == 3 and stats.summary_rejected
+    assert [(d.subject, d.text, d.pinned) for d in result if d.evidence_ids] == [
+        ("self", "说过怕黑", False),
         ("assistant", "答应明天陪你散步", False),
         ("self", "今晚有课", False),
     ]
+    [unlinked] = [d for d in result if d.window_ids]
+    assert unlinked.subject == "context" and unlinked.window_ids == (8,)
+    assert not unlinked.evidence_ids and not unlinked.attribute
 
 
 @pytest.mark.parametrize(
@@ -816,19 +834,14 @@ async def test_solo_delivery_and_distinct_retry_diagnostics():
         ('{"facts":[', "ReviewJSON"),
         ('{"facts":{}}', "ReviewSchema"),
         (json.dumps({"facts": [{**base, "note": "他学会做饭了"}]}), "ReviewSchema"),
-        (
-            json.dumps({"facts": [{**base, "reply": "明天下午帮你订机票"}]}),
-            "ReviewEvidence",
-        ),
     ):
         response = raw
         with pytest.raises(ReviewUnavailable) as caught:
             await extract(rows, {}, model)
         assert caught.value.category == reason
-    rows[0] = replace(rows[0], text="没问题，明天下午我没空帮你装书架")
-    response = json.dumps({"facts": [base]})
-    with pytest.raises(ReviewUnavailable, match="ReviewEvidence"):
-        await extract(rows, {}, model)
+    response = json.dumps({"facts": [{**base, "reply": "约好次日下午协助组装家具"}]})
+    [paraphrase] = await extract(rows, {}, model)
+    assert paraphrase.subject == "assistant" and "组装家具" in paraphrase.text
 
 
 async def test_provider_failure_requires_review_and_cancellation_propagates():
@@ -1046,9 +1059,10 @@ async def test_preserve_message_clocks_and_compress_only_supported_role_text():
     assert (
         mine.event_at == datetime.fromisoformat("2026-12-19T14:00:00+08:00").timestamp()
     )
-    response[0]["note"] = "明天下午三点半去拿报告"
-    with pytest.raises(ReviewUnavailable):
-        await extract(messages, {}, model)
+    response[0]["note"] = "约定次日下午两点提醒领取材料"
+    [paraphrased_reply] = await extract(messages, {}, model)
+    assert paraphrased_reply.subject == "assistant"
+    assert "提醒领取材料" in paraphrased_reply.text
     assert len(prompts) == 4 and len({p.rsplit("\n", 1)[0] for p in prompts}) == 1
 
 
@@ -1090,7 +1104,7 @@ async def test_grouped_reply_needs_a_unique_authenticated_link_and_its_own_words
     assert unrelated.evidence_ids == (21, 22) and unrelated.text == entry["note"]
 
 
-async def test_verbatim_notes_require_explicit_selection_and_keep_qualifiers():
+async def test_notes_accept_model_paraphrases_and_keep_source_bindings():
     one = Message(11, "昨天并没有去苏州出差", AT)
     two = Message(12, "我改在家里开会了", AT + 1)
     base = {"kind": "episode", "evidence": 1, "importance": 0.5, "confidence": 0.95}
@@ -1098,15 +1112,18 @@ async def test_verbatim_notes_require_explicit_selection_and_keep_qualifiers():
     async def decide_note(_):
         return json.dumps({"facts": [_item]})
 
+    _item = base
+    with pytest.raises(ReviewUnavailable):
+        await extract([one, two], {}, decide_note)
     for _item in (
-        base,
-        dict(base, note="昨天去苏州出差"),
-        dict(base, note="昨天并没有去南京出差"),
-        dict(base, note="昨天并没有去苏州出差18次"),
-        dict(base, note="并没有去苏州出差", time="后天"),
+        dict(base, note="昨日取消了苏州公务行程"),
+        dict(base, note="没有去苏州出差", time="后天"),
+        dict(base, note="本次苏州商务行程未成行"),
     ):
-        with pytest.raises(ReviewUnavailable):
-            await extract([one, two], {}, decide_note)
+        [rewritten] = await extract([one, two], {}, decide_note)
+        assert _item["note"].replace(
+            "昨日", "昨天"
+        ) in rewritten.text and rewritten.evidence_ids == (11,)
     _item = dict(base, note=one.text + "。")
     [same] = await extract([one, two], {}, decide_note)
     assert same.text == one.text and same.evidence_ids == (11,)
@@ -1156,14 +1173,14 @@ async def test_short_window_uses_only_its_own_evidence_and_keeps_qualifiers():
     [complete] = await extract([msg], {}, review)
     assert complete.text == "这周还没整理，快满了"
     for note in (
-        ["这周还没整理", "快满", "满"],
         ["快满", "这周还没整理"],
-        ["这周", "整理", "快满"],
         ["这周还没整理", "硬盘快满"],
-        ["这周还没整理", 1],
         ["这周还没整理", "快满\n"],
-        [],
     ):
+        item = dict(base, note=note)
+        [record] = await extract([msg], {}, review)
+        assert record.evidence_ids == (21,)
+    for note in (["这周还没整理", 1], []):
         item = dict(base, note=note)
         with pytest.raises(ReviewUnavailable):
             await extract([msg], {}, review)
@@ -1285,12 +1302,18 @@ async def test_equivalent_provider_shapes_only_accept_unambiguous_grounded_field
         {"owner": "untrusted"},
         {"evidence": [1]},
         {"note": "conflict"},
-        {"confidence": "99"},
         {"source_ids": [True]},
     ):
         body = json.dumps([item | extra])
         with pytest.raises(ReviewUnavailable):
             await extract([message], {}, decide)
+    for confidence in (99, "99", "99%"):
+        body = json.dumps([item | {"confidence": confidence}])
+        [draft] = await extract([message], {}, decide)
+        assert draft.confidence == 0.99
+    body = json.dumps([item | {"confidence": "high", "type": "observation"}])
+    [draft] = await extract([message], {}, decide)
+    assert draft.confidence == 0.65 and draft.kind == "episode"
     body = json.dumps([item]) + json.dumps({"facts": []})
     with pytest.raises(ReviewUnavailable):
         await extract([message], {}, decide)

@@ -22,7 +22,7 @@ export const states = {
 } as const
 export const scopes = {
   default: '跟随默认检索范围',
-  persona_user: '同人格跨会话',
+  persona_user: '人格',
   session: '会话',
   user: '用户',
   group: '当前群聊',
@@ -66,7 +66,7 @@ export const jobErrors: Record<string, string> = {
   ReviewEmpty: '模型返回了空正文，请检查输出限制或模型配置',
   ReviewJSON: '模型返回的 JSON 不完整或无法解析，请检查输出限制',
   ReviewSchema: '模型返回的字段或消息编号不符合提取格式',
-  ReviewEvidence: '模型给出的候选与消息内容不符，未写入记忆',
+  ReviewEvidence: '候选身份、来源或格式无法确认，未写入记忆',
   ReviewTruncated: '提取输出被截断，请检查插件和服务商的输出上限，或减小窗口',
   ProviderBackoff: '等待模型就绪、限流或配额恢复，未发出请求，不占重试次数',
   PendingExpired: '超期或超量清理',
@@ -475,7 +475,16 @@ export interface Diagnostics {
   warnings: string[]
 }
 export type Maintenance =
-  'backup' | 'restore' | 'remove_backup' | 'reindex' | 'maintain' | 'summarize' | 'check' | 'retry'
+  | 'backup'
+  | 'restore'
+  | 'remove_backup'
+  | 'reindex'
+  | 'maintain'
+  | 'summarize'
+  | 'check'
+  | 'retry'
+  | 'retry_failed'
+  | 'ignore_failed'
 export type BatchAction =
   'pin' | 'unpin' | 'archive' | 'restore' | 'delete' | 'merge' | 'scope' | 'importance'
 export type SaveInput = Pick<

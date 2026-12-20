@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { RotateCcw } from '@lucide/vue'
+import { RotateCcw, X } from '@lucide/vue'
 import { stamp } from '../format'
 import { jobErrors, taskLabels, type Job } from '../types'
 import { mutation } from '../workspace'
 defineProps<{ items: Job[]; retryable?: boolean }>()
-defineEmits<{ retry: [id: number] }>()
+defineEmits<{ retry: [id: number]; ignore: [id: number] }>()
 const status = { pending: '等待', running: '运行中', done: '完成', failed: '失败' }
 const reviewLabels: Record<string, string> = {
   source: '来源不明',
@@ -62,9 +62,17 @@ function report(job: Job) {
           >{{ taskLabels[j.kind] || j.kind }} <span class="hint">#{{ j.id }}</span></span
         >
         <time class="hint">{{ stamp(j.updated_at, 'short') }}</time>
-        <span class="badge" :class="j.failed ? 'failed' : j.remaining ? 'running' : j.state">{{
-          outcome(j)
-        }}</span>
+        <span
+          class="badge"
+          :class="
+            j.kind === 'summarize' && j.failed
+              ? 'failed'
+              : j.kind === 'summarize' && j.remaining
+                ? 'running'
+                : j.state
+          "
+          >{{ outcome(j) }}</span
+        >
         <button
           type="button"
           v-if="j.state === 'failed' && retryable"
@@ -75,6 +83,17 @@ function report(job: Job) {
           @click="$emit('retry', j.id)"
         >
           <RotateCcw />
+        </button>
+        <button
+          type="button"
+          v-if="j.state === 'failed' && retryable"
+          class="icon-btn ghost"
+          :disabled="mutation"
+          title="忽略"
+          :aria-label="'忽略任务 ' + j.id"
+          @click="$emit('ignore', j.id)"
+        >
+          <X />
         </button>
       </div>
       <small v-if="j.first_at && j.last_at" class="hint">

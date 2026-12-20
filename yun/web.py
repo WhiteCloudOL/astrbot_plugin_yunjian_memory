@@ -493,7 +493,11 @@ class Dashboard:
 
     async def _maintenance(self, data: f.Operation) -> Row:
         mem = self.memory
-        if data.action in ("restore", "remove_backup", "reindex") and not data.confirm:
+        if (
+            data.action
+            in ("restore", "remove_backup", "reindex", "retry_failed", "ignore_failed")
+            and not data.confirm
+        ):
             raise ValueError("该操作需要明确确认")
         if data.action == "restore":
             await mem.restore(data.name)
@@ -503,6 +507,23 @@ class Dashboard:
             return {"message": "备份已删除。"}
         if data.action == "summarize":
             return {"message": await mem.summarize()}
+        if data.action == "retry_failed":
+            count, remaining = await mem.db.write(
+                lambda c: queue.retry_failed(c, mem.config), changed=False
+            )
+            if count:
+                mem.scheduler.notify()
+            return {
+                "message": f"已安排 {count} 个失败任务重试，{remaining} 个暂不可重试"
+            }
+        if data.action == "ignore_failed":
+            count, removed = await mem.db.write(
+                lambda c: queue.ignore_failed(c, data.id)
+            )
+            mem.scheduler.notify("maintenance")
+            return {
+                "message": f"已忽略 {count} 个失败任务，清理 {removed} 条待处理消息"
+            }
         if data.action == "retry":
             mid = data.id
             if not mid:

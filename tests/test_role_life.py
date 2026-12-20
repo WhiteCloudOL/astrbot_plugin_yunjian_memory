@@ -39,7 +39,7 @@ async def fixture(db):
         context=context,
         ready=True,
         _bindings_dirty=False,
-        config={**DEFAULTS, "role_life_enabled": True},
+        config=DEFAULTS.copy(),
     )
     mem.directory = await db.write(lambda c: Directory.load(c, catalog(context)))
     role = role_life.parse_role(
@@ -99,7 +99,8 @@ async def test_role_revision_ownership_archive_restore_and_tombstone(tmp_path):
                 ).fetchone()
             )
         ) == (0, 0, 1)
-        assert "玻璃杯" in await recall()
+        recalled = await recall()
+        assert "玻璃杯" in recalled and "记忆仅供参考" in recalled
         assert not await recall(replace(WHO, group_id="g"))
         assert not await recall(replace(WHO, persona_id="other"))
         assert (await write(fact.model_copy(update={"summary": "我完成了其他内容。"})))[
@@ -343,33 +344,40 @@ async def test_same_user_sql_and_row_recheck_with_links(db):
             "same_user_only": True,
             "same_user_sessions": True,
         }
-        assert visible(Access(WHO, DEFAULTS, **opts)) == {ids["own"], ids["old"]}
-        assert visible(Access(WHO, DEFAULTS, linked=[linked], **opts)) == {
-            ids["own"],
-            ids["old"],
-            ids["linked"],
+        own = {ids["own"], ids["old"], ids["group"], ids["other_group"]}
+        assert visible(Access(WHO, DEFAULTS, **opts)) == own
+        assert visible(Access(WHO, DEFAULTS, linked=[linked], **opts)) == own | {
+            ids["linked"]
+        }
+        user_policy = DEFAULTS | {"default_scope": "user"}
+        assert visible(Access(WHO, user_policy, linked=[linked], **opts)) == own | {
+            ids["linked"]
+        }
+        assert visible(Access(WHO, user_policy, linked=[linked])) == own | {
+            ids["linked"]
         }
         assert visible(
-            Access(WHO, DEFAULTS | {"same_user_sessions": False}, **opts)
+            Access(WHO, DEFAULTS | {"default_scope": "session"}, **opts)
         ) == {ids["own"]}
         assert visible(
             Access(
                 WHO, DEFAULTS | {"isolated_sessions": [old.source_session_id]}, **opts
             )
-        ) == {ids["own"]}
+        ) == own - {ids["old"]}
         assert (
             visible(Access(WHO, DEFAULTS | {"deny_users": [WHO.user_id]}, **opts))
             == set()
         )
-        assert visible(Access(group, DEFAULTS, **opts)) == {ids["group"]}
-        assert (
-            visible(Access(group, DEFAULTS | {"group_recall": False}, **opts)) == set()
-        )
-        assert ids["old"] not in visible(
-            Access(group, DEFAULTS | {"shared_recall_restricted": False})
+        assert visible(Access(group, DEFAULTS, **opts)) == own
+        assert ids["old"] in visible(
+            Access(group, DEFAULTS | {"default_scope": "user"})
         )
         assert ids["other"] not in visible(
-            Access(WHO, DEFAULTS | {"shared_recall_restricted": False}, **opts)
+            Access(
+                WHO,
+                DEFAULTS,
+                **opts,
+            )
         )
         import json
 
@@ -397,7 +405,7 @@ async def test_same_user_sql_and_row_recheck_with_links(db):
         )
         assert ids["old"] in visible(Access(WHO, DEFAULTS))
         assert ids["old"] not in visible(
-            Access(WHO, DEFAULTS | {"same_user_sessions": False})
+            Access(WHO, DEFAULTS | {"default_scope": "session"})
         )
         assert visible(
             Access(
@@ -406,6 +414,6 @@ async def test_same_user_sql_and_row_recheck_with_links(db):
                 source_allowed=lambda w: w.source_session_id != old.source_session_id,
                 **opts,
             )
-        ) == {ids["own"]}
+        ) == own - {ids["old"]}
 
     await db.write(exercise)

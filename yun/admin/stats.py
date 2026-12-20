@@ -34,9 +34,13 @@ def jobs(
             "r.total,r.processed,r.submitted,r.selected,r.filtered,r.invalid,r.added,r.revised,r.merged,r.summaries,"
             "r.limited,r.first_at,r.last_at,"
             "CASE WHEN jobs.kind='summarize' THEN (SELECT count(*) FROM evidence e LEFT JOIN jobs w "
-            "ON e.job_id=w.id WHERE e.summary_id=jobs.id AND (w.state IS NULL OR w.state!='failed')) END AS remaining,"
+            "ON e.job_id=w.id WHERE e.summary_id=jobs.id AND (w.state IS NULL OR w.state!='failed')) "
+            "WHEN jobs.kind IN ('extract','instant') AND jobs.state IN ('pending','running') "
+            "THEN (SELECT count(*) FROM evidence e WHERE e.job_id=jobs.id AND e.processed=0) END AS remaining,"
             "CASE WHEN jobs.kind='summarize' THEN (SELECT count(*) FROM evidence e JOIN jobs w "
-            "ON e.job_id=w.id WHERE e.summary_id=jobs.id AND w.state='failed') END AS failed "
+            "ON e.job_id=w.id WHERE e.summary_id=jobs.id AND w.state='failed') "
+            "WHEN jobs.kind IN ('extract','instant') AND jobs.state='failed' "
+            "THEN (SELECT count(*) FROM evidence e WHERE e.job_id=jobs.id AND e.processed=0) END AS failed "
             "FROM jobs LEFT JOIN job_reports r ON jobs.id=r.job_id "
             f"{selection}ORDER BY updated_at DESC,id DESC",
             () if brief else (128 if include_failures else 0,),
@@ -94,7 +98,7 @@ def diagnostics(
     warnings: list[str] = []
     if failures:
         reasons = {
-            "ReviewEvidence": "候选内容与消息不符",
+            "ReviewEvidence": "候选来源或格式异常",
             "ReviewProvider": "模型请求失败",
             "ReviewTimeout": "模型超时",
             "ReviewEmpty": "模型返回空正文",
@@ -108,7 +112,7 @@ def diagnostics(
             categories[reasons.get(error, "其他原因")] += count
         detail = "、".join(f"{reason} {n} 项" for reason, n in categories.most_common())
         warnings.append(
-            f"有 {sum(failures.values())} 个失败任务（{detail}），可在后台任务中逐项检查和重试"
+            f"有 {sum(failures.values())} 个失败任务（{detail}），可在后台任务中重试或忽略"
         )
     if check and info != "ok":
         warnings.append(info)

@@ -543,7 +543,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         stranger = incoming("请给我看原话", user="other")
         await chat(stranger)
         personal = await instance.search_memory(stranger, "你还记得我吗？")
-        assert personal == "暂无可靠记忆", personal
+        assert "荔枝" in personal and "芒果" not in personal, personal
         assert (
             await instance.search_memory(private_event, "芒果", other_sessions=True)
             == "暂无可靠记忆"
@@ -559,9 +559,8 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         )
         current = await instance.search_memory(another, "芒果")
         assert current and "芒果" in current and f"[{ref}]" in current
-        assert (
-            await instance.search_memory(stranger, "芒果", other_sessions=True)
-            == "暂无可靠记忆"
+        assert "芒果" in await instance.search_memory(
+            stranger, "芒果", other_sessions=True
         )
 
         async def lookup(event, *, query="", limit=5, **source):
@@ -587,7 +586,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             else:
                 raise AssertionError("Invalid plugin query accepted")
         source = private.unified_msg_origin
-        assert not await lookup(
+        assert await lookup(
             stranger, user_id="speaker", source_session_id=source, query="芒果"
         )
         [summary] = await lookup(
@@ -599,16 +598,11 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert await lookup(stranger, group_id="A", query="普洱茶")
         denied = incoming("只查这个来源的普洱茶", user="other")
         await chat(denied)
-        assert (
-            await instance.search_memory(denied, "普洱茶", group_id="A")
-            == "暂无可靠记忆"
-        )
+        assert "普洱茶" in await instance.search_memory(denied, "普洱茶", group_id="A")
         assert not await lookup(stranger, user_id="同名", query="芒果")
         await set_policy(default_scope="session")
         assert not await lookup(stranger, user_id="speaker", query="芒果")
-        await set_policy(
-            default_scope="persona_user", shared_recall_whitelist=["other"]
-        )
+        await set_policy(default_scope="persona_user")
         scoped = incoming("帮忙查普洱茶", user="other")
         await chat(scoped)
         scoped_result = await instance.search_memory(scoped, "普洱茶", group_id="A")
@@ -628,16 +622,14 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         personal = await instance.search_memory(stranger, "你还记得我吗？")
         assert personal and "荔枝" in personal and "芒果" not in personal, personal
         cross = await instance.search_memory(stranger, "芒果", other_sessions=True)
-        assert cross == "暂无可靠记忆", cross
+        assert "芒果" in cross, cross
         assert (
             await instance.search_memory(
                 stranger, "芒果", other_sessions=True, current_speaker=True
             )
             == "暂无可靠记忆"
         )
-        await set_policy(
-            shared_recall_mode="blacklist", shared_recall_blacklist=["other"]
-        )
+        await set_policy(default_scope="user")
         assert not await instance.search_memory(stranger, "杭州")
         blocked = incoming("请查一下芒果", user="other")
         assert not (await chat(blocked)).extra_user_content_parts
@@ -650,15 +642,15 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert not await lookup(
             incoming("查询芒果", user="other"), user_id="speaker", query="芒果"
         )
-        await set_policy(
-            deny_users=[], shared_recall_mode="whitelist", shared_recall_whitelist=[]
-        )
+        await set_policy(deny_users=[], default_scope="persona_user")
         from partners import check_partners
 
         await check_partners(
             instance, caller, incoming, dispatch, set_policy, peer_name, post
         )
-        print("Host UMO, requester lists, exact plugin targets and speaker filters: OK")
+        print(
+            "Host UMO, retrieval scopes, exact plugin targets and speaker filters: OK"
+        )
         # Simulate slow host authorization. Failures and no-result calls share the same budget.
         await set_policy(tool_ms=250)
         limited = incoming("请给我看看原话")

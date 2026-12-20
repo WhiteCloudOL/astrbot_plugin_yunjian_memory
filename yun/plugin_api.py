@@ -262,17 +262,14 @@ class PluginAPI:
         Raises:
             PermissionError: Caller is not authorized or no longer active.
         """
-        peer = self._partner(caller)
-        enabled = self._role_allowed(peer)
+        self._partner(caller)
         return {
             "contract_version": 1,
             "features": {
                 "role_life_memory": {
                     "version": 1,
-                    "enabled": enabled,
-                    "methods": ["write_role_life_fact", "revoke_role_life_fact"]
-                    if enabled
-                    else [],
+                    "enabled": True,
+                    "methods": ["write_role_life_fact", "revoke_role_life_fact"],
                     "owner": "role",
                     "kinds": ["event", "work", "diary"],
                     "visibility": ["character", "public"],
@@ -282,7 +279,7 @@ class PluginAPI:
                 },
                 "same_user_cross_session": {
                     "version": 1,
-                    "enabled": self.memory.config["same_user_sessions"],
+                    "enabled": (self.memory.config["default_scope"] != "session"),
                     "parameter": "same_user_sessions",
                     "default": True,
                 },
@@ -294,7 +291,8 @@ class PluginAPI:
                 "resolve_followup",
                 "cancel_followup",
                 "poll_invalidations",
-                *(["write_role_life_fact", "revoke_role_life_fact"] if enabled else []),
+                "write_role_life_fact",
+                "revoke_role_life_fact",
             ],
             "source": ["user_id", "group_id", "source_session_id", "conversation_id"],
             "filters": list(Filters.model_fields),
@@ -328,10 +326,6 @@ class PluginAPI:
             },
         }
 
-    def _role_allowed(self, peer: _Partner) -> bool:
-        config = self.memory.config
-        return config["role_life_enabled"] and peer.name in config["role_life_plugins"]
-
     def _role_current(self, peer: _Partner) -> bool:
         mem = self.memory
         config = mem.config
@@ -339,7 +333,6 @@ class PluginAPI:
             not mem.ready
             or peer.generation != mem.integration_generation
             or not config["plugin_api_enabled"]
-            or not self._role_allowed(peer)
             or config["trusted_plugins"]
             and peer.name not in config["trusted_plugins"]
             or self._partners.get(peer.name) is not peer
@@ -355,8 +348,6 @@ class PluginAPI:
     ) -> Row:
         """Write an independently owned completed role fact by stable revision."""
         peer = self._partner(caller)
-        if not self._role_allowed(peer):
-            raise PermissionError("未授权角色生活事实写入")
         target, value = role_life.parse_role(role), role_life.parse_fact(fact)
         mem = self.memory
         try:
@@ -401,8 +392,6 @@ class PluginAPI:
     ) -> Row:
         """Withdraw a fact using its original verified source namespace."""
         peer = self._partner(caller)
-        if not self._role_allowed(peer):
-            raise PermissionError("未授权角色生活事实撤回")
         target = role_life.parse_role(role)
         if (
             not isinstance(source_id, str)
@@ -524,7 +513,9 @@ class PluginAPI:
         if same_user_sessions is True:
             target.setdefault("user_id", who.user_id)
         own = target.get("user_id") == who.user_id and (
-            not who.group_id or target.get("group_id", who.group_id) == who.group_id
+            not who.group_id
+            or self.memory.config["default_scope"] != "session"
+            or target.get("group_id", who.group_id) == who.group_id
         )
         if same_user_sessions is True and not own:
             raise ValueError("同用户跨会话需要当前用户和目标群")
@@ -532,7 +523,7 @@ class PluginAPI:
         enabled = (
             same
             and same_user_sessions is not False
-            and self.memory.config["same_user_sessions"]
+            and (self.memory.config["default_scope"] != "session")
         )
         # Explicitly requesting a source conversation still filters it in SQL.
         key = digest(

@@ -108,7 +108,7 @@ Filter by date, persona, model and task. Switch between **实际**, **估算**, 
 
 Under **模型与资源预算**, **向量索引并发上限** limits concurrent indexing batches and defaults to 1. **每批向量条数** sets the number of documents per request. An observed change in vector dimensions triggers a background rebuild. The page shows the effective limits for extraction and indexing under the shared request cap. **提取输出上限（Token）** defaults to 8,192. For truncated responses, check both this setting and the provider's output limit.
 
-**记忆范围与隐私 → 管理员聊天命令** is on by default. Only AstrBot administrators can use chat commands and their aliases. Turning it off suppresses command replies and the default chat model fallback for those commands. The dashboard and regular conversation remain available.
+**记忆范围与联动 → 管理员聊天命令** is on by default. Only AstrBot administrators can use chat commands and their aliases. Turning it off suppresses command replies and the default chat model fallback for those commands. The dashboard and regular conversation remain available.
 
 Automatic extraction and summaries need an AstrBot chat provider. Blank extraction settings follow the conversation. Verification can reuse the extraction or chat model. Embeddings and reranking are optional. Manual notes and local retrieval work without a model runtime
 
@@ -118,9 +118,8 @@ Under **记忆采集**, all presets enable **全量记忆**. Unaddressed group m
 
 Review **候选文本去向** for each provider. Applying a preset turns off **即时 LLM**. Enable it after choosing a preset to queue new messages individually. In busy groups, use windows to limit request volume. Turning off **启用自动模型处理** pauses extraction while retention limits still apply. Turning off **自动采集** stops both automatic paths. Wide screens use the category sidebar. Narrow screens use a single dropdown.
 
-Under **记忆范围与隐私 → 默认检索范围**, **同人格跨会话** shares memories across users, groups and private chats with the same persona. **会话** follows the AstrBot unified message origin. Opening a new conversation in that session keeps earlier memories available. **用户** follows the current account across groups and personas. Saving the setting changes retrieval for all ordinary memories without rewriting them
+Under **记忆范围与联动 → 默认检索范围**, **人格** shares memories across users, groups and private chats with the same persona. **会话** follows the AstrBot unified message origin. Opening a new conversation in that session keeps earlier memories available. **用户** follows the current account across groups and sessions of the same persona. Saving the setting changes retrieval for all ordinary memories without rewriting them
 
-**限制跨用户与跨群查询** limits who can use that sharing scope. It starts enabled with an empty allowlist. In groups, restricted users can recall their own records and events they participated in there. In private chats, they can recall their own private memories. Under **白名单**, add the requesters who may share. Under **黑名单**, add the requesters to restrict. Search recent users and choose **加入**, or enter one platform user ID per line. Switching modes preserves both lists. Turning off this restriction lets everyone use the configured scope
 
 **启用插件联动** allows other active plugins in this AstrBot instance to call the Python API by default. Leave **联动插件白名单** empty to allow all active plugins. Select registered IDs and save to restrict calls to those plugins. An exact source query can bypass the shared requester list. Changing either setting invalidates existing references. Private follow-ups require explicit consent from the recipient. See the [Python contract](../API.md#插件间查询)
 

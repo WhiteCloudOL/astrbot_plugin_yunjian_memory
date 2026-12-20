@@ -94,11 +94,14 @@ class WindowModel:
             self.running -= 1
 
 
-async def test_doubtful_window_finishes_once_and_releases_staged_text(tmp_path):
+async def test_paraphrased_window_finishes_once_and_releases_staged_text(tmp_path):
     class Uncertain(WindowModel):
         async def text_chat(self, **kwargs):
             self.calls.append(1)
-            scene = {"scene": "@{author}和@{friend}一起去海边潜水", "evidence": [1, 2]}
+            scene = {
+                "scene": "@{author}协助@{friend}解决了设备故障",
+                "evidence": [1, 2],
+            }
             return SimpleNamespace(
                 role="assistant", completion_text=json.dumps({"events": [scene]})
             )
@@ -118,8 +121,9 @@ async def test_doubtful_window_finishes_once_and_releases_staged_text(tmp_path):
                     break
                 await asyncio.sleep(0.01)
         assert job["state"] == "done" and not job["error"]
-        assert job["invalid"] == job["attempts"] == len(model.calls) == 1
-        assert job["processed"] == 2 and job["added"] == job["filtered"] == 0
+        assert job["invalid"] == job["filtered"] == 0
+        assert job["attempts"] == len(model.calls) == 1
+        assert job["processed"] == 2 and job["added"] == 1
         assert not await mem.db.read(
             lambda c: c.execute("SELECT 1 FROM evidence WHERE text<>''").fetchone()
         )
@@ -222,7 +226,6 @@ async def test_summary_counts_running_work_once_and_resumes_after_interruption(
         assert "小林帮我调好了琴弦" in other and "提到他人" in other
         for who in (
             replace(ME, persona_id="another"),
-            replace(ME, user_id="another"),
             replace(ME, bot_id="other"),
         ):
             assert not (
@@ -409,7 +412,7 @@ async def test_extractor_retry_records_only_specific_categories_and_recovers(tmp
     bad = {
         "evidence": 1,
         "whole": True,
-        "note": "明早要去机场",
+        "note": "@{unregistered-person}完成了一件事",
         "kind": "episode",
         "confidence": 0.95,
         "importance": 0.55,
@@ -472,7 +475,7 @@ async def test_extractor_retry_records_only_specific_categories_and_recovers(tmp
                 )
             mem.scheduler.notify()
         assert "不要输出解释或代码围栏" in prompts[1]
-        assert "上次提炼的内容无法从原话核实" in prompts[2]
+        assert "上次候选的身份、来源或格式无法确认" in prompts[2]
         assert all(bad["note"] not in p for p in prompts)
         assert prompts[0] == prompts[3]
         assert (
@@ -748,7 +751,7 @@ async def test_long_message_passages_have_one_durable_source_and_independent_che
                         **common,
                         "kind": "episode",
                         "evidence": [5],
-                        "note": "周六去海洋公园",
+                        "note": "周六准备前往公共阅览场所",
                     },
                 ]
             }
@@ -756,14 +759,14 @@ async def test_long_message_passages_have_one_durable_source_and_independent_che
 
     stats = ExtractionStats()
     proposals = await extract(job["messages"], cfg, select, stats=stats)
-    assert len(calls) == 1 and len(proposals) == 3
-    assert stats.submitted == stats.selected == 1 and stats.invalid_sources == 1
+    assert len(calls) == 1 and len(proposals) == 4
+    assert stats.submitted == stats.selected == 1 and stats.invalid_sources == 0
     assert {p.evidence_ids for p in proposals} == {(job["messages"][0].id,)}
     assert (
         await db.write(
             lambda c: queue.commit_batch(c, job, proposals, cfg, stats=stats)
         )
-        == 3
+        == 4
     )
     assert await db.read(
         lambda c: tuple(
@@ -771,7 +774,7 @@ async def test_long_message_passages_have_one_durable_source_and_independent_che
                 "SELECT count(*),count(distinct evidence_id) FROM memory_evidence"
             ).fetchone()
         )
-    ) == (3, 1)
+    ) == (4, 1)
 
 
 async def test_long_window_survives_restart_and_caps_all_persisted_outputs(tmp_path):
@@ -1005,34 +1008,21 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
             user_id="guest",
             source_session_id="adapter:GroupMessage:elsewhere",
         )
-        restricted = await mem.access(other)
-        assert not await lookup(other, "乌龙茶")
+        assert "乌龙茶" in await lookup(other, "乌龙茶")
         await asyncio.wait_for(mem.provider._counts.join(), 5)
         snapshot_before = await mem.db.read(snapshot)
         intake_epoch = mem.intake_epoch
-        await mem.configure(
-            {**mem.config, "shared_recall_whitelist": ["guest"]}, version(mem.config)
-        )
-        assert not restricted.valid and mem.intake_epoch == intake_epoch
+        permitted = await mem.access(other)
+        await change("user")
+        assert not permitted.valid and mem.intake_epoch == intake_epoch
         assert await mem.db.read(snapshot) == snapshot_before
         assert not await lookup(other, "乌龙茶")
         assert not await lookup(other, "我喜欢喝什么")
-        assert not await lookup(other, "木刻小船")
+        assert "乌龙茶" in await lookup(another, "乌龙茶")
         await change("session")
         assert not await lookup(other, "乌龙茶")
-        assert "乌龙茶" in await lookup(another, "乌龙茶")
         await change("persona_user")
-        assert not await lookup(other, "乌龙茶")
-        permitted = await mem.access(other)
-        await mem.configure(
-            {
-                **mem.config,
-                "shared_recall_mode": "blacklist",
-                "shared_recall_blacklist": ["guest"],
-            },
-            version(mem.config),
-        )
-        assert not permitted.valid and not await lookup(other, "乌龙茶")
+        assert "乌龙茶" in await lookup(other, "乌龙茶")
         assert (
             await mem.db.read(
                 lambda c: c.execute(

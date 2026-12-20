@@ -1,7 +1,7 @@
 import { expect, test as base, type Frame, type Locator } from '@playwright/test'
 import { readFileSync } from 'node:fs'
 import { identityOf } from '../src/format'
-import { sample } from './examples'
+import { jobs, sample } from './examples'
 import { Sandbox, navigate, pick } from './host'
 
 const test = base.extend<{ host: Sandbox }>({
@@ -808,7 +808,7 @@ test('strategy presets only edit the draft and retain provider, access and tool 
   await expect(f.getByText('放弃未保存的设置？')).toBeVisible()
   await button(f, '取消').click()
   await review.click()
-  await expect(f.locator('dialog')).toContainText('可能增加模型调用费用')
+  await expect(f.locator('dialog')).toContainText('模型和检索参数将影响请求量与索引更新')
   await expect(f.locator('dialog')).toContainText('4096')
   await expect(f.locator('dialog .diff').filter({ hasText: '即时 LLM' })).toHaveCount(0)
   await expect(f.locator('dialog')).toContainText('候选文本去向')
@@ -874,7 +874,7 @@ test('window processing, prompt preview, per-field reset and undo stay in the dr
   await expect(diff).toContainText('关闭')
   await expect(diff).toContainText('开启')
   await button(f, '返回编辑').click()
-  await expect(f.locator('.config')).toContainText('即时 LLM 会逐条排队')
+  await expect(f.locator('.config')).toContainText('即时 LLM 逐条整理消息')
   await button(f, '记忆提示词').click()
   const input = setting('prompt_extract').locator('textarea')
   const custom = '优先保留我的阅读经历\n不要记录临时调试动作 {keep} <script>不会执行</script>'
@@ -965,7 +965,7 @@ test('plugin calls default to all active plugins and can be restricted by regist
   await expect(field.locator('textarea')).toHaveValue('astrbot_plugin_fixture')
   await button(f, '检查并保存').click()
   await expect(f.locator('dialog')).toContainText('仅允许白名单中的 1 个插件')
-  await expect(f.locator('dialog')).toContainText('跳过共享查询名单')
+  await expect(f.locator('dialog')).toContainText('同步角色生活事实')
   await button(f, '确认保存').click()
   await expect.poll(() => host.settings.values.trusted_plugins).toEqual(['astrbot_plugin_fixture'])
   await field.locator('textarea').fill('')
@@ -978,15 +978,15 @@ test('retrieval mode applies immediately while ordinary records keep a neutral s
   await navigate(f, '设置', '.config')
   await f.getByLabel('查找设置').fill('默认检索范围')
   const field = f.locator('[data-setting=default_scope] .choice')
-  await expect(field).toContainText('同人格跨会话')
+  await expect(field).toContainText('人格')
   await pick(field, 'session')
   await expect(field).toContainText('会话')
   await pick(field, 'user')
   await button(f, '检查并保存').click()
   const dialog = f.locator('dialog')
-  await expect(dialog).toContainText('新旧普通记忆立即按新范围检索')
+  await expect(dialog).toContainText('新旧记忆立即按新检索范围查询')
   await expect(dialog).not.toContainText('访问范围或工具权限将变化')
-  await expect(dialog.locator('.diff small')).toHaveText('同人格跨会话')
+  await expect(dialog.locator('.diff small')).toHaveText('人格')
   await expect(dialog.locator('.diff span')).toHaveText('用户')
   await button(f, '确认保存').click()
   await expect(dialog).toHaveCount(0)
@@ -1001,38 +1001,20 @@ test('retrieval mode applies immediately while ordinary records keep a neutral s
   await expect(f.getByLabel('记忆范围')).toHaveAttribute('data-value', 'default')
 })
 
-test('shared recall is opt-in and keeps the two requester lists independent', async ({ host }) => {
+test('scope settings consolidate recall and role integration', async ({ host }) => {
   const f = await host.open()
   await navigate(f, '设置', '.config')
-  await button(f, '记忆范围与隐私').click()
-  const setting = (name: string) => f.locator('[data-setting=shared_recall_' + name + ']')
-  const guard = setting('restricted').getByRole('switch')
-  const mode = setting('mode').getByRole('combobox')
-  await expect(guard).toBeChecked()
-  await expect(f.getByText(/共享查询白名单为空/)).toBeVisible()
-  await expect(setting('blacklist')).toHaveCount(0)
-  const white = setting('whitelist')
-  await pick(white.getByRole('combobox'), 'mori')
-  await white.getByRole('button', { name: '加入' }).click()
-  await pick(mode, 'blacklist')
-  await expect(white).toHaveCount(0)
-  await setting('blacklist').locator('textarea').fill('ayun')
-  await guard.uncheck()
-  await expect(mode).toHaveCount(0)
-  await guard.check()
-  await pick(mode, 'whitelist')
-  await expect(white.locator('textarea')).toHaveValue('mori')
-  await button(f, '检查并保存').click()
-  await expect(f.locator('dialog')).toContainText('仅白名单中的 1 位用户')
-  await button(f, '确认保存').click()
-  await expect(f.locator('dialog')).toHaveCount(0)
-  expect(host.settings.values).toMatchObject({
-    shared_recall_restricted: true,
-    shared_recall_mode: 'whitelist',
-    shared_recall_whitelist: ['mori'],
-    shared_recall_blacklist: ['ayun'],
-    deny_users: ['private-demo'],
-  })
+  await button(f, '记忆范围与联动').click()
+  await expect(f.locator('[data-setting=same_user_sessions]')).toHaveCount(0)
+  await expect(f.locator('[data-setting=commands_enabled]')).toBeVisible()
+  await expect(f.locator('[data-setting=shared_recall_restricted]')).toHaveCount(0)
+  await expect(f.locator('[data-setting=role_life_enabled]')).toHaveCount(0)
+  await expect(f.locator('[data-setting=default_scope]')).toContainText('人格')
+  await expect(f.locator('[data-setting=trusted_plugins]')).toBeVisible()
+  await f.locator('[data-setting=plugin_api_enabled]').getByRole('switch').uncheck()
+  await expect(f.locator('[data-setting=trusted_plugins]')).toHaveCount(0)
+  await f.locator('[data-setting=plugin_api_enabled]').getByRole('switch').check()
+  await expect(f.locator('[data-setting=trusted_plugins]')).toBeVisible()
 })
 
 test('activity logging can be changed without a model or access warning', async ({ host }) => {
@@ -1127,7 +1109,7 @@ test('only one settings navigator is reachable across the responsive breakpoint'
   await expect(selector).toBeVisible()
   await expect(selector).toContainText('记忆采集')
   await pick(selector, 'privacy')
-  await expect(f.locator('.config h2').first()).toContainText('记忆范围与隐私')
+  await expect(f.locator('.config h2').first()).toContainText('记忆范围与联动')
   await input.fill('max_tokens')
   await expect(f.locator('[data-setting=max_tokens]')).toBeVisible()
   await expect(selector).toContainText('搜索结果')
@@ -1139,7 +1121,7 @@ test('only one settings navigator is reachable across the responsive breakpoint'
   await expect(groups).toBeVisible()
   await expect(input).toHaveValue('max_tokens')
   await input.clear()
-  await expect(groups.getByRole('button', { name: '记忆范围与隐私' })).toHaveAttribute(
+  await expect(groups.getByRole('button', { name: '记忆范围与联动' })).toHaveAttribute(
     'aria-pressed',
     'true',
   )
@@ -1272,6 +1254,48 @@ test('restore and index rebuild are gated, backup selection is server-provided',
   await expect
     .poll(() => host.requests('maintenance').at(-1))
     .toEqual({ action: 'remove_backup', confirm: true, name: 'example-backup.sqlite' })
+})
+
+test('failed tasks can be retried or ignored together', async ({ host }) => {
+  const original = host.answer.bind(host)
+  host.answer = (request) => {
+    const result = original(request)
+    if (request.endpoint === 'diagnostics' && result)
+      Object.assign(result, {
+        jobs: [
+          ...jobs,
+          {
+            id: 99,
+            state: 'failed',
+            kind: 'extract',
+            attempts: 3,
+            created_at: 1797530000,
+            updated_at: 1797534000,
+            error: 'ReviewProvider',
+          },
+        ],
+      })
+    return result
+  }
+  const f = await host.open()
+  await navigate(f, '设置', '.config')
+  await button(f, '维护与备份').click()
+  await button(f, '全部重试').click()
+  await button(f.getByRole('dialog'), '全部重试').click()
+  await expect
+    .poll(() => host.requests('maintenance').at(-1))
+    .toEqual({
+      action: 'retry_failed',
+      confirm: true,
+    })
+  await button(f, '全部忽略').click()
+  await button(f.getByRole('dialog'), '忽略失败任务').click()
+  await expect
+    .poll(() => host.requests('maintenance').at(-1))
+    .toEqual({
+      action: 'ignore_failed',
+      confirm: true,
+    })
 })
 
 test('model lab waits beyond three provider budgets and can discard an outstanding comparison', async ({

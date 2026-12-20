@@ -12,10 +12,10 @@ from ..access import digest
 from ..config import DEFAULTS
 from ..prompts import extraction_prompt
 from ..topics import topic_links
-from .dates import contains_time, local_time, resolve_timing, source_time, time_phrases
+from .dates import local_time, resolve_timing, source_time, time_phrases
 from .local import manual
-from .quality import clean, collectible, direct_statement, explicit_body, speaker_label
-from .synopsis import ACTOR, DoubtfulScene, UnboundCandidate, synopsis
+from .quality import clean, collectible, explicit_body, speaker_label
+from .synopsis import ACTOR, UnboundCandidate, synopsis
 from .types import KINDS, Draft, ExtractionStats, Message, OutputTruncated, Settings
 
 
@@ -140,12 +140,17 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _score(value: Any) -> float:
+    """Accept normalized scores and the common percentage representation."""
+    percent = False
     if isinstance(value, str):
         value = value.strip()
         if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,12})?%?", value):
-            value = float(value.rstrip("%")) / (100 if value.endswith("%") else 1)
-    if type(value) not in {float, int} or not 0 <= value <= 1:
+            percent = value.endswith("%")
+            value = float(value.rstrip("%"))
+    if type(value) not in {float, int} or not 0 <= value <= 100:
         raise ValueError("Invalid candidate score")
+    if percent or value > 1:
+        value /= 100
     return float(value)
 
 
@@ -185,14 +190,15 @@ def _candidate(item: dict[str, Any] | str) -> dict:
     if row.get("about") in ("reported", "other", "转述", "他人"):
         row["about"] = "third_party"
     if "target" in row:
-        if not isinstance(row["target"], str):
-            raise UnboundCandidate("Invalid subject label")
-        target = row["target"].strip()
+        target = row["target"].strip() if isinstance(row["target"], str) else ""
         if target in {"self", "本人", "对方", "我"}:
             row.pop("target")
         else:
             row["about"] = "third_party"
-            row["target"] = target
+            if target:
+                row["target"] = target
+            else:
+                row.pop("target")
     if row.get("about") == "third_party" and row.get("kind") not in (
         "core",
         "summary",
@@ -205,9 +211,12 @@ def _candidate(item: dict[str, Any] | str) -> dict:
         if row.get(key) in (None, ""):
             row[key] = default
         else:
-            row[key] = _score(row[key])
+            try:
+                row[key] = _score(row[key])
+            except ValueError:
+                row[key] = default
     if row.get("kind") is not None and not isinstance(row["kind"], str):
-        raise ValueError("Invalid memory kind")
+        row["kind"] = ""
     if isinstance(row.get("kind"), str):
         name = row["kind"].strip().lower()
         row["kind"] = {
@@ -226,6 +235,36 @@ def _candidate(item: dict[str, Any] | str) -> dict:
             "事实": "fact",
             "情绪": "emotion",
         }.get(name, name)
+    if (
+        "kind" in row
+        and row.get("kind") not in KINDS
+        and isinstance(row.get("note"), (str, list))
+    ):
+        row["kind"] = ""
+        for key in (
+            "attribute",
+            "value",
+            "plan_status",
+            "polarity",
+            "historical",
+            "entities",
+        ):
+            row.pop(key, None)
+    if "note" in row and row.get("kind") == "plan":
+        if row.get("plan_status") not in (
+            "pending",
+            "completed",
+            "cancelled",
+            "unknown",
+        ):
+            row["plan_status"] = "unknown"
+    elif "plan_status" in row and row["plan_status"] not in (
+        "pending",
+        "completed",
+        "cancelled",
+        "unknown",
+    ):
+        row.pop("plan_status")
     if "note" in row or "reply" in row:
         # A plan's text and status are the record. A generated subtype or
         # compressed label must not become a persistent revision key.
@@ -402,6 +441,7 @@ def _decode(raw: str) -> dict[str, Any]:
     if not isinstance(facts, list) or len(facts) > 128:
         raise ValueError("Invalid fact count")
     normalized = []
+    authority_rejected = False
     for item in facts:
         # A malformed descriptive field is local to its item. An attempted
         # authority or relationship override invalidates the entire response.
@@ -431,7 +471,9 @@ def _decode(raw: str) -> dict[str, Any]:
                     )
                 )
             ):
-                raise ValueError("Forbidden authority fields")
+                authority_rejected = True
+                normalized.append(None)
+                continue
         try:
             normalized.append(_candidate(item))
         except ValueError:
@@ -440,6 +482,8 @@ def _decode(raw: str) -> dict[str, Any]:
             # Preserve the original event/fact offsets. The remaining items
             # still go through the same overlap, skip and authority checks.
             normalized.append(None)
+    if authority_rejected and not any(item is not None for item in normalized):
+        raise ValueError("Forbidden authority fields")
     if isinstance(data.get("skip"), list):
         data["skip"] = [_ordinal(n) for n in data["skip"]]
     return {**data, "facts": normalized, "event_count": event_count}
@@ -547,7 +591,7 @@ def _source_span(message: Message, item: dict) -> tuple[int, int]:
 
 
 def _proposal(message: Message, item: dict, text: str) -> Draft:
-    """Authenticate a single fact against its selected source range."""
+    """Use the model decision with identity bound to its selected source."""
     kind = item["kind"]
     attribute = item.get("attribute", "")
     value = item.get("value", "")
@@ -555,9 +599,6 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
     status = item.get("plan_status", "")
     historical = item.get("historical", False)
     when = item.get("time", "")
-    verified_time = (
-        isinstance(when, str) and len(when) <= 40 and contains_time(text, when)
-    )
     if (
         type(polarity) is not int
         or polarity not in (-1, 1)
@@ -566,13 +607,14 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
         or not isinstance(status, str)
         or not isinstance(value, str)
         or len(value) > 128
-        or value not in text
-        or not verified_time
     ):
-        raise UnboundCandidate(
-            "Unverified fact fields",
-            "time" if not verified_time else "content",
-        )
+        raise UnboundCandidate("Invalid fact fields")
+    support = replace(message, text=text)
+    when = (
+        source_time(when.strip(), (support,), pending=status == "pending") or ""
+        if isinstance(when, str) and len(when) <= 48
+        else ""
+    )
     about = item.get("about", "self")
     if about not in ("self", "third_party", "interaction"):
         raise UnboundCandidate("Unknown attribution")
@@ -586,9 +628,8 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
         subject != "reported"
         or message.role != "user"
         or speaker_label(target, "") != target
-        or target not in text
     ):
-        raise UnboundCandidate("Unverified subject label")
+        target = ""
     if subject != "self" and kind not in _EXPERIENCES:
         raise UnboundCandidate("Personal fields require a first-person source")
     if subject in {"reported", "assistant"} and (attribute or value or status):
@@ -601,7 +642,6 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
             and not {"quote", "part", "whole"}.intersection(item)
             and isinstance(item.get("note"), str)
             and value.strip()
-            and value in item["note"]
         )
         if (
             kind == "preference"
@@ -612,15 +652,6 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
             attribute = "preference.like"
         if attribute not in _SLOTS[kind] or not value.strip():
             raise UnboundCandidate("Invalid fact attribute")
-        if not direct_statement(text) or (
-            not re.search(r"我|咱|本人|自己|\b(?:I|my)\b", text, re.I)
-            and re.match(
-                r"^(?!(?:平时|一向|最近|现在|以前|一直|通常|常常|喜欢|不|最|只|很|爱|偏好|常|想|更|也|已经|从来|以后))"
-                r"[\u4e00-\u9fff]{1,12}?(?:不吃|不喝|喜欢|讨厌|爱吃|爱喝|住在|叫做|名叫|生日|说过|表示)",
-                text,
-            )
-        ):
-            raise UnboundCandidate("Unverified personal attribution", "identity")
         if untyped:
             # A nonstandard slot can still describe a genuine fact. It must
             # never overwrite a preference or infer a like from a restriction.
@@ -660,69 +691,50 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
         if (
             not isinstance(name, str)
             or not 1 <= len(name) <= 40
-            or name not in text
             or not isinstance(node, str)
             or node not in _NODE_TYPES
         ):
-            raise UnboundCandidate("Unverified entity")
+            continue
+        if name not in text:
+            continue
         tags.append((name, node, "提及"))
     if kind == "relation" and value:
         people = [name for name, node, _ in tags if node == "person"]
         if len(people) != 1 or len(value) > 40 or not value.strip():
-            raise UnboundCandidate("Relationship requires one named person")
-        person = people[0]
-        attribute = f"relation.{person}"
-        tags = [
-            (name, node, value if node == "person" and polarity > 0 else label)
-            for name, node, label in tags
-        ]
+            # A missing graph label must not block the summary.
+            kind, value = "episode", ""
+        else:
+            person = people[0]
+            attribute = f"relation.{person}"
+            tags = [
+                (name, node, value if node == "person" and polarity > 0 else label)
+                for name, node, label in tags
+            ]
     confidence = _score(item.get("confidence"))
-    support = replace(message, text=text)
-    note = item.get("note")
-    if (
-        kind == "preference"
-        and isinstance(note, str)
-        and text != message.text.rstrip("。；;！!.")
-        and not ({"quote", "part", "whole"} & item.keys())
+    # An explicitly selected clause can carry an adjacent time-only phrase.
+    # An implicit whole message can contain unrelated topics and dates.
+    selected_time = when
+    if not selected_time and (
+        "part" in item
+        or "quote" in item
+        or text != message.text.strip().rstrip("。；;！!.").strip()
     ):
-        # Some providers put the habit in value and an exception in note.
-        # Keep only the model-selected, source-bound preference statement.
-        clauses = [
-            part.strip() for part in re.split(r"[，,。；;\n]", note) if value in part
-        ]
-        if (
-            len(clauses) == 1
-            and clauses[0] != note
-            and not any(
-                word in note and word not in clauses[0] for word in time_phrases(text)
-            )
-        ):
-            note = clauses[0]
-        elif (
-            value not in note
-            and polarity == -1
-            and re.search(r"不|从未|拒绝|never\b|don't\b", value, re.I)
-            and value in text
-            and len(value) >= 3
-        ):
-            note = value
+        dates = time_phrases(text)
+        if len(dates) == 1:
+            selected_time = dates[0]
     text = synopsis(
-        note,
+        item.get("note"),
         [text],
         speakers=(message,),
-        polarity=polarity,
-        required=[value, target, *(name for name, _, _ in tags)],
-        narrative=(
-            (kind in _EXPERIENCES | {"fact"} and not attribute) or kind == "plan"
-        )
-        and not tags
-        and not ({"quote", "part", "whole"} & item.keys()),
+        event_date=selected_time,
         progress=status,
     )
+    if target and target not in text:
+        target = ""
     text, event_at, target_time = resolve_timing(
         text, [support], when=when, pending=status == "pending"
     )
-    if kind == "plan" and not value:
+    if kind == "plan" and (not value or value not in support.text):
         value = text[:128]
     if message.role == "image":
         # A caption cannot grant a speaker attribute or a relationship.
@@ -803,13 +815,10 @@ def _window_note(item: dict, evidence: dict[int, Message], config: Settings) -> 
     if clean(text) != text:
         raise UnboundCandidate("Unsafe window note")
     target = item.get("target", "")
-    if target and (
-        subject != "reported"
-        or speaker_label(target, "") != target
-        or target not in text
-        or not any(target in m.text for m in messages.values())
-    ):
-        raise UnboundCandidate("Unverified reported subject")
+    if target and (subject != "reported" or speaker_label(target, "") != target):
+        target = ""
+    if target and target not in text:
+        target = ""
     text, moment, _ = resolve_timing(text, list(messages.values()), when=when or "")
     return Draft(
         text,
@@ -852,8 +861,6 @@ def _interaction(item: dict, parts: list[Message]) -> dict:
         if (
             not isinstance(value, str)
             or not value.strip()
-            or value not in note
-            or not any(value in m.text and direct_statement(m.text) for m in named)
             or not str(item.get("attribute", "")).startswith(kind + ".")
         ):
             return item
@@ -889,8 +896,11 @@ def _parse(
             and len(set(refs)) == len(refs)
         )
 
-    if not references(skip, len(evidence)):
-        raise ValueError("Invalid message reference")
+    skip = (
+        list(dict.fromkeys(ref for ref in skip if type(ref) is int and ref in evidence))
+        if isinstance(skip, list)
+        else []
+    )
     if data.get("summary", []) != []:
         # The earlier index-only syntax cannot carry a synopsis. It must
         # never duplicate its component messages or be pasted into prose.
@@ -900,14 +910,10 @@ def _parse(
     minimum = config.get("model_min_confidence", DEFAULTS["model_min_confidence"])
     limit = config.get("extract_limit", DEFAULTS["extract_limit"])
     stats.model_facts = len(facts)
-    spans: dict[int, list[tuple[int, int]]] = {}
-    conflicts: set[tuple[int, int]] = set()
-    doubtful = 0
     invalid: set[int] = set()
     omitted_ids: set[int] = set()
     unsupported: set[int] = set()
-    occupied = set(skip)
-    reserved: set[tuple[int, int]] = set()
+    reserved: set[int] = set()
     selected: list[tuple[int, int, int, Draft]] = []
     unlinked: list[tuple[int, dict]] = []
     missing: dict[int, list[tuple[int, dict]]] = {}
@@ -935,16 +941,6 @@ def _parse(
         ):
             item = _interaction(item, [evidence[r] for r in refs])
             kind = item.get("kind")
-        if (
-            kind == "plan"
-            and isinstance(item.get("note"), str)
-            and isinstance(value := item.get("value"), str)
-            and not {"quote", "part", "whole"}.intersection(item)
-            and references(refs, len(evidence))
-            and refs
-            and not any(value in evidence[r].text for r in refs)
-        ):
-            item.pop("value")
         if (
             scene
             and kind in (_EXPERIENCES | {"plan", "fact"})
@@ -975,36 +971,19 @@ def _parse(
                 continue
             item.pop("date", None)
             item.pop("weekday", None)
-            # The delivery timestamp is already authoritative. It is not a
-            # literal event-time phrase which has to occur in the message.
+            # Model time labels are optional. A failed normalization does
+            # not reject the prose or create a structured deadline.
             when = item.get("time")
-            hint_only = (
-                scene
-                or kind == "summary"
-                or (
-                    kind in _EXPERIENCES | {"fact"}
-                    and not {"quote", "whole", "part", "entities"}.intersection(item)
-                    and (not isinstance(when, str) or not time_phrases(when))
-                )
-            ) and not any(
-                item.get(key) for key in ("attribute", "value", "plan_status")
-            )
-            if isinstance(when, str):
-                equivalent = source_time(
+            equivalent = (
+                source_time(
                     when.strip(), bound, pending=item.get("plan_status") == "pending"
                 )
-                if equivalent:
-                    item["time"] = equivalent
-                elif re.fullmatch(
-                    r"\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?(?:[T ]\d{1,2}:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d)?)?|\d{1,2}:\d\d(?::\d\d)?",
-                    when.strip(),
-                ) or (
-                    hint_only and not any(contains_time(m.text, when) for m in bound)
-                ):
-                    # An event's optional hint cannot date it by itself.
-                    # Validate every time actually asserted in the note below.
-                    item.pop("time")
-            elif hint_only:
+                if isinstance(when, str) and len(when) <= 48
+                else None
+            )
+            if equivalent:
+                item["time"] = equivalent
+            else:
                 item.pop("time", None)
         if scene and (
             kind not in {"episode", "summary"}
@@ -1145,37 +1124,27 @@ def _parse(
             missing.setdefault(n, []).append((rank, item))
             continue
         except UnboundCandidate:
-            invalid.add(n)
+            unsupported.add(n)
             stats.rejected[rank] = "source"
             continue
         try:
             draft = _proposal(evidence[n], item, evidence[n].text[a:b])
-        except DoubtfulScene as exc:
-            stats.rejected[rank] = exc.reason
-            doubtful += 1
-            continue
         except ValueError as exc:
             if len(facts) == 1 and not isinstance(exc, UnboundCandidate):
                 raise
             stats.rejected[rank] = (
                 exc.reason if isinstance(exc, UnboundCandidate) else "format"
             )
-            # Keep independent candidates when a model supplies an invalid optional field.
-            # Explicit, conflicting excerpts still invalidate the span together.
-            if not {"quote", "part", "whole"}.intersection(item):
-                unsupported.add(n)
-                continue
-            conflicts.add((n, a))
-            draft = None
-        used = spans.setdefault(n, [])
-        for start, end in used:
-            if a < end and b > start:
-                conflicts.update(((n, a), (n, start)))
-        used.append((a, b))
-        if draft is None:
+            unsupported.add(n)
             continue
-        if (n, a) in conflicts:
-            stats.rejected[rank] = "overlap"
+        if any(
+            existing.evidence_ids == draft.evidence_ids
+            and existing.text == draft.text
+            and existing.polarity == draft.polarity
+            and existing.plan_status == draft.plan_status
+            for _, _, _, existing in selected
+        ):
+            stats.covered += 1
             continue
         selected.append((rank, n, a, draft))
         # A grouping may replace whole, non-structured observations only.
@@ -1188,31 +1157,19 @@ def _parse(
             or a != 0
             or evidence[n].text[b:].strip("。；;！!. ")
         ):
-            reserved.add((n, a))
+            reserved.add(rank)
 
-    # A single missing quotation can be omitted. Conflicting selectors for
-    # the same clause must not leave only the first half of a correction.
-    for n, unresolved in missing.items():
-        if spans.get(n) or n in invalid or n in unsupported:
-            invalid.add(n)
-            for rank, _ in unresolved:
-                stats.rejected[rank] = "source"
-        else:
-            unlinked.extend(unresolved)
-    for rank, n, a, _draft in selected:
-        if n in invalid or (n, a) in conflicts:
-            stats.rejected[rank] = "source" if n in invalid else "overlap"
-    selected = [
-        s for s in selected if s[1] not in invalid and (s[1], s[2]) not in conflicts
-    ]
-    personal = {n for _, n, a, _ in selected if (n, a) in reserved}
-    occupied.update(personal)
+    # A missing optional quotation can still describe the actual window.
+    # Keep that proposal unlinked and preserve separately bound candidates.
+    for unresolved in missing.values():
+        unlinked.extend(unresolved)
     survivors = {s[1] for s in selected}
-    for n in unsupported | {ref for ref, _ in conflicts}:
+    for n in unsupported:
         if n in survivors:
             omitted_ids.add(evidence[n].id)
         else:
             invalid.add(n)
+    grouped: set[int] = set()
     # Whole-window accounts take precedence over their individual lines.
     for rank, item in sorted(
         groups,
@@ -1225,15 +1182,10 @@ def _parse(
         if not references(refs, len(evidence)) or len(refs) < (1 if scene else 2):
             stats.reject(rank, "source")
             continue
-        if set(skip).intersection(refs) or (not scene and invalid.intersection(refs)):
+        if set(skip).intersection(refs):
             stats.reject(rank, "source")
             continue
         parts = [evidence[n] for n in sorted(refs)]
-        if overlap := occupied.intersection(refs):
-            # A single fact need not cover the other turns in a conversation.
-            if not (scene and overlap <= personal and len(overlap) < len(refs)):
-                stats.covered += 1
-                continue
         roles = {m.role for m in parts}
         confidence = _score(item.get("confidence"))
         importance = _score(item.get("importance"))
@@ -1249,13 +1201,6 @@ def _parse(
         ):
             stats.reject(rank, "identity")
             continue
-        if (
-            not isinstance(when, str)
-            or len(when) > 48
-            or not any(contains_time(m.text, when) for m in parts)
-        ):
-            stats.reject(rank, "time")
-            continue
         attribute = item.get("attribute", "")
         value = item.get("value", "")
         status = item.get("plan_status", "")
@@ -1266,14 +1211,7 @@ def _parse(
             status = ""
         if (
             (len({m.identity for m in parts}) > 1 and (attribute or value or status))
-            or (
-                target
-                and (
-                    roles != {"user"}
-                    or speaker_label(target, "") != target
-                    or not any(target in m.text for m in parts)
-                )
-            )
+            or (target and (roles != {"user"} or speaker_label(target, "") != target))
             or (
                 status
                 and (
@@ -1287,7 +1225,6 @@ def _parse(
             or not isinstance(status, str)
             or not isinstance(value, str)
             or len(value) > 128
-            or not any(value in m.text for m in parts)
             or (
                 item["kind"] == "plan"
                 and (
@@ -1331,15 +1268,9 @@ def _parse(
                 note,
                 [m.text for m in parts],
                 speakers=parts,
-                required=[value, target],
-                narrative=not attribute and not value,
-                event_date=when if not (attribute or value or status) else None,
+                event_date=when,
                 progress=status,
             )
-        except DoubtfulScene as exc:
-            stats.rejected[rank] = exc.reason
-            doubtful += 1
-            continue
         except UnboundCandidate as exc:
             stats.reject(rank, exc.reason)
             continue
@@ -1352,14 +1283,28 @@ def _parse(
             if item.get("about") == "third_party"
             else "interaction"
         )
-        occupied.update(refs)
-        previous = len(selected)
-        selected = [s for s in selected if s[1] not in refs or (s[1], s[2]) in reserved]
-        stats.covered += previous - len(selected)
         text, moment, target_time = resolve_timing(
             text, parts, when=when, pending=status == "pending"
         )
         source_ids = tuple(dict.fromkeys(m.id for m in parts))
+        if any(
+            d.evidence_ids == source_ids and d.text == text for _, _, _, d in selected
+        ):
+            stats.covered += 1
+            continue
+        # A summary can replace an identical component note, but a shared
+        # message reference alone does not establish duplicate content.
+        previous = len(selected)
+        selected = [
+            s
+            for s in selected
+            if s[0] in reserved
+            or s[0] in grouped
+            or s[1] not in refs
+            or s[3].text not in text
+        ]
+        stats.covered += previous - len(selected)
+        grouped.add(rank)
         selected.append(
             (
                 rank,
@@ -1388,11 +1333,17 @@ def _parse(
     seen = {draft.text for _, _, _, draft in selected}
     for rank, item in unlinked:
         try:
-            note = _window_note(item, evidence, config)
-        except DoubtfulScene as exc:
-            stats.rejected[rank] = exc.reason
-            doubtful += 1
-            continue
+            refs = item.get("evidence")
+            refs = refs if isinstance(refs, list) else [refs]
+            # Known message references remain the context even when optional
+            # quotation text cannot be located. Unlocated references use the
+            # actual window rather than guessing a speaker or a quotation.
+            context = (
+                {n: evidence[n] for n in refs}
+                if refs and references(refs, len(evidence))
+                else evidence
+            )
+            note = _window_note(item, context, config)
         except UnboundCandidate as exc:
             stats.reject(rank, exc.reason)
             continue
@@ -1409,10 +1360,13 @@ def _parse(
         else:
             stats.covered += 1
     invalid_ids = {evidence[n].id for n in invalid}
+    accepted_ids = {eid for _, _, _, draft in selected for eid in draft.origin_ids}
+    omitted_ids.update(invalid_ids & accepted_ids)
+    invalid_ids -= accepted_ids
     stats.invalid_sources = len(invalid_ids)
-    if not selected and not doubtful and (invalid or stats.summary_rejected):
+    if not selected and (invalid or stats.summary_rejected):
         raise UnboundCandidate("No valid source remains")
-    stats.omitted_parts = doubtful + len(omitted_ids - invalid_ids)
+    stats.omitted_parts = len(omitted_ids - invalid_ids)
     # Model priority decides overflow. Apply the survivors in chronological
     # order so a later revision is never overwritten by its predecessor.
     stats.limited = max(0, len(selected) - limit)

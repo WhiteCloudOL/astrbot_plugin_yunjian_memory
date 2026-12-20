@@ -586,7 +586,6 @@ async def check(
                     **settings["values"],
                     "prompt_search": "先找当前发言者的相关线索",
                     "prompt_inject": "只引用可靠片段 <线索>",
-                    "shared_recall_whitelist": [identity["user_id"]],
                 },
                 "version": settings["version"],
                 "confirm": True,
@@ -627,9 +626,7 @@ async def check(
             )
             assert settings["values"]["max_tokens"] == values["max_tokens"], preset
             assert settings["values"]["activity_log"] == "详细", preset
-            assert settings["values"]["shared_recall_whitelist"] == [
-                identity["user_id"]
-            ]
+            assert settings["values"]["default_scope"] == "persona_user"
             same = await post(
                 "lab",
                 {
@@ -650,7 +647,6 @@ async def check(
                 "bot_id",
                 "adapter_id",
                 "platform_id",
-                "group_id",
             ):
                 foreign = await post(
                     "lab",
@@ -680,7 +676,6 @@ async def check(
                 "values": {
                     **settings["values"],
                     **settings["presets"]["balanced"],
-                    "shared_recall_whitelist": [],
                     "tool_remember": True,
                 },
                 "version": settings["version"],
