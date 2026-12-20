@@ -46,6 +46,14 @@ def jobs(
             () if brief else (128 if include_failures else 0,),
         )
     ]
+    for row in results:
+        if (
+            row["total"] is None
+            and row["kind"] in {"extract", "instant"}
+            and row["state"] in {"pending", "running", "failed"}
+        ):
+            row["total"] = row["remaining"] or row["failed"] or 0
+            row["processed"] = 0
     flagged = {
         row["id"]: row
         for row in results

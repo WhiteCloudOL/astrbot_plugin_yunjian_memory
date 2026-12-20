@@ -667,6 +667,10 @@ def claim(
                     ((tail, r["id"]) for r in rows[size:]),
                 )
                 rows = rows[:size]
+                conn.execute(
+                    "UPDATE job_reports SET total=?,first_at=?,last_at=? WHERE job_id=?",
+                    (size, rows[0]["at"], rows[-1]["at"], job["id"]),
+                )
         job["identity"] = Identity.from_row(rows[0])
         job["messages"] = [_message(row) for row in rows]
         job["provider"] = rows[0]["provider"]
@@ -753,11 +757,14 @@ def finish(
             job["ticket"],
         ),
     )
-    if updated.rowcount and error and review:
+    if updated.rowcount and error and (messages := job.get("messages")):
         conn.execute(
-            "INSERT OR IGNORE INTO job_reports(job_id,total) VALUES(?,?)",
-            (job["id"], len(job.get("messages", ()))),
+            "INSERT INTO job_reports(job_id,total,first_at,last_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(job_id) DO UPDATE SET "
+            "total=excluded.total,first_at=excluded.first_at,last_at=excluded.last_at",
+            (job["id"], len(messages), messages[0].at, messages[-1].at),
         )
+    if updated.rowcount and error and review:
         conn.execute("DELETE FROM job_review WHERE job_id=?", (job["id"],))
         conn.executemany(
             "INSERT INTO job_review(job_id,reason,n) VALUES(?,?,?)",

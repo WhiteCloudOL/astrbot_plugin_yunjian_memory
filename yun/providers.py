@@ -359,8 +359,8 @@ class Providers:
                 )
             return accepted
 
-        timeout = self.config["model_timeout"]
         extraction = task == "extract"
+        timeout = self.config["extract_timeout" if extraction else "model_timeout"]
         async with (
             asyncio.timeout(None if extraction else timeout) as deadline,
             AsyncExitStack() as slots,
@@ -582,7 +582,12 @@ class Providers:
         ):
             llm = copy.copy(llm)
             llm.client = llm.client.with_options(
-                timeout=float(self.config["model_timeout"]), max_retries=0
+                timeout=float(
+                    self.config[
+                        "extract_timeout" if task == "extract" else "model_timeout"
+                    ]
+                ),
+                max_retries=0,
             )
             extra = dict(raw.get("custom_extra_body") or {})
             # DeepSeek V4 defaults to high reasoning. A window can exhaust

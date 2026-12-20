@@ -611,6 +611,107 @@ async def test_smaller_windows_and_rate_limits_cannot_reorder_or_exhaust_waiting
     await db.write(cycle)
 
 
+async def test_timed_out_window_retries_intact_without_losing_earlier_events(db):
+    """Automatic and explicit retries preserve the original event context."""
+    cfg = {**DEFAULTS, "batch_messages": 50, "extract_retries": 1}
+    now = time.time()
+    other = replace(ME, user_id="other")
+    texts = ["我在准备展览", "我帮你制作展板"] * 13 + [
+        "我在排练合唱",
+        "明天一起排练",
+    ] * 12
+
+    def capture(c):
+        for i, body in enumerate(texts):
+            assert queue.capture(
+                c,
+                (ME, other)[i % 2],
+                str(i),
+                body,
+                now - 200 + i + (60 if i >= 26 else 0),
+                cfg,
+            )
+        return queue.claim(c, extraction=True, now=now, config=cfg)
+
+    original = await db.write(capture)
+    assert len(original["messages"]) == 50
+    await db.write(lambda c: queue.finish(c, original, "ReviewTimeout", config=cfg))
+    [pending] = await db.read(jobs)
+    assert (pending["state"], pending["total"], pending["remaining"]) == (
+        "pending",
+        50,
+        50,
+    )
+    await db.write(lambda c: queue.prepare(c, cfg, time.time()))
+    automatic = await db.write(
+        lambda c: queue.claim(c, extraction=True, now=time.time() + 30, config=cfg)
+    )
+    assert automatic["id"] == original["id"] and automatic["attempts"] == 2
+    assert automatic["messages"] == original["messages"]
+    await db.write(lambda c: queue.finish(c, automatic, "ReviewTimeout", config=cfg))
+    [failed] = await db.read(jobs)
+    assert (
+        failed["state"],
+        failed["total"],
+        failed["processed"],
+        failed["failed"],
+    ) == ("failed", 50, 0, 50)
+    await db.write(lambda c: queue.retry(c, original["id"], cfg))
+    retried = await db.write(
+        lambda c: queue.claim(c, extraction=True, now=time.time(), config=cfg)
+    )
+    assert retried["messages"] == original["messages"]
+    assert retried["attempts"] == 1 and retried["id"] == original["id"]
+    assert not await db.write(
+        lambda c: queue.claim(c, extraction=True, now=time.time(), config=cfg)
+    )
+    assert await db.write(lambda c: queue.commit_batch(c, original, [], cfg)) == 0
+
+    prompts = []
+
+    async def model(prompt):
+        prompts.append(prompt)
+        rows = json.loads(prompt.splitlines()[-1])
+        return json.dumps(
+            {
+                "events": [
+                    {
+                        "scene": "@{author}准备展览，@{other}帮忙制作展板",
+                        "evidence": [r["n"] for r in rows[:26]],
+                    },
+                    {
+                        "scene": "@{author}筹备合唱排练，@{other}约明天一起练",
+                        "evidence": [r["n"] for r in rows[26:]],
+                    },
+                ],
+                "facts": [],
+            }
+        )
+
+    stats = ExtractionStats()
+    drafts = await extract(retried["messages"], cfg, model, stats=stats)
+    assert (
+        await db.write(
+            lambda c: queue.commit_batch(c, retried, drafts, cfg, stats=stats)
+        )
+        == 2
+    )
+    assert [
+        r["text"] for prompt in prompts for r in json.loads(prompt.splitlines()[-1])
+    ] == texts
+    assert all("开头、中间和结尾" in prompt for prompt in prompts)
+    assert await db.read(
+        lambda c: tuple(
+            c.execute(
+                "SELECT count(*),count(distinct evidence_id) FROM memory_evidence"
+            ).fetchone()
+        )
+    ) == (50, 50)
+    [report] = await db.read(jobs)
+    assert report["total"] == report["processed"] == 50
+    assert await db.read(queue.pending_count) == 0
+
+
 async def test_fixed_extractor_keeps_passive_messages_and_delivered_answers_in_one_window(
     db,
 ):

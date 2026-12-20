@@ -10,6 +10,26 @@ from yun.providers import ProviderBackoff, Providers, token_report
 from yun.write.types import OutputTruncated
 
 
+async def test_background_extraction_has_its_own_response_deadline(db):
+    async def slow(**kwargs):
+        await asyncio.sleep(0.08)
+        return SimpleNamespace(role="assistant", completion_text="{}")
+
+    model = SimpleNamespace(
+        meta=lambda: SimpleNamespace(id="slow", model="stub"), text_chat=slow
+    )
+    config = {
+        **DEFAULTS,
+        "extract_provider": "slow",
+        "model_timeout": 0.02,
+        "extract_timeout": 0.5,
+    }
+    provider = Providers(SimpleNamespace(get_all_providers=lambda: [model]), db, config)
+    assert await provider.complete("window", persona_id="p") == "{}"
+    with pytest.raises(TimeoutError):
+        await provider.complete("query", persona_id="p", task="deep")
+
+
 async def test_provider_startup_grace_and_empty_capped_responses(db):
     """Cold-start registry misses do not consume attempts, quota or requests."""
     available = []

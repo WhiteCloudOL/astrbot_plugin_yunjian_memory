@@ -313,7 +313,7 @@ if permit["status"] != "ok" or not permit["send"]:
 ## 设置与维护
 
 - `vector_batch` 控制单批文档数，`vector_concurrency` 控制后台批次并发，`model_concurrency` 限制所有插件模型请求。索引的 `dimension` 来自实际返回向量。未确认维度时显示 0
-- `max_window_seconds` 限制首条消息等待时间，0 跟随 `idle_seconds`。`extract_max_tokens` 限制单次提取输出，`ReviewTruncated` 表示模型报告输出截断。`extract_retries` 是首次失败后的自动重试次数，默认 2，范围 0–8。任务 `attempts` 包含首次尝试，`ready_at` 是任务最早可执行的时间戳
+- `max_window_seconds` 限制首条消息等待时间，0 跟随 `idle_seconds`。`extract_timeout` 为记忆提取独立请求时限，默认 180 秒。`extract_max_tokens` 限制单次提取输出，`ReviewTruncated` 表示模型报告输出截断。`extract_retries` 是首次失败后的自动重试次数，默认 2，范围 0–8。`ReviewTimeout` 保留完整窗口内容并按原计划重试。任务 `attempts` 包含首次尝试，`ready_at` 是任务最早可执行的时间戳
 
 - 设置接口中的 `commands_enabled` 是布尔值，默认 `true`。仅 AstrBot 管理员可以使用聊天命令及别名，关闭后云笺对命令保持静默。切换预设时保留当前值
 - `settings` {} → {schema,values,version:string,models:Model[],sessions:string[],plugins:[{value,label,hint}],presets,groups,bounds}。light、balanced、deep 是可预览的局部配置补丁。轻量和均衡使用 `hybrid`，增强使用 `deep`。模型选择、共享规则、名单内容、保留策略和日志档位保持不变。`sessions` 提供最多 500 个群聊与私聊 UMO。plugins 提供其他已启用插件的注册名和显示名。schema 为扁平字段，含 description、hint、type、options、labels、_special、default 等。groups 为 {key,title,keys,advanced} 数组，bounds 给出数值范围

@@ -16,6 +16,7 @@ from astrbot.core.provider.sources.vllm_rerank_source import VLLMRerankProvider
 async def probe(memory) -> None:
     """Check per-call deadlines and payload limits without mutating shared clients."""
     seconds = 137
+    extraction_seconds = 191
     seen = []
     models = {"timeout": 3, "id": "synthetic"}
     chat = ProviderOpenAIOfficial(
@@ -56,6 +57,7 @@ async def probe(memory) -> None:
     config = {
         **memory.config,
         "model_timeout": seconds,
+        "extract_timeout": extraction_seconds,
         "daily_calls": 6,
         "extract_interval_ms": 100,
         "extract_provider": "synthetic",
@@ -67,8 +69,11 @@ async def probe(memory) -> None:
 
     def respond(request):
         assert request.url.host == "mock.invalid"
-        assert request.extensions["timeout"]["read"] == seconds
         payload = json.loads(request.content)
+        deadline = (
+            extraction_seconds if payload.get("max_tokens") in (8192, 1700) else seconds
+        )
+        assert request.extensions["timeout"]["read"] == deadline
         if request.url.path.endswith("embeddings"):
             seen.append("embedding")
             return httpx.Response(
