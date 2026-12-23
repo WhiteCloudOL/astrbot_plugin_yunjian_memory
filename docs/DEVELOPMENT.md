@@ -53,7 +53,7 @@ uv run --no-sync python tests/integration/host_runner.py --browser
 
 ```sh
 uv run --no-sync python scripts/package.py --source
-uv run --no-sync python tests/integration/host_runner.py --browser --archive dist/astrbot_plugin_yunjian_memory-1.8.3.zip
+uv run --no-sync python tests/integration/host_runner.py --browser --archive dist/astrbot_plugin_yunjian_memory-1.8.4.zip
 ```
 
 默认 `dist` 中有运行 ZIP 和 `SHA256SUMS.txt`，传入 `--source` 另生成完整源码包。安装包只含单层插件目录、入口、元数据、配置、依赖、说明与许可、图标、运行模块及编译后的视图。压缩和展开体积各不得超过 16,000,000 字节。脚本拒绝越界路径、符号链接、可疑凭据、缺失资源和不匹配版本。人工复查仍然必要。

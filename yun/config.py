@@ -173,81 +173,205 @@ def validate(values: Mapping[str, Any], *, native: bool = False) -> dict[str, An
         values = {**DEFAULTS, **flat}
     elif set(values) != set(FIELDS):
         raise ValueError("字段不完整或含未知配置，请刷新后重试")
-    result = {}
-    for key, spec in FIELDS.items():
-        value = values[key]
-        error = f"请检查「{spec['description']}」的格式和范围"
-        match spec["type"]:
-            case "int" | "float":
-                lo, hi = BOUNDS[key]
-                if (
-                    type(value) not in (int, float)
-                    or not lo <= value <= hi
-                    or not math.isfinite(value)
-                    or (spec["type"] == "int" and type(value) is not int)
-                ):
-                    raise ValueError(error)
-            case "bool":
-                if type(value) is not bool:
-                    raise ValueError(error)
-            case "text":
-                if not isinstance(value, str):
-                    raise ValueError(error)
-                value = value.replace("\r\n", "\n").replace("\r", "\n")
-                if len(value) > spec["_max_chars"] or re.search(
-                    r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]", value
-                ):
-                    raise ValueError(error)
-                value = value.strip() or spec["default"]
-            case "string":
-                if (
-                    not isinstance(value, str)
-                    or len(value) > 256
-                    or "\0" in value
-                    or ("options" in spec and value not in spec["options"])
-                ):
-                    raise ValueError(error)
-            case "list":
-                if (
-                    not isinstance(value, list)
-                    or len(value) > 100
-                    or any(
-                        not isinstance(v, str)
-                        or not v.strip()
-                        or "\0" in v
-                        or len(v) > (4096 if key == "custom_rules" else 256)
-                        for v in value
-                    )
-                ):
-                    raise ValueError(error)
-                value = list(dict.fromkeys(x.strip() for x in value))
-                if key == "trusted_plugins" and any(
-                    not re.fullmatch(r"[\w.-]{1,128}", item) for item in value
-                ):
-                    raise ValueError("请填写精确的插件注册名，不支持通配符")
-                if key == "capture_sessions" and any(
-                    not re.fullmatch(
-                        r"[^:\s]+:(?:GroupMessage|FriendMessage):[^\x00-\x1f]+", item
-                    )
-                    for item in value
-                ):
-                    raise ValueError("采集白名单需要完整的群聊或私聊 UMO")
-                if key == "custom_rules":
-                    for item in value:
-                        try:
-                            rule = json.loads(item)
-                        except (ValueError, RecursionError) as exc:
-                            raise ValueError(error) from exc
-                        if (
-                            not isinstance(rule, dict)
-                            or set(rule) != {"from", "to"}
-                            or not all(_identifiers(v, 6) for v in rule.values())
-                        ):
-                            raise ValueError(error)
-            case _:
+    return {key: _validate_field(key, values[key]) for key in FIELDS}
+
+
+def _validate_field(key: str, value: Any) -> Any:
+    spec = FIELDS[key]
+    error = f"请检查「{spec['description']}」的格式和范围"
+    match spec["type"]:
+        case "int" | "float":
+            lo, hi = BOUNDS[key]
+            if (
+                type(value) not in (int, float)
+                or not lo <= value <= hi
+                or not math.isfinite(value)
+                or (spec["type"] == "int" and type(value) is not int)
+            ):
                 raise ValueError(error)
-        result[key] = value
-    return result
+        case "bool":
+            if type(value) is not bool:
+                raise ValueError(error)
+        case "text":
+            if not isinstance(value, str):
+                raise ValueError(error)
+            value = value.replace("\r\n", "\n").replace("\r", "\n")
+            if len(value) > spec["_max_chars"] or re.search(
+                r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]", value
+            ):
+                raise ValueError(error)
+            value = value.strip() or spec["default"]
+        case "string":
+            if (
+                not isinstance(value, str)
+                or len(value) > 256
+                or re.search(r"[\x00\ud800-\udfff]", value)
+                or ("options" in spec and value not in spec["options"])
+            ):
+                raise ValueError(error)
+        case "list":
+            if (
+                not isinstance(value, list)
+                or len(value) > 100
+                or any(
+                    not isinstance(v, str)
+                    or not v.strip()
+                    or re.search(r"[\x00\ud800-\udfff]", v)
+                    or len(v) > (4096 if key == "custom_rules" else 256)
+                    for v in value
+                )
+            ):
+                raise ValueError(error)
+            value = list(dict.fromkeys(x.strip() for x in value))
+            if key == "trusted_plugins" and any(
+                not re.fullmatch(r"[\w.-]{1,128}", item) for item in value
+            ):
+                raise ValueError("请填写精确的插件注册名，不支持通配符")
+            if key == "capture_sessions" and any(
+                not re.fullmatch(
+                    r"[^:\s]+:(?:GroupMessage|FriendMessage):[^\x00-\x1f]+", item
+                )
+                for item in value
+            ):
+                raise ValueError("采集白名单需要完整的群聊或私聊 UMO")
+            if key == "custom_rules":
+                for item in value:
+                    try:
+                        rule = json.loads(item)
+                    except (ValueError, RecursionError) as exc:
+                        raise ValueError(error) from exc
+                    if (
+                        not isinstance(rule, dict)
+                        or set(rule) != {"from", "to"}
+                        or not all(_identifiers(v, 6) for v in rule.values())
+                    ):
+                        raise ValueError(error)
+        case _:
+            raise ValueError(error)
+    return value
+
+
+def repair_native(values: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Recover malformed persisted host settings field by field.
+
+    Args:
+        values: Native nested plugin configuration received during startup.
+
+    Returns:
+        Validated flat settings and the names of fields repaired, without their
+        contents.
+    """
+    result = validate(DEFAULTS)
+    repaired: set[str] = set()
+    flat: dict[str, Any] = {}
+    for name, spec in SCHEMA.items():
+        if name not in values:
+            continue
+        value = values[name]
+        if spec["type"] != "object":
+            flat[name] = value
+        elif isinstance(value, Mapping):
+            flat.update({k: value[k] for k in spec["items"] if k in value})
+        else:
+            # A malformed group has no usable field values.
+            flat.update(dict.fromkeys(spec["items"]))
+    access_unresolved = False
+    integration_unresolved = False
+    for key, value in flat.items():
+        try:
+            normalized = _validate_field(key, value)
+            if normalized != value:
+                repaired.add(key)
+            result[key] = normalized
+            continue
+        except ValueError:
+            repaired.add(key)
+
+        spec = FIELDS[key]
+        kind = spec["type"]
+        if kind == "list":
+            candidates = value if isinstance(value, list) else [value]
+            accepted: dict[str, None] = {}
+            lost = False
+            for item in candidates:
+                if type(item) is int and key in {
+                    "allow_users",
+                    "deny_users",
+                    "allow_groups",
+                    "deny_groups",
+                }:
+                    item = str(item)
+                elif key == "custom_rules" and isinstance(item, dict):
+                    try:
+                        item = json.dumps(item, ensure_ascii=False)
+                    except (ValueError, TypeError, RecursionError):
+                        continue
+                try:
+                    [normalized] = _validate_field(key, [item])
+                except ValueError:
+                    lost |= bool(item.strip() if isinstance(item, str) else item)
+                    continue
+                accepted[normalized] = None
+            result[key] = list(accepted)[:100]
+            if key in {"allow_users", "allow_groups"} and lost and not accepted:
+                access_unresolved = True
+            if key in {"deny_users", "deny_groups", "isolated_sessions"} and (
+                lost or len(accepted) > 100
+            ):
+                access_unresolved = True
+            if key == "trusted_plugins" and lost and not accepted:
+                integration_unresolved = True
+        elif kind == "bool":
+            flag = str(value).strip().casefold()
+            if flag in {"true", "1", "on", "yes", "false", "0", "off", "no"}:
+                result[key] = flag in {"true", "1", "on", "yes"}
+            elif key == "capture_whitelist_enabled":
+                result[key] = True
+            elif key in {
+                "auto_capture",
+                "full_capture",
+                "use_llm",
+                "capture_replies",
+                "image_captions",
+                "commands_enabled",
+                "plugin_api_enabled",
+            }:
+                result[key] = False
+        elif kind in {"int", "float"} and type(value) in {str, int, float}:
+            try:
+                number = float(value)
+                if math.isfinite(number) and (kind == "float" or number.is_integer()):
+                    result[key] = _validate_field(
+                        key, int(number) if kind == "int" else number
+                    )
+            except (ValueError, OverflowError):
+                # Keep the schema default for out-of-range values, especially
+                # for retention and resource limits.
+                pass
+        elif key == "default_scope":
+            labels = dict(zip(spec["labels"], spec["options"], strict=True))
+            result[key] = (
+                labels.get(value, "session") if isinstance(value, str) else "session"
+            )
+
+    # Empty allow lists have unrestricted semantics. Keep the management UI
+    # usable when an existing restriction cannot be represented faithfully.
+    if access_unresolved or (
+        "privacy" in values and not isinstance(values["privacy"], Mapping)
+    ):
+        for key, value in {
+            "auto_capture": False,
+            "max_tokens": 0,
+            "plugin_api_enabled": False,
+            "commands_enabled": False,
+        }.items():
+            if result[key] != value:
+                repaired.add(key)
+                result[key] = value
+    if integration_unresolved and result["plugin_api_enabled"]:
+        result["plugin_api_enabled"] = False
+        repaired.add("plugin_api_enabled")
+    return validate(result), sorted(repaired)
 
 
 def nested(values: Mapping[str, Any]) -> dict:

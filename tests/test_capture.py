@@ -4,6 +4,7 @@ import json
 import time
 from dataclasses import replace
 from datetime import datetime
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,12 +12,13 @@ from yun import queue
 from yun.access import Access, Identity
 from yun.admin.stats import jobs
 from yun.backup import Backups
-from yun.config import DEFAULTS, PRESETS, nested, validate
+from yun.config import DEFAULTS, PRESETS, nested, repair_native, validate
 from yun.ledger import revoke
 from yun.maintenance import prune_retained_data
 from yun.origin import HostTurn
 from yun.recall.schema import check_indexes
 from yun.records import remember, source
+from yun.service import Memory
 from yun.write import Draft, Message, extract, local_extract
 from yun.write.extract import ReviewUnavailable
 
@@ -76,6 +78,81 @@ def test_upgrade_and_preset_changes_do_not_replace_previous_access_or_expiry():
         assert not private.can_capture(config)
         with pytest.raises(ValueError):
             validate({**config, "capture_sessions": ["同名"]})
+
+
+def test_native_config_repairs_preserve_valid_fields_and_exact_capture_targets():
+    native = nested({**DEFAULTS, "capture_whitelist_enabled": True})
+    native["capture"]["capture_sessions"] = [
+        "同名",
+        ME.source_session_id,
+        12345,
+        " demo:FriendMessage:a ",
+        ME.source_session_id,
+    ]
+    native["privacy"]["deny_users"] = [123, "blocked"]
+    native["privacy"]["allow_groups"] = ["A"]
+    native["limits"]["extract_timeout"] = "240"
+    native["limits"]["extract_concurrency"] = 99
+    native["capture"]["instant_llm"] = "false"
+    native["prompts"]["prompt_summary"] = "按人物和事件总结"
+    repaired, fields = repair_native(native)
+    assert repaired["capture_sessions"] == [
+        ME.source_session_id,
+        "demo:FriendMessage:a",
+    ]
+    assert repaired["capture_whitelist_enabled"] and ME.can_capture(repaired)
+    assert not replace(ME, user_id="blocked").can_capture(repaired)
+    assert not replace(ME, group_id="B").can_capture(repaired)
+    assert repaired["deny_users"] == ["123", "blocked"]
+    assert repaired["allow_groups"] == ["A"]
+    assert repaired["extract_timeout"] == 240
+    assert repaired["extract_concurrency"] == DEFAULTS["extract_concurrency"]
+    assert repaired["instant_llm"] is False
+    assert repaired["prompt_summary"] == "按人物和事件总结"
+    assert set(fields) == {
+        "capture_sessions",
+        "deny_users",
+        "extract_timeout",
+        "extract_concurrency",
+        "instant_llm",
+    }
+    assert repair_native(nested(repaired)) == (repaired, [])
+    with pytest.raises(ValueError):
+        validate({**repaired, "capture_sessions": ["同名"]})
+
+
+def test_native_repair_does_not_turn_invalid_restrictions_into_unrestricted_access():
+    native = nested({**DEFAULTS, "capture_whitelist_enabled": True})
+    native["capture"]["capture_sessions"] = ["unresolved-session"]
+    native["privacy"]["trusted_plugins"] = ["*"]
+    repaired, _ = repair_native(native)
+    assert repaired["capture_whitelist_enabled"] and not repaired["capture_sessions"]
+    assert not ME.can_capture(repaired)
+    assert not repaired["plugin_api_enabled"]
+
+    native["privacy"]["allow_users"] = [[1, 2]]
+    repaired, _ = repair_native(native)
+    assert not repaired["auto_capture"]
+    assert repaired["max_tokens"] == 0
+    assert not repaired["commands_enabled"] and not repaired["plugin_api_enabled"]
+
+
+async def test_failed_config_repair_save_does_not_block_plugin_startup(tmp_path):
+    class ReadOnlyConfig(dict):
+        async def save_config_async(self, updated):
+            self.update(updated)
+            raise OSError("read-only fixture")
+
+    native = ReadOnlyConfig(nested(DEFAULTS))
+    native["capture"]["capture_sessions"] = ["invalid", ME.source_session_id]
+    memory = Memory(SimpleNamespace(), native, tmp_path)
+    try:
+        await memory.open()
+        assert memory.ready
+        assert validate(native, native=True) == memory.config
+        assert memory.config["capture_sessions"] == [ME.source_session_id]
+    finally:
+        await memory.close()
 
 
 async def test_immediate_uses_the_model_even_for_obvious_facts_and_empty_decisions():

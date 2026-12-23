@@ -13,7 +13,7 @@ from astrbot.api import logger
 from . import queue, role_life
 from .access import Access, Identity, digest, require_host_access
 from .backup import Backups
-from .config import nested, validate, version
+from .config import nested, repair_native, validate, version
 from .db import Database
 from .ledger import Ledger
 from .origin import HostTurn
@@ -42,7 +42,11 @@ class Memory:
     def __init__(self, context: Any, native: Any, directory: Path) -> None:
         self.context = context
         self.native = native
-        self.config = validate(native, native=True)
+        self.config, self._config_repairs = repair_native(native)
+        if self._config_repairs:
+            # The host object must match the effective policy even if the
+            # repaired snapshot cannot subsequently be written to disk.
+            self.native.update(nested(self.config))
         self.db = Database(directory)
         self.qq = QQDirectory(context)
         self.epoch = 0
@@ -87,6 +91,21 @@ class Memory:
         async with self._lock:
             if self.ready:
                 return
+            if self._config_repairs:
+                logger.warning(
+                    "YunJian repaired configuration fields: %s",
+                    ", ".join(self._config_repairs),
+                )
+                if save := getattr(self.native, "save_config_async", None):
+                    try:
+                        if not await save(nested(self.config)):
+                            logger.warning("YunJian configuration repair was not saved")
+                    except Exception as exc:
+                        logger.warning(
+                            "YunJian configuration repair could not be saved (%s)",
+                            type(exc).__name__,
+                        )
+                self._config_repairs = []
             try:
                 await self.db.open(extract_retries=self.config["extract_retries"])
                 await self.ledger.load()

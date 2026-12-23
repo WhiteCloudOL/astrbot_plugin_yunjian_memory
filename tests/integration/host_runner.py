@@ -108,6 +108,20 @@ async def check(
     plugin = work / "data" / "plugins" / NAME
     plugin.mkdir(parents=True)
     (work / "data" / "config").mkdir()
+    config_file = work / "data" / "config" / f"{NAME}_config.json"
+    valid_session = "adapter:FriendMessage:reader"
+    config_file.write_text(
+        json.dumps(
+            {
+                "capture": {
+                    "capture_whitelist_enabled": False,
+                    "capture_sessions": ["unresolved-session", valid_session],
+                },
+                "limits": {"extract_timeout": "180"},
+            }
+        ),
+        encoding="utf-8",
+    )
     if archive is not None:
         import zipfile
 
@@ -247,6 +261,12 @@ async def check(
         assert Path(sys.modules[meta.module_path].__file__).parent == plugin
         instance = meta.star_cls
         assert instance.memory.db.path.parent == work / "data" / "plugin_data" / NAME
+        assert instance.memory.config["capture_sessions"] == [valid_session]
+        assert instance.memory.config["capture_whitelist_enabled"] is False
+        repaired = json.loads(config_file.read_text(encoding="utf-8-sig"))
+        assert repaired["capture"]["capture_sessions"] == [valid_session]
+        assert repaired["limits"]["extract_timeout"] == 180
+        print("Malformed persisted settings repaired during host loading: OK")
         assert len(context.registered_web_apis) == 1
         assert (
             len([t for t in llm_tools.func_list if t.name.startswith("yunjian_")]) == 3
