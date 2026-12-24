@@ -1600,7 +1600,16 @@ async def extract(
     if llm is None or not config.get("use_llm", True):
         stats.model_status = "unavailable"
         raise ReviewUnavailable("ReviewProvider")
-    prompt = extraction_prompt(config, rows)
+    prompt = extraction_prompt(
+        config,
+        rows,
+        onebot_group=any(
+            message.identity
+            and message.identity.platform_id == "aiocqhttp"
+            and message.identity.group_id
+            for message in evidence.values()
+        ),
+    )
     stats.attempts += 1
     try:
         response = await llm(prompt)

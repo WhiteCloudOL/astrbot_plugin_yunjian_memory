@@ -23,7 +23,9 @@ def guidance(config: Settings, field: str) -> str:
     return str(config.get(field, "")).strip() or DEFAULTS[field]
 
 
-def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> str:
+def extraction_prompt(
+    config: Settings, rows: Sequence[Mapping[str, Any]], *, onebot_group: bool = False
+) -> str:
     """Describe the evidence protocol for the current window and dashboard preview."""
     passages = any("passages" in row for row in rows)
     grouping = (len(rows) > 1 or passages) and config.get("auto_summary", True)
@@ -85,6 +87,9 @@ def extraction_prompt(config: Settings, rows: Sequence[Mapping[str, Any]]) -> st
         f"为日后聊天写相处回忆，{focus}。{scene}",
         guidance(config, "prompt_extract"),
         guidance(config, "prompt_summary") if grouping else "",
+        "按实际发言人归属。玩梗、角色扮演、假设、画图设定只概括谁在开玩笑或提设定；转述是谁的说法就写谁提到，别把它写成当事人的承诺、真实经历或外貌。后文明确纠正时合写纠正结果"
+        if onebot_group
+        else "",
         "按时间通读窗口的开头、中间和结尾，先梳理所有有内容的话题及互动，再合并同一事件。优先用条目额度覆盖不同事件，兼顾独立事实和日常交流"
         if grouping
         else "",

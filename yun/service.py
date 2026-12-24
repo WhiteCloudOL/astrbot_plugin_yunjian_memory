@@ -85,6 +85,7 @@ class Memory:
         self.recent = Cache(
             self.config["cache_size"], min(900, self.config["idle_seconds"])
         )
+        self.person_focus = Cache(self.config["cache_size"], 120)
 
     async def open(self) -> None:
         """Start workers only after a successful schema and index installation."""
@@ -150,6 +151,7 @@ class Memory:
         self.qq.clear()
         self.graph.clear()
         self.recent.clear()
+        self.person_focus.clear()
 
     async def _load_personas(self, update: Mapping[str, Any] | None = None) -> None:
         # A cancelled write may already have committed. Do not admit another
@@ -637,6 +639,7 @@ class Memory:
         start: float | None = None,
         end: float | None = None,
         excluded: tuple[int, ...] = (),
+        participant: str = "",
     ) -> Row:
         """Search once and record only confirmed active recall as reinforcement."""
         if not access.valid:
@@ -693,6 +696,7 @@ class Memory:
                 end=end,
                 summaries_only=tool,
                 omit_echo=not tool and not active_recall,
+                participant=participant,
             )
         finally:
             active_model.reset(key)

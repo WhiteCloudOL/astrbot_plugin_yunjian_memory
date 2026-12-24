@@ -370,6 +370,7 @@ class Query:
     identifiers: frozenset[tuple[str, str]] = frozenset()
     field_terms: tuple[str, ...] = ()
     topic_keys: tuple[tuple[bytes, str], ...] = ()
+    participant: str = ""
 
     def where(self, access: Access, now: float) -> tuple[str, list]:
         """Produce one parameterized visibility filter shared by all retrieval paths."""
@@ -385,6 +386,13 @@ class Query:
             args.extend((self.group_id, *access.identity.principal[:3]))
         elif self.group_only:
             clauses.append("m.group_id<>''")
+        if self.participant:
+            clauses.append(
+                "(m.user_id=? OR EXISTS (SELECT 1 FROM event_participants ep "
+                "WHERE ep.memory_id=m.id AND ep.user_id=?)) "
+                "AND m.subject NOT IN ('reported','assistant','context')"
+            )
+            args.extend((self.participant, self.participant))
         if self.other_sessions:
             who = access.identity
             if not who.source_session_id:

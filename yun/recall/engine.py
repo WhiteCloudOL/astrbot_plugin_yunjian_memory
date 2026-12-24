@@ -8,6 +8,7 @@ import math
 import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from ..access import Access, Identity, digest
@@ -174,6 +175,7 @@ class RecallEngine:
         excluded: tuple[int, ...] = (),
         summaries_only: bool = False,
         omit_echo: bool = False,
+        participant: str = "",
     ) -> dict[str, Any]:
         """Retrieve authorized evidence without writing usage or strengthening facts.
 
@@ -199,6 +201,7 @@ class RecallEngine:
             excluded: IDs shown earlier during this same event.
             summaries_only: Interpret explicit tool date bounds as event time.
             omit_echo: Remove repeated assertions individually during chat.
+            participant: Exact account from a current-group OneBot mention.
 
         Returns:
             Final context, conservative token estimate and an authorized lab trace.
@@ -268,6 +271,18 @@ class RecallEngine:
             omit_echo=omit_echo,
             zone=access.zone,
         )
+        if participant:
+            q = replace(
+                q,
+                participant=participant,
+                intent="群友印象",
+                budget=min(q.budget, 480)
+                if access.identity.platform_id == "aiocqhttp"
+                and target
+                and target == access.identity.group_id
+                else 0,
+                archive=False,
+            )
         if (
             (q.speaker or q.own_reply or q.other_sessions or q.mention or q.group_only)
             and not q.words
@@ -370,6 +385,7 @@ class RecallEngine:
             q.other_sessions,
             q.group_id,
             q.group_only,
+            q.participant,
             q.own_reply,
             q.excluded,
             q.summaries_only,

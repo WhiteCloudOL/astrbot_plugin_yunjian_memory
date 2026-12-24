@@ -27,6 +27,16 @@ _CORRECTION = re.compile(
     r"^(?:我)?(?:现在|目前|其实|已经|再也)?(?:不再|不[喝吃用]|不喜欢|改[喝吃用叫]|换[成用])"
     r"|(?:更正|纠正|说错了|记错了|请把.+改成)"
 )
+_GROUP_REPAIR = re.compile(
+    r"(?:你)?(?:是不是|是否|可能)?(?:记错|说错)(?:了|吗|吧)?|"
+    r"(?:这|那|完全|一点都|全都|都)?不对(?:啊|吧|呀|呢|哦)?|答非所问"
+)
+_IMPRESSION = re.compile(r"印象|形象|长相|长什么样|认识|了解|记得|记忆")
+_IMPRESSION_FOLLOWUP = re.compile(
+    r"(?:可以|能|帮我|再)?查(?:看|找)?(?:一?下|一查)?(?:他|她|对方|那位)?(?:的)?记忆"
+    r"|(?:别|不要|不用)用?(?:他|她|对方)?(?:的)?头像|用(?:你|聊天)?(?:的)?印象"
+)
+_GROUP_ROLE = re.compile(r"群主|群管理员")
 
 
 @dataclass(slots=True, repr=False)
@@ -140,6 +150,35 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
             "recall skipped reason=%s", "empty" if not text else "invalidated"
         )
         return
+    participant = ""
+    if arrival.platform == "aiocqhttp" and who.group_id:
+        compact = re.sub(r"[\W_]+", "", text)
+        if _GROUP_REPAIR.fullmatch(compact) or (arrival.reply and not compact):
+            if req.func_tool is not None:
+                req.func_tool.remove_tool("yunjian_search_memory")
+            memory.activity.debug("recall skipped reason=current_correction")
+            return
+        targets = {
+            str(part.qq)
+            for part in messages
+            if isinstance(part, At)
+            and str(part.qq) != arrival.bot
+            and re.fullmatch(r"[1-9][0-9]{0,19}", str(part.qq))
+        }
+        if len(targets) == 1 and _IMPRESSION.search(text):
+            participant = targets.pop()
+            memory.person_focus.put(who.thread, participant)
+        elif not targets and _IMPRESSION_FOLLOWUP.search(text):
+            participant = memory.person_focus.get(who.thread, "")
+        else:
+            memory.person_focus.put(who.thread, "")
+        if (
+            not participant
+            and _GROUP_ROLE.search(text)
+            and (_IMPRESSION.search(text) or re.search(r"是谁|哪个|哪位", text))
+        ):
+            memory.activity.debug("recall skipped reason=live_group_identity")
+            return
     recent = memory.recent.get(who.thread, ())
     if len(text) <= 768 and (collectible(text) or len(text) >= 6):
         memory.recent.put(who.thread, (*recent[-2:], text[:240]))
@@ -157,7 +196,14 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
         )
         return
     result = await memory.recall(
-        access, text, recent=recent, provider=provider, turn=turn.key, deadline=deadline
+        access,
+        "" if participant else text,
+        recent=() if participant else recent,
+        provider=provider,
+        turn=turn.key,
+        deadline=deadline,
+        group_id=who.group_id if participant else "",
+        participant=participant,
     )
     if not access.valid or time.perf_counter() >= deadline:
         memory.activity.debug("recall skipped reason=invalidated")

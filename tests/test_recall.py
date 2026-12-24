@@ -68,6 +68,49 @@ class Review:
         return self.answer
 
 
+async def test_group_impression_uses_exact_onebot_actor_and_current_group(db):
+    requester = replace(
+        ME,
+        platform_id="aiocqhttp",
+        user_id="1001",
+        group_id="2001",
+        source_session_id="device:GroupMessage:2001",
+    )
+    selected = replace(requester, user_id="1002")
+    unrelated = replace(requester, user_id="1003")
+    elsewhere = replace(
+        selected, group_id="2002", source_session_id="device:GroupMessage:2002"
+    )
+
+    def seed(c):
+        own = save(c, "own", "喜欢和朋友玩合作游戏", who=selected)
+        save(c, "rumor", "有人说他已经成了职业选手", who=selected, subject="reported")
+        save(c, "elsewhere", "其他群里的秘密任务", who=elsewhere)
+        save(c, "namesake", "同名账号擅长画画", who=unrelated)
+        return own
+
+    own = await db.write(seed)
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    result = await engine.search(
+        Access(requester, DEFAULTS),
+        "",
+        group_id=requester.group_id,
+        participant=selected.user_id,
+        now=NOW,
+    )
+    assert result["intent"] == "群友印象"
+    assert [row["id"] for row in result["selected"]] == [own]
+    assert "喜欢和朋友玩合作游戏" in result["text"]
+    refused = await engine.search(
+        Access(requester, {**DEFAULTS, "deny_users": [selected.user_id]}),
+        "",
+        group_id=requester.group_id,
+        participant=selected.user_id,
+        now=NOW,
+    )
+    assert not refused["selected"]
+
+
 @pytest.mark.parametrize(("group", "scope"), [("", "persona"), ("river", "group")])
 async def test_raw_wording_follows_exact_grants_after_rescope_and_erasure(
     db, group, scope

@@ -13,7 +13,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
     from aiocqhttp import Event
     from astrbot.api.agents import TextPart
     from astrbot.api.event import AstrMessageEvent
-    from astrbot.api.message_components import Forward, Image, Plain, Reply
+    from astrbot.api.message_components import At, Forward, Image, Plain, Reply
     from astrbot.api.provider import ProviderRequest
     from astrbot.core.message.message_event_result import (
         MessageEventResult,
@@ -111,6 +111,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         bot="robot",
         adapter="demo",
         session="",
+        platform="test",
     ):
         obj = AstrBotMessage()
         obj.type = MessageType.GROUP_MESSAGE if group else MessageType.FRIEND_MESSAGE
@@ -124,7 +125,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         if group:
             obj.group = Group(group)
         return ObservedEvent(
-            text, obj, PlatformMetadata("test", "test", adapter), obj.session_id
+            text, obj, PlatformMetadata(platform, "test", adapter), obj.session_id
         )
 
     async def read(sql, *params):
@@ -903,6 +904,42 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         from role_life import check_role_life
 
         await check_role_life(instance, caller, peer_name, incoming, set_policy, post)
+        prior_policy = settings["values"]
+        await set_policy(
+            default_scope="persona_user",
+            auto_capture=False,
+            deny_users=[],
+            deny_groups=[],
+            allow_users=[],
+            allow_groups=[],
+            max_tokens=1000,
+        )
+        room = {"group": "76543", "bot": "33333", "platform": "aiocqhttp"}
+        target = incoming("云笺 记住 喜欢合作闯关", user="11111", **room)
+        target.role = "admin"
+        await conversations.new_conversation(
+            target.unified_msg_origin, target.get_platform_id()
+        )
+        [saved] = [r async for r in instance.yunjian(target, "记住 喜欢合作闯关")]
+        assert "已记住" in saved.get_plain_text()
+        impression = incoming("画一个群友的形象", user="22222", **room)
+        impression.message_obj.message = [
+            At(qq="33333"),
+            Plain(impression.message_str),
+            At(qq="11111"),
+        ]
+        for evt in (impression, incoming("可以查一下记忆", user="22222", **room)):
+            request = await chat(evt)
+            assert any(
+                "喜欢合作闯关" in part.text for part in request.extra_user_content_parts
+            )
+        correction = incoming("一点都不对啊", user="22222", **room)
+        correction.message_obj.message.insert(
+            0, Reply(id="70", sender_id="33333", chain=[Plain("我刚才说的猜测")])
+        )
+        assert not (await chat(correction)).extra_user_content_parts
+        await set_policy(**prior_policy)
+        print("OneBot exact mention, impression follow-up and correction context: OK")
         print(
             "RespondStage delivery, failure, deduplication, attribution and summary command: OK"
         )
