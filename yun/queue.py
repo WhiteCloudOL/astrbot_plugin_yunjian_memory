@@ -698,10 +698,11 @@ def claim(
 
 
 def defer_unsent(conn: sqlite3.Connection, job: Row, delay: float) -> None:
-    """Release an unsent request without consuming an extraction attempt."""
+    """Release an unsent request without losing the previous retry instruction."""
     now = time.time()
     conn.execute(
-        "UPDATE jobs SET state='pending',attempts=max(0,attempts-1),updated_at=?,ready_at=?,ticket='',error='ProviderBackoff' "
+        "UPDATE jobs SET state='pending',attempts=max(0,attempts-1),updated_at=?,ready_at=?,ticket='',"
+        "error=CASE WHEN error='' THEN 'ProviderBackoff' ELSE error END "
         "WHERE id=? AND ticket=? AND state='running'",
         (now, now + max(1, min(3600, delay)), job["id"], job["ticket"]),
     )

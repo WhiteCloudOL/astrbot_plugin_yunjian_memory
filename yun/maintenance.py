@@ -52,17 +52,20 @@ def prune_retained_data(conn: sqlite3.Connection, now: float, config: Config) ->
     """
     if reap(conn, config, now):
         return True
-    cutoff = now - config["evidence_days"] * _DAY
+    # Open and failed rows occupy capacity but must survive until their own
+    # retention expires. Break equal platform timestamps by insertion order.
+    cutoff = (now - config["evidence_days"] * _DAY, 0)
     excess = conn.execute(
-        "SELECT at,id FROM evidence ORDER BY at DESC,id DESC LIMIT 1 OFFSET ?",
+        "SELECT at,id FROM evidence WHERE processed=1 ORDER BY at DESC,id DESC "
+        "LIMIT 1 OFFSET max(0,?-(SELECT count(*) FROM evidence WHERE processed=0))",
         (config["evidence_limit"],),
     ).fetchone()
     if excess:
-        cutoff = max(cutoff, excess[0] + 0.000001)
+        cutoff = max(cutoff, (excess[0], excess[1]))
     removed = conn.execute(
-        "DELETE FROM evidence WHERE id IN (SELECT id FROM evidence WHERE at<? "
+        "DELETE FROM evidence WHERE id IN (SELECT id FROM evidence WHERE (at,id)<=(?,?) "
         "AND processed=1 ORDER BY at,id LIMIT 256)",
-        (cutoff,),
+        cutoff,
     ).rowcount
     if removed == 256:
         return True

@@ -383,6 +383,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         ) == [{"text": "同名喜欢玩桌游和DIY", "pinned": 0}]
         reminder = incoming("请记住我叫星露", group="A")
         await asyncio.gather(dispatch(reminder), chat(reminder))
+        assert reminder.get_extra("yunjian.skip_fallback.v1") is True
         await dispatch(
             incoming(
                 reminder.message_str, group="A", key=reminder.message_obj.message_id
@@ -930,14 +931,48 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         ]
         for evt in (impression, incoming("可以查一下记忆", user="22222", **room)):
             request = await chat(evt)
+            assert evt.get_extra("yunjian.skip_fallback.v1") is True
             assert any(
                 "喜欢合作闯关" in part.text for part in request.extra_user_content_parts
             )
+        assert "喜欢合作闯关" in (
+            await instance.search_memory(impression, "合作闯关") or ""
+        )
+        assert not await instance.search_memory(
+            impression, "合作闯关", current_speaker=True
+        )
+        redirected = incoming("查一下他的记忆", user="22222", **room)
+        redirected.message_obj.message.insert(
+            0, Reply(id="66", sender_id="44444", chain=[Plain("大家好")])
+        )
+        assert not (await chat(redirected)).extra_user_content_parts
+        assert "喜欢合作闯关" not in (
+            await instance.search_memory(redirected, "合作闯关") or ""
+        )
+        self_question = incoming("你还记得我吗", user="22222", **room)
+        self_question.message_obj.message.insert(0, At(qq="11111"))
+        assert not (await chat(self_question)).extra_user_content_parts
+        for body in ("别查记忆了", "群主是谁"):
+            repeat = incoming("你对这位的印象如何", user="22222", **room)
+            repeat.message_obj.message.append(At(qq="11111"))
+            assert (await chat(repeat)).extra_user_content_parts
+            decline = incoming(body, user="22222", **room)
+            assert not (await chat(decline)).extra_user_content_parts
+            assert decline.get_extra("yunjian.skip_fallback.v1") is True
+            assert not await instance.search_memory(decline, "合作闯关")
+        ambiguous = incoming("分别说说他们的印象", user="22222", **room)
+        ambiguous.message_obj.message.extend([At(qq="11111"), At(qq="44444")])
+        assert not (await chat(ambiguous)).extra_user_content_parts
+        assert not await instance.search_memory(ambiguous, "合作闯关")
         correction = incoming("一点都不对啊", user="22222", **room)
         correction.message_obj.message.insert(
             0, Reply(id="70", sender_id="33333", chain=[Plain("我刚才说的猜测")])
         )
         assert not (await chat(correction)).extra_user_content_parts
+        assert correction.get_extra("yunjian.skip_fallback.v1") is True
+        decline = incoming("请不要查我的记忆")
+        assert not (await chat(decline)).extra_user_content_parts
+        assert not await instance.search_memory(decline, "芒果")
         await set_policy(**prior_policy)
         print("OneBot exact mention, impression follow-up and correction context: OK")
         print(

@@ -85,6 +85,14 @@ async def test_group_impression_uses_exact_onebot_actor_and_current_group(db):
     def seed(c):
         own = save(c, "own", "喜欢和朋友玩合作游戏", who=selected)
         save(c, "rumor", "有人说他已经成了职业选手", who=selected, subject="reported")
+        save(c, "caption", "头像是一位蓝发少年", who=selected, subject="image")
+        save(
+            c,
+            "alternate",
+            "和另一个角色约好明天玩游戏",
+            who=replace(selected, persona_id="alternate"),
+            scope="bot",
+        )
         save(c, "elsewhere", "其他群里的秘密任务", who=elsewhere)
         save(c, "namesake", "同名账号擅长画画", who=unrelated)
         return own
@@ -101,6 +109,7 @@ async def test_group_impression_uses_exact_onebot_actor_and_current_group(db):
     assert result["intent"] == "群友印象"
     assert [row["id"] for row in result["selected"]] == [own]
     assert "喜欢和朋友玩合作游戏" in result["text"]
+    assert "所问群友" in result["text"]
     refused = await engine.search(
         Access(requester, {**DEFAULTS, "deny_users": [selected.user_id]}),
         "",

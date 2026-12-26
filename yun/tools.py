@@ -53,6 +53,7 @@ async def tool(
     if (
         not isinstance(turn, Turn)
         or not memory.ready
+        or (action == "search" and turn.participant is None)
         or not memory.config.get("tool_" + action)
     ):
         return None
@@ -167,6 +168,14 @@ async def _invoke(
     exposed: dict[int, int] = {}
     seen: set[int] = set()
     if action == "search" and (value or current_speaker or other_sessions or group_id):
+        if turn.participant:
+            if (
+                other_sessions
+                or (group_id and group_id != who.group_id)
+                or (current_speaker and turn.participant != who.user_id)
+            ):
+                return None
+            group_id = who.group_id
         dates = [datetime.fromisoformat(v) if v else None for v in (start, end)]
         since, before = (
             v.replace(tzinfo=v.tzinfo or calendar_zone(access.zone)).timestamp()
@@ -181,13 +190,14 @@ async def _invoke(
             value[:400],
             explicit=True,
             provider=turn.provider,
-            recent=memory.recent.get(who.thread, ()),
+            recent=() if turn.participant else memory.recent.get(who.thread, ()),
             budget=remaining,
             tool=True,
             deadline=deadline,
             speaker=current_speaker,
             other_sessions=other_sessions,
             group_id=group_id,
+            participant=turn.participant or "",
             question=literal,
             start=since,
             end=before,

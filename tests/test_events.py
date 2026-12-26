@@ -36,6 +36,62 @@ AT = int(time.time()) // 86400 * 86400 - 43200
 CFG = {**DEFAULTS, "batch_messages": 4, "mode": "keyword"}
 
 
+async def test_group_questions_and_reports_cannot_replace_personal_preferences():
+    rows = [
+        Message(1, "他喜欢喝乌龙茶", AT, identity=ASK),
+        Message(2, "你喜欢喝拿铁吗？", AT + 1, identity=HELP),
+        Message(3, "我喜欢喝红茶，你喝什么？", AT + 2, identity=OTHER),
+    ]
+
+    async def model(_):
+        return json.dumps(
+            {
+                "facts": [
+                    {
+                        "evidence": n,
+                        "note": f"喜欢喝{drink}",
+                        "kind": "preference",
+                        "attribute": "preference.drink",
+                        "value": drink,
+                    }
+                    for n, drink in enumerate(("乌龙茶", "拿铁", "红茶"), 1)
+                ]
+            }
+        )
+
+    drafts = await extract(rows, CFG, model)
+    assert [(d.evidence_ids, d.value) for d in drafts] == [((3,), "红茶")]
+
+
+async def test_group_impression_distinguishes_both_speakers_with_the_same_nickname(db):
+    asker = replace(ASK, platform_id="aiocqhttp", user_id="11111")
+    helper = replace(asker, user_id="22222")
+
+    def start(c):
+        assert queue.capture(c, asker, "a", "相册打不开了", AT, CFG, label="小何")
+        assert queue.capture(c, helper, "b", "我来看看日志", AT + 1, CFG, label="小何")
+        assert queue.schedule(c, asker.window, AT + 2, CFG, force=True)
+        return queue.claim(c, extraction=True, now=AT + 2, config=CFG)
+
+    async def model(_):
+        scene = "@{11111}反馈相册故障，@{22222}帮忙检查日志"
+        return json.dumps({"events": [{"scene": scene, "evidence": [1, 2]}]})
+
+    job = await db.write(start)
+    drafts = await extract(job["messages"], CFG, model)
+    await db.write(lambda c: queue.commit_batch(c, job, drafts, CFG, now=AT + 3))
+    engine = RecallEngine(db, SimpleNamespace(fingerprint=lambda: ""), CFG)
+    result = await engine.search(
+        Access(asker, CFG),
+        "",
+        group_id=asker.group_id,
+        participant=helper.user_id,
+        now=AT + 4,
+    )
+    assert "所问群友是文中的「用户（22222）」" in result["text"]
+    assert "「用户（11111）」是当前用户" in result["text"]
+
+
 async def test_one_event_across_speakers_keeps_a_separate_personal_fact(db):
     def start(c):
         assert queue.capture(

@@ -321,6 +321,26 @@ async def test_retry_budget_survives_interruption_and_manual_requeue(db, budget)
     await db.write(exercise)
 
 
+@pytest.mark.parametrize("offset", [-1, 1])
+async def test_retention_reserves_pending_rows_and_breaks_timestamp_ties_by_id(
+    db, offset
+):
+    config = {**DEFAULTS, "evidence_limit": 100}
+
+    def exercise(c):
+        assert queue.capture(c, ME, "pending", "我喜欢喝茶", NOW + offset, config)
+        for i in range(100):
+            assert source(c, ME, str(i), "同秒到达", NOW, processed=True)
+        while prune_retained_data(c, NOW + 10, config):
+            pass
+        assert queue.pending_count(c) == 1
+        assert c.execute("SELECT count(*) FROM evidence").fetchone()[0] == 100
+        assert not c.execute("SELECT 1 FROM evidence WHERE message_id='0'").fetchone()
+        assert c.execute("SELECT 1 FROM evidence WHERE message_id='1'").fetchone()
+
+    await db.write(exercise)
+
+
 async def test_failure_capacity_retry_tickets_and_retention(db):
     config = {
         **DEFAULTS,
@@ -593,6 +613,9 @@ async def test_review_error_retry_retains_specific_diagnostic(db):
         queue.retry(c, job["id"], config)
         retry = queue.claim(c, extraction=True, now=NOW + 500, config=config)
         assert retry["attempts"] == 1 and retry["error"] == "ReviewEvidence"
+        queue.defer_unsent(c, retry, 10)
+        resumed = queue.claim(c, extraction=True, now=NOW + 600, config=config)
+        assert resumed["attempts"] == 1 and resumed["error"] == "ReviewEvidence"
         assert not c.execute(
             "SELECT 1 FROM job_review WHERE job_id=?", (job["id"],)
         ).fetchone()

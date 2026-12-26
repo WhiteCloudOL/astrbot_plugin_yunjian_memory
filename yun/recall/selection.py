@@ -626,7 +626,14 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         tags.append("所问群聊")
     elif c.other_session:
         tags.append("其他群聊" if row["group_id"] else "其他私聊")
-    if c.other_speaker:
+    if q.participant:
+        if name := row.get("_target_speaker"):
+            tags.append("所问群友是文中的「" + html.escape(name, quote=False) + "」")
+        elif "_target_speaker" in row:
+            tags.append("所问群友参与，具体署名未知")
+        else:
+            tags.append("所问群友的发言")
+    elif c.other_speaker:
         tags.append("其他用户·" + row["owner_id"][:6])
     if row["attribute"] != "profile.birthday" and (
         q.historical

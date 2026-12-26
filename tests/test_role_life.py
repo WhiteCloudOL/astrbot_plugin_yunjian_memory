@@ -69,6 +69,33 @@ async def fixture(db):
     return record, adapter, mem, role, fact
 
 
+async def test_role_context_distinguishes_check_ins_tasks_and_other_people(tmp_path):
+    db = Database(tmp_path)
+    await db.open()
+    try:
+        _, _, mem, role, fact = await fixture(db)
+        owner = role_life.verify_role(mem, role)
+        access = Access(WHO, mem.config)
+        await db.write(lambda c: role_life.write(c, mem, CALLER, role, fact, owner))
+
+        async def recall(query):
+            return await db.read(
+                lambda c: role_life.context(c, mem, access, query, 1200)
+            )
+
+        assert "玻璃杯" in await recall("你最近都忙什么呢？")
+        assert "玻璃杯" in await recall("最近你都干了啥？")
+        assert not await recall("你最近能帮我写代码吗？")
+        assert not await recall("你知道他最近做了什么吗？")
+        assert not await recall("群主做的玻璃杯怎么样？")
+        assert not await recall("你最近看过什么电影？")
+        assert not await recall("你的日记里有什么？")
+        assert not await recall("你最近做了哪些作品？")
+        assert not await recall("我做的玻璃杯你还记得吗？")
+    finally:
+        await db.close()
+
+
 async def test_role_revision_ownership_archive_restore_and_tombstone(tmp_path):
     db = Database(tmp_path)
     await db.open()

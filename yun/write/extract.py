@@ -14,7 +14,7 @@ from ..prompts import extraction_prompt
 from ..topics import topic_links
 from .dates import local_time, resolve_timing, source_time, time_phrases
 from .local import manual
-from .quality import clean, collectible, explicit_body, speaker_label
+from .quality import clean, collectible, explicit_body, speaker_label, statement_text
 from .synopsis import ACTOR, UnboundCandidate, synopsis
 from .types import KINDS, Draft, ExtractionStats, Message, OutputTruncated, Settings
 
@@ -1127,8 +1127,16 @@ def _parse(
             unsupported.add(n)
             stats.rejected[rank] = "source"
             continue
+        msg = evidence[n]
+        if kind in _SLOTS and msg.identity and msg.identity.group_id:
+            # A model may present a question or a reported preference as
+            # the author's own. Preserve an independent asserted clause.
+            span = msg.text[a:b]
+            if msg.text[b : b + 1] in ("?", "？") or not statement_text(span):
+                stats.rejected[rank] = "identity"
+                continue
         try:
-            draft = _proposal(evidence[n], item, evidence[n].text[a:b])
+            draft = _proposal(msg, item, msg.text[a:b])
         except ValueError as exc:
             if len(facts) == 1 and not isinstance(exc, UnboundCandidate):
                 raise

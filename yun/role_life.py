@@ -493,7 +493,20 @@ def context(
             re.I,
         )
     )
-    if plan.speaker or (plan.first_person and not directed):
+    if (
+        plan.speaker
+        or plan.own_reply
+        or plan.third_party
+        or plan.named_subject
+        or (plan.first_person and not directed)
+        or re.search(
+            r"(?:群主|群管理员|群友|他|她|对方)(?:的|在|今天|昨天|最近|做|写|画|去|自己)"
+            r"|(?:帮我|替我|给我)(?:写|画|做|生成|翻译|修改|整理|设计|分析|算|查)"
+            r"|\b(?:his|her|their)\b",
+            query,
+            re.I,
+        )
+    ):
         return ""
     # The event interval, exact role and allowlist are applied before ranking.
     peers = memory.config["trusted_plugins"]
@@ -519,11 +532,52 @@ def context(
     if plan.end is not None:
         sql += " AND occurred_at<?"
         args.append(plan.end)
-    features = set(terms(query)[:128])
+    # Only open check-ins can browse the timeline without a topic match.
+    # A time word in a specific request is not an invitation to list activities.
+    compact = re.sub(r"[\s，,。.!！?？]+", "", query)
+    category = re.search(
+        r"(?:你|您)(?:自己|今天|昨天|最近|刚才|上次|的|写的|画的|做的|做了|哪些|有什么){0,5}(日记|作品)",
+        compact,
+    )
+    if category:
+        sql += " AND kind=?"
+        args.append("diary" if category[1] == "日记" else "work")
+    features = set(terms(query)[:128]) - {
+        "最近",
+        "今天",
+        "昨天",
+        "刚才",
+        "什么",
+        "做了",
+        "哪些",
+        "完成",
+        "活动",
+        "我的",
+        "你的",
+        "the",
+        "you",
+        "your",
+        "what",
+        "did",
+        "have",
+        "today",
+        "yesterday",
+    }
     recent = bool(
-        re.search(
-            r"(?:你|您|自己|your)\s*.{0,16}(?:最近|今天|昨天|做了什么|活动|日记|作品|近况|what|today)",
-            query,
+        re.fullmatch(
+            r"(?:请问|说说|聊聊|我想知道|告诉我|看看|想看看|能说说)?"
+            r"(?:今天|昨天|前天|最近|刚才|这几天|这两天|上次)?(?:你|您)(?:自己)?"
+            r"(?:今天|昨天|前天|最近|刚才|这几天|这两天|上次|的|都|又|过得|在){0,4}"
+            r"(?:(?:做|干|忙|忙些|完成|去)(?:了|过|些|了些)?(?:什么|啥|哪儿|哪里|哪些事)"
+            r"|怎么样|如何|好吗|好不好|忙吗|近况|有什么新鲜事|有什么趣事"
+            r"|(?:做了|有|有什么|有哪些|做了哪些|写的|写了|画的|做的)?(?:日记|作品|活动)(?:里有什么|怎么样|有哪些)?)"
+            r"(?:了|吗|呢|呀|啊|嘛|吧|来着){0,3}",
+            compact,
+        )
+        or re.fullmatch(
+            r"(?:what (?:did you do|have you been up to)|how (?:are you|have you been))"
+            r"(?: today| yesterday| lately| recently)?[.? !]*",
+            query.strip(),
             re.I,
         )
     )
@@ -554,7 +608,7 @@ def context(
         content = " ".join((row["title"], row["summary"], row["location"]))
         hits = len(features.intersection(terms(content)))
         if hits or recent:
-            ranked.append((hits, row["occurred_at"], row, content))
+            ranked.append((0 if recent else hits, row["occurred_at"], row, content))
     output = [
         "【角色自身生活事实（subject=assistant，owner_kind=role，source_kind=partner_role_life）】",
         MEMORY_REFERENCE,

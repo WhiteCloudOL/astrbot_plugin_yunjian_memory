@@ -388,11 +388,14 @@ class Query:
             clauses.append("m.group_id<>''")
         if self.participant:
             clauses.append(
+                "m.persona_id=? AND m.source<>'window' AND "
                 "(m.user_id=? OR EXISTS (SELECT 1 FROM event_participants ep "
                 "WHERE ep.memory_id=m.id AND ep.user_id=?)) "
-                "AND m.subject NOT IN ('reported','assistant','context')"
+                "AND m.subject NOT IN ('reported','assistant','context','image')"
             )
-            args.extend((self.participant, self.participant))
+            args.extend(
+                (access.identity.persona_id, self.participant, self.participant)
+            )
         if self.other_sessions:
             who = access.identity
             if not who.source_session_id:

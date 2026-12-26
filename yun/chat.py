@@ -31,12 +31,61 @@ _GROUP_REPAIR = re.compile(
     r"(?:你)?(?:是不是|是否|可能)?(?:记错|说错)(?:了|吗|吧)?|"
     r"(?:这|那|完全|一点都|全都|都)?不对(?:啊|吧|呀|呢|哦)?|答非所问"
 )
-_IMPRESSION = re.compile(r"印象|形象|长相|长什么样|认识|了解|记得|记忆")
+_IMPRESSION = re.compile(
+    r"印象|形象|长相|长什么样|(?:认识|了解|记得)(?:他|她|这位|那位|这个人|这人|群友|吗|么|嘛|$)"
+    r"|(?:他|她|对方|这位|那位|群友)的?记忆"
+)
 _IMPRESSION_FOLLOWUP = re.compile(
-    r"(?:可以|能|帮我|再)?查(?:看|找)?(?:一?下|一查)?(?:他|她|对方|那位)?(?:的)?记忆"
-    r"|(?:别|不要|不用)用?(?:他|她|对方)?(?:的)?头像|用(?:你|聊天)?(?:的)?印象"
+    r"(?:你|可以|能|请|帮我|再|那){0,4}(?:查(?:看|找)?(?:一?下|一查|查)?"
+    r"(?:他|她|对方|那位)?的?记忆|(?:别|不要|不用)用?(?:他|她|对方)?的?头像"
+    r"|用(?:你|聊天)?的?印象)(?:吧|吗|呀|呢|啊|了)?"
 )
 _GROUP_ROLE = re.compile(r"群主|群管理员")
+_DECLINE = re.compile(
+    r"(?:别|不用|不要|不许|不必|无需|禁止|请勿|停止)(?:再|去|继续|帮我|给我|主动|自动){0,4}"
+    r"(?:查|翻|搜|调|读取|使用|用|参考|提取|检索|回忆).{0,12}(?:记忆|记录|历史|往事|以前|过去)"
+)
+
+
+def _group_target(
+    memory: Memory, who: Identity, arrival: Arrival, messages: list[Any]
+) -> str | None:
+    """Return a verified member, an ordinary query ('') or a blocked lookup (None)."""
+    compact = re.sub(r"[\W_]+", "", arrival.text)
+    focus = memory.person_focus
+    impression = bool(_IMPRESSION.search(compact))
+    followup = bool(_IMPRESSION_FOLLOWUP.fullmatch(compact))
+    if (
+        _GROUP_REPAIR.fullmatch(compact)
+        or (arrival.reply and not compact)
+        or (
+            _GROUP_ROLE.search(compact)
+            and (impression or re.search(r"是谁|谁是|哪个|哪位|是不是", compact))
+        )
+    ):
+        focus.put(who.thread, "")
+        return None
+    if impression or followup:
+        targets = {
+            str(part.qq if isinstance(part, At) else part.sender_id)
+            for part in messages
+            if isinstance(part, (At, Reply))
+        } - {arrival.bot}
+        if targets and not re.search(r"对我|我的(?:形象|长相|记忆)|记得我", compact):
+            if len(targets) != 1 or not re.fullmatch(
+                r"[1-9][0-9]{0,19}", target := targets.pop()
+            ):
+                focus.put(who.thread, "")
+                return None
+            focus.put(who.thread, target)
+            return target
+        if not targets and followup:
+            if previous := focus.get(who.thread):
+                return previous
+            if re.search(r"他|她|对方|那位", compact):
+                return None
+    focus.put(who.thread, "")
+    return ""
 
 
 @dataclass(slots=True, repr=False)
@@ -47,6 +96,7 @@ class Turn:
     key: str
     provider: str
     epoch: int
+    participant: str | None = ""
     reply_owner: Identity | None = None
     reply_to: str = ""
     delivery_candidate: int | None = None
@@ -105,6 +155,16 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
     caption = ""
     parts = req.extra_user_content_parts
     messages = event.get_messages()
+    if _DECLINE.search(text):
+        turn.participant = None
+        memory.person_focus.put(who.thread, "")
+    elif arrival.platform == "aiocqhttp" and who.group_id:
+        turn.participant = _group_target(memory, who, arrival, messages)
+    if turn.participant != "":
+        # Optional signal for context plugins. Never export the target or text.
+        event.set_extra("yunjian.skip_fallback.v1", True)
+        if turn.participant is None and req.func_tool is not None:
+            req.func_tool.remove_tool("yunjian_search_memory")
     if (
         config["image_captions"]
         and any(isinstance(c, Image) for c in messages)
@@ -130,6 +190,7 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
     requested = explicit_body(text)
     try:
         if await arrival.collect(memory, access, caption=caption, provider=provider):
+            event.set_extra("yunjian.skip_fallback.v1", True)
             turn.remembered = True
             turn.epoch = memory.epoch
             return
@@ -150,35 +211,10 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
             "recall skipped reason=%s", "empty" if not text else "invalidated"
         )
         return
-    participant = ""
-    if arrival.platform == "aiocqhttp" and who.group_id:
-        compact = re.sub(r"[\W_]+", "", text)
-        if _GROUP_REPAIR.fullmatch(compact) or (arrival.reply and not compact):
-            if req.func_tool is not None:
-                req.func_tool.remove_tool("yunjian_search_memory")
-            memory.activity.debug("recall skipped reason=current_correction")
-            return
-        targets = {
-            str(part.qq)
-            for part in messages
-            if isinstance(part, At)
-            and str(part.qq) != arrival.bot
-            and re.fullmatch(r"[1-9][0-9]{0,19}", str(part.qq))
-        }
-        if len(targets) == 1 and _IMPRESSION.search(text):
-            participant = targets.pop()
-            memory.person_focus.put(who.thread, participant)
-        elif not targets and _IMPRESSION_FOLLOWUP.search(text):
-            participant = memory.person_focus.get(who.thread, "")
-        else:
-            memory.person_focus.put(who.thread, "")
-        if (
-            not participant
-            and _GROUP_ROLE.search(text)
-            and (_IMPRESSION.search(text) or re.search(r"是谁|哪个|哪位", text))
-        ):
-            memory.activity.debug("recall skipped reason=live_group_identity")
-            return
+    participant = turn.participant
+    if participant is None:
+        memory.activity.debug("recall skipped reason=context_only")
+        return
     recent = memory.recent.get(who.thread, ())
     if len(text) <= 768 and (collectible(text) or len(text) >= 6):
         memory.recent.put(who.thread, (*recent[-2:], text[:240]))
@@ -190,6 +226,7 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
         or (_CORRECTION.search(text) and not verifying)
         or not config["max_tokens"]
     ):
+        event.set_extra("yunjian.skip_fallback.v1", True)
         memory.activity.debug(
             "recall skipped reason=%s",
             "write_only" if config["max_tokens"] else "disabled",

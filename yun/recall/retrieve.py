@@ -381,17 +381,26 @@ def hydrate(
         item["text"] = body
         item["state"] = state
         records[row["id"]] = item
-    events = [doc for doc, item in records.items() if item["_participant"]]
+    events = [
+        doc
+        for doc, item in records.items()
+        if item["_participant"] or (query.participant and item["source"] == "summary")
+    ]
     if events:
         marks = ",".join("?" for _ in events)
-        for doc, start, width, at in conn.execute(
-            f"SELECT memory_id,pos,width,said_at FROM event_speakers "
-            f"WHERE memory_id IN ({marks}) AND owner_id=?",
-            (*events, access.identity.owner),
+        for doc, user, start, width, at in conn.execute(
+            "SELECT p.memory_id,p.user_id,s.pos,s.width,s.said_at FROM event_participants p "
+            "LEFT JOIN event_speakers s USING (memory_id,owner_id) "
+            f"WHERE p.memory_id IN ({marks}) AND (p.owner_id=? OR p.user_id=?)",
+            (*events, access.identity.owner, query.participant),
         ):
             item = records[doc]
-            item["_speaker"] = item["text"][start : start + width]
-            item["_speaker_at"] = at
+            label = item["text"][start : start + width] if start is not None else ""
+            if user == query.participant:
+                item["_target_speaker"] = label
+            if label and item["_participant"] and user == access.identity.user_id:
+                item["_speaker"] = label
+                item["_speaker_at"] = at
     matched = [hit.doc for hit in paths.get("主题词", ()) if hit.doc in records]
     if matched and query.topic_keys:
         # Recheck live support on every hydration, including the final one.
