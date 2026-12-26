@@ -536,6 +536,28 @@ async def test_instant_burst_is_paced_bounded_and_preserves_per_thread_order(tmp
         await mem.close()
 
 
+async def test_revoked_jobs_do_not_stall_the_next_eligible_instant_message(tmp_path):
+    """Dropping queued work after a policy change must not wait for new traffic."""
+    model = WindowModel()
+    paused = model.instance(tmp_path, use_llm=False, instant_llm=True)
+    await paused.open()
+    try:
+        old = await paused.access(replace(ME, user_id="former"))
+        for i in range(3):
+            assert await paused.capture(old, str(i), f"此前的排队消息{i}")
+        assert await paused.capture(await paused.access(ME), "next", "我叫晨星")
+    finally:
+        await paused.close()
+    resumed = model.instance(tmp_path, instant_llm=True, deny_users=["former"])
+    await resumed.open()
+    try:
+        assert await asyncio.wait_for(model.started.get(), 3) == ["我叫晨星"]
+        assert len(model.calls) == 1
+    finally:
+        model.release.set()
+        await resumed.close()
+
+
 async def test_paused_extraction_preserves_queue_and_migrates_unsent_immediate_sources(
     tmp_path,
 ):

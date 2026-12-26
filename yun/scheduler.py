@@ -85,6 +85,18 @@ class Scheduler:
     async def _run(self, name: str, index: int = 0) -> None:
         key = f"{name}-{index}"
         signal = self._signals[name]
+        is_extract = name == "extract"
+
+        def poll(c: sqlite3.Connection) -> tuple[Row | None, bool]:
+            # A claim can discard expired or revoked rows and return no lease.
+            # Only an unchanged queue is idle. Keep one claim per transaction
+            # so a large backlog cannot monopolize the writer.
+            before = c.total_changes
+            job = queue.claim(
+                c, extraction=is_extract, now=time.time(), config=self.config
+            )
+            return job, c.total_changes != before
+
         next_tick = 0.0
         while True:
             signal.clear()
@@ -100,7 +112,6 @@ class Scheduler:
                     else:
                         delay = 30
                 else:
-                    is_extract = name == "extract"
                     if not is_extract and time.monotonic() >= next_tick:
                         next_tick = time.monotonic() + 15
                         await self.db.write(
@@ -115,19 +126,12 @@ class Scheduler:
                         or self.config["auto_capture"]
                         and self.config["use_llm"]
                     ):
-                        job = await self.db.write(
-                            lambda c, active=is_extract: queue.claim(
-                                c,
-                                extraction=active,
-                                now=time.time(),
-                                config=self.config,
-                            ),
-                            changed=False,
-                        )
+                        job, progressed = await self.db.write(poll, changed=False)
                         if job:
                             self._lease[key] = job
                             await self._perform(job)
                             self._lease.pop(key, None)
+                        if progressed:
                             delay = 0.01
             except Exception as exc:
                 category = (
