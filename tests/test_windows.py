@@ -52,10 +52,31 @@ class WindowModel:
             SimpleNamespace(get_all_providers=lambda: [self]), nested(config), tmp_path
         )
 
+    async def wait_for_commit(
+        self, memory: Memory, *, starts: int = 1, pending: int = 0
+    ) -> None:
+        """Observe outstanding model starts, then wait for the durable queue state.
+
+        Args:
+            memory: Running instance whose SQLite commits are being checked.
+            starts: Model starts not yet consumed from the notification queue.
+            pending: Expected number of unprocessed fragments.
+        """
+        # Busy Windows loops may run 10 ms timers early on a 15.625 ms clock.
+        # Count actual starts, never polling iterations, while the model is paced.
+        for _ in range(starts):
+            await self.started.get()
+        while True:
+            remaining = await memory.db.read(queue.pending_count)
+            assert remaining >= pending
+            if remaining == pending:
+                return
+            await asyncio.sleep(0.02)
+
     async def text_chat(self, **kwargs):
         rows = json.loads(kwargs["prompt"].splitlines()[-1])
         texts = [row["text"] for row in rows]
-        self.calls.append((time.monotonic(), texts))
+        self.calls.append((time.perf_counter(), texts))
         self.started.put_nowait(texts)
         self.running += 1
         self.peak = max(self.peak, self.running)
@@ -182,12 +203,8 @@ async def test_summary_counts_running_work_once_and_resumes_after_interruption(
     resumed = model.instance(tmp_path, **options)
     await resumed.open()
     try:
-        for _ in range(500):
-            if await resumed.db.read(queue.pending_count) == 1:
-                break
-            await asyncio.sleep(0.01)
-        else:
-            raise AssertionError("Interrupted run did not resume")
+        async with asyncio.timeout(5):
+            await model.wait_for_commit(resumed, pending=1)
         assert len(model.calls) == 2 and model.calls[0][1] == model.calls[1][1]
         progress = await resumed.summarize(start=False)
         assert (
@@ -232,12 +249,8 @@ async def test_summary_counts_running_work_once_and_resumes_after_interruption(
                 await resumed.recall(await resumed.access(who), "你上次说过什么")
             )["text"]
         assert "已安排整理 1" in await resumed.summarize()
-        for _ in range(500):
-            if not await resumed.db.read(queue.pending_count):
-                break
-            await asyncio.sleep(0.01)
-        else:
-            raise AssertionError("Empty model decision was not committed")
+        async with asyncio.timeout(5):
+            await model.wait_for_commit(resumed)
         assert len(model.calls) == 3
         latest = await resumed.summarize()
         assert "没有待整理" in latest and "模型未选中" in latest and "新增 0" in latest
@@ -284,12 +297,8 @@ async def test_window_and_interrupted_request_resume_exactly_once(tmp_path):
     third = model.instance(tmp_path, **cfg)
     await third.open()
     try:
-        for _ in range(500):
-            if not await third.db.read(queue.pending_count):
-                break
-            await asyncio.sleep(0.01)
-        else:
-            raise AssertionError("Durable queue did not drain")
+        async with asyncio.timeout(5):
+            await model.wait_for_commit(third)
         assert len(model.calls) == 2 and model.calls[0][1] == model.calls[1][1]
         assert model.calls[1][0] - model.calls[0][0] >= 0.40
         assert not await third.capture(await third.access(ME), "one", text)
@@ -440,7 +449,8 @@ async def test_extractor_retry_records_only_specific_categories_and_recovers(tmp
             ("ReviewJSON", "ReviewEvidence", "ReviewTimeout", ""), 1
         ):
             state = "pending" if attempt < 3 else "failed" if attempt == 3 else "done"
-            for _ in range(500):
+            deadline = time.perf_counter() + 5
+            while True:
                 tasks = await mem.db.read(jobs)
                 job = next((j for j in tasks if j["kind"] == "extract"), None)
                 if (
@@ -449,9 +459,9 @@ async def test_extractor_retry_records_only_specific_categories_and_recovers(tmp
                     and job["attempts"] == (attempt if attempt < 4 else 1)
                 ):
                     break
-                await asyncio.sleep(0.01)
-            else:
-                raise AssertionError((attempt, tasks))
+                if time.perf_counter() >= deadline:
+                    raise AssertionError((attempt, tasks))
+                await asyncio.sleep(0.02)
             assert job["error"] == reason
             assert len(prompts) == attempt
             assert all(
@@ -512,12 +522,8 @@ async def test_instant_burst_is_paced_bounded_and_preserves_per_thread_order(tmp
         assert model.peak == 2
         await mem.pause(replace(ME, user_id="4"), True)
         model.release.set()
-        for _ in range(600):
-            if not await mem.db.read(queue.pending_count):
-                break
-            await asyncio.sleep(0.01)
-        else:
-            raise AssertionError("Durable queue did not drain")
+        async with asyncio.timeout(6):
+            await model.wait_for_commit(mem, starts=6)
         times = [t for t, _ in model.calls]
         texts = [items[0] for _, items in model.calls]
         assert all(len(items) == 1 for _, items in model.calls)
@@ -1104,10 +1110,8 @@ async def test_retrieval_changes_apply_to_existing_cached_and_inflight_memories(
         assert await mem.capture(await mem.access(here), "three", "之后再聊")
         model.release.set()
         assert await asyncio.wait_for(model.started.get(), 4) == [next_one, "之后再聊"]
-        for _ in range(400):
-            if await mem.db.read(queue.pending_count) == 0:
-                break
-            await asyncio.sleep(0.01)
+        async with asyncio.timeout(4):
+            await model.wait_for_commit(mem, starts=0)
         assert await mem.db.read(queue.pending_count) == 0
         assert [m for _, m in model.calls] == [[incoming], [next_one, "之后再聊"]]
         assert await mem.db.read(
