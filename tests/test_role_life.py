@@ -14,6 +14,7 @@ from yun.backup import Backups
 from yun.config import DEFAULTS
 from yun.db import Database
 from yun.personas import Directory, catalog
+from yun.recall.text import count_tokens
 from yun.records import remember, source
 from yun.write import Draft
 
@@ -92,8 +93,96 @@ async def test_role_context_distinguishes_check_ins_tasks_and_other_people(tmp_p
         assert not await recall("你的日记里有什么？")
         assert not await recall("你最近做了哪些作品？")
         assert not await recall("我做的玻璃杯你还记得吗？")
+        assert not await recall("我的玻璃杯，你最近见过吗？")
+        assert not await recall("我建议你下次试试打磨玻璃杯")
     finally:
         await db.close()
+
+
+@pytest.fixture
+async def timeline(db, monkeypatch):
+    # The role has just passed midnight in Shanghai. The host is still on UTC.
+    now = int(datetime(2025, 1, 16, 16, 15, tzinfo=UTC).timestamp())
+    _, _, mem, role, template = await fixture(db)
+    monkeypatch.setattr(role_life, "time", SimpleNamespace(time=lambda: now))
+    owner = role_life.verify_role(mem, role)
+
+    async def record(title, summary, *, age=0, kind="event", visibility="public"):
+        at = now - age
+        fact = role_life.parse_fact(
+            template.model_dump()
+            | {
+                "source_id": role_life.payload_digest(summary),
+                "title": title,
+                "summary": summary,
+                "kind": kind,
+                "visibility": visibility,
+                "occurred_at": at,
+                "start_at": at - 30,
+                "end_at": at,
+            }
+        )
+        await db.write(lambda c: role_life.write(c, mem, CALLER, role, fact, owner))
+
+    async def recall(query, *, who=WHO, budget=1800, start=None):
+        access = Access(who, mem.config, zone="UTC")
+        return await db.read(
+            lambda c: role_life.context(c, mem, access, query, budget, start=start)
+        )
+
+    return record, recall, now
+
+
+async def test_role_project_recall_requires_topic_and_preserves_dates(timeline):
+    record, recall, now = timeline
+    await record("青白釉杯子", "杯沿釉裂了。", age=86400)
+    await record("青白釉杯子", "杯沿烧出一圈淡青。", visibility="character")
+    await record("玻璃杯子", "后来按上次建议打磨了书架。")
+    await record("生活日记", "我回顾了青白釉杯子的旧事。", kind="diary")
+    query = "我上次建议你试的青白釉杯子，后来试了吗？"
+    result = await recall(query)
+    assert "一圈淡青" in result and "釉裂" in result
+    assert "书架" not in result and "旧事" not in result
+    assert "一圈淡青" in await recall("我上次建议你试试青白釉，后来你试过了吗？")
+    assert "一圈淡青" not in await recall(query, who=replace(WHO, group_id="g"))
+    assert not await recall("我上次建议你试的水彩，后来试了吗？")
+    assert "旧事" in await recall("你的日记里记了青白釉杯子吗？")
+    follow = "你昨天釉裂的青白釉杯子今天怎么样了？"
+    result = await recall(follow)
+    assert "釉裂" in result and "一圈淡青" in result
+    assert "釉裂" not in await recall(follow, start=now - 300)
+
+
+async def test_role_habit_queries_sample_only_distinct_recent_local_activity_days(
+    timeline,
+):
+    record, recall, _ = timeline
+    await record("整理陶泥", "顺手泡了乌龙茶。")
+    await record("整理陶泥", "再次泡了乌龙茶。", age=300)
+    await record("整理陶泥", "昨天也泡了乌龙茶。", age=1800)
+    await record("整理陶泥", "在窗口内泡了乌龙茶。", age=13 * 86400)
+    await record("整理陶泥", "更早也泡了乌龙茶。", age=13 * 86400 + 1800)
+    await record("乌龙茶", "我回顾了旧事。", kind="diary", age=2 * 86400)
+    await record("乌龙茶", "我画了一幅画。", kind="work", age=3 * 86400)
+    await record("生活作息", "这两周我经常做面包。")
+    result = await recall("你这两周经常泡乌龙茶吗？")
+    assert result.count(" event：") == 3
+    assert "顺手" in result and "昨天" in result and "窗口内" in result
+    assert "面包" not in result and "旧事" not in result and "一幅画" not in result
+    today = await recall("你今天泡乌龙茶了吗？")
+    assert "顺手" in today and "昨天" not in today
+    yesterday = await recall("你昨天泡乌龙茶了吗？")
+    assert "昨天" in yesterday and "顺手" not in yesterday
+    assert not await recall("你这两周经常做什么？")
+    assert not await recall("你最近的作息怎么样？")
+
+
+async def test_role_output_never_cuts_off_the_actual_outcome(timeline):
+    record, recall, _ = timeline
+    await record("试烧陶瓷", "我准备试试青白釉，最后没有使用。")
+    full = await recall("你试烧陶瓷的结果呢？")
+    assert "最后没有使用" in full
+    assert not await recall("你试烧陶瓷的结果呢？", budget=count_tokens(full) - 40)
 
 
 async def test_role_revision_ownership_archive_restore_and_tombstone(tmp_path):

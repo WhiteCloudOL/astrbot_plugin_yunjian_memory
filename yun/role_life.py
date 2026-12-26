@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 from urllib.parse import unquote
 
@@ -21,7 +21,7 @@ from .access import Access
 from .personas import catalog, reserved_default
 from .prompts import MEMORY_REFERENCE
 from .recall.query import analyze
-from .recall.text import count_tokens, terms, truncate_tokens
+from .recall.text import count_tokens, terms
 from .records import require_room
 from .write.dates import calendar_zone
 from .write.quality import clean, collectible
@@ -30,6 +30,12 @@ Key = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Revision = Annotated[int, Field(ge=1, le=2**53 - 1)]
 Stamp = Annotated[int, Field(ge=0, lt=253402300800)]
 Identifier = Annotated[str, Field(min_length=1, max_length=256)]
+
+_ROUTINE = re.compile(
+    r"习惯|作息|经常|常常|通常|平时|时常|每(?:天|次|周|晚|早)"
+    r"|(?<![非正异日])常(?=去|做|吃|喝|泡|用|看|听|在|玩|画|写|练)"
+)
+_FORTNIGHT = re.compile(r"(?:最近|近|这|过去)(?:两|二|2)周")
 
 
 class Role(BaseModel):
@@ -476,32 +482,53 @@ def context(
     ).fetchone()
     if not binding or not binding[0]:
         return ""
-    plan = analyze(
+    now = time.time()
+    # A question about yesterday's setback and today's result spans both days.
+    timeline = re.sub(
+        r"昨天(?!\s*[至到~—])(?=.{1,48}(?:今天|后来|现在))",
+        "昨天至今天",
         query,
-        recent=(),
-        now=time.time(),
-        limit=budget,
-        explicit=True,
-        start=start,
-        end=end,
-        zone=access.zone,
+        count=1,
     )
-    directed = bool(
-        re.search(
-            r"(?:你|您)(?:自己|的|今天|昨天|最近|刚才|上次|做|写|完成|创作|去|整理)|\byour\b|\byou (?:did|made|wrote|finished)",
-            query,
-            re.I,
+
+    def local_plan(zone: str):
+        return analyze(
+            timeline,
+            recent=(),
+            now=now,
+            limit=budget,
+            explicit=True,
+            start=None,
+            end=None,
+            zone=zone,
         )
+
+    plan = local_plan(access.zone)
+    # A prior suggestion can supply the topic of a question addressed to the
+    # role. Neither a new suggestion nor a user's own project is a role fact.
+    suggested = re.search(
+        r"我(?:之前|上次|上回|当时|昨天|前天)?(?:建议|提议|推荐|提过的|提的)", query
     )
     if (
         plan.speaker
         or plan.own_reply
         or plan.third_party
         or plan.named_subject
-        or (plan.first_person and not directed)
+        or (
+            plan.first_person
+            and not (
+                suggested
+                and re.search(r"你|您", query)
+                and re.search(
+                    r"(?:试|做|用|看|采纳|尝试|完成|解决)(?:过|了|没|得|完|成)|怎么样|如何|进展",
+                    query,
+                )
+            )
+        )
         or re.search(
             r"(?:群主|群管理员|群友|他|她|对方)(?:的|在|今天|昨天|最近|做|写|画|去|自己)"
             r"|(?:帮我|替我|给我)(?:写|画|做|生成|翻译|修改|整理|设计|分析|算|查)"
+            r"|(?:下次|以后|不如你|^建议你)(?:你|再|可以|不妨|也|去){0,3}(?:试试|试一下|尝试|考虑)"
             r"|\b(?:his|her|their)\b",
             query,
             re.I,
@@ -510,7 +537,7 @@ def context(
         return ""
     # The event interval, exact role and allowlist are applied before ranking.
     peers = memory.config["trusted_plugins"]
-    sql = "SELECT r.* FROM role_life r WHERE persona_id=? AND host_key=? AND state='active' AND (scope='persona' OR (platform_id=? AND adapter_id=? AND bot_id=?))"
+    sql = "persona_id=? AND host_key=? AND state='active' AND (scope='persona' OR (platform_id=? AND adapter_id=? AND bot_id=?))"
     # Arrival.bot_id includes the host configuration profile after an escaped
     # account ID. The wire bot scope describes the actual adapter login.
     raw_bot = unquote(who.bot_id.rsplit("@", 1)[0]) if "@" in who.bot_id else who.bot_id
@@ -526,39 +553,45 @@ def context(
         args.extend(peers)
     if who.group_id:
         sql += " AND visibility='public'"
-    if plan.start is not None:
+    sql += " AND occurred_at<=? AND (end_at IS NULL OR end_at<=?)"
+    args.extend((now, now))
+    if start is not None:
         sql += " AND occurred_at>=?"
-        args.append(plan.start)
-    if plan.end is not None:
+        args.append(start)
+    if end is not None:
         sql += " AND occurred_at<?"
-        args.append(plan.end)
+        args.append(end)
     # Only open check-ins can browse the timeline without a topic match.
     # A time word in a specific request is not an invitation to list activities.
     compact = re.sub(r"[\s，,。.!！?？]+", "", query)
-    category = re.search(
-        r"(?:你|您)(?:自己|今天|昨天|最近|刚才|上次|的|写的|画的|做的|做了|哪些|有什么){0,5}(日记|作品)",
-        compact,
-    )
-    if category:
-        sql += " AND kind=?"
-        args.append("diary" if category[1] == "日记" else "work")
-    features = set(terms(query)[:128]) - {
-        "最近",
-        "今天",
-        "昨天",
-        "刚才",
-        "什么",
-        "做了",
-        "哪些",
-        "完成",
-        "活动",
-        "我的",
-        "你的",
-        "the",
-        "you",
+    routine = bool(_ROUTINE.search(query))
+    if "日记" in compact:
+        sql += " AND kind='diary'"
+    elif "作品" in compact:
+        sql += " AND kind='work'"
+    elif routine:
+        sql += " AND kind='event'"
+    else:
+        # A diary timestamp dates the retrospective, not the events inside it.
+        sql += " AND kind!='diary'"
+    topics = _ROUTINE.sub(" ", _FORTNIGHT.sub(" ", query))
+    features = {
+        term for term in plan.specific.intersection(terms(topics)) if len(term) > 1
+    } - {
+        "试试",
+        "尝试",
+        "建议",
+        "推荐",
+        "采纳",
+        "提议",
+        "进展",
+        "总算",
+        "那只",
+        "这只",
+        "作品",
+        "日记",
+        "记里",
         "your",
-        "what",
-        "did",
         "have",
         "today",
         "yesterday",
@@ -581,16 +614,50 @@ def context(
             re.I,
         )
     )
-    ranked = []
-    if not recent:
-        if not features:
+    if not recent and not features:
+        return ""
+    # Apply role-local calendar days before ranking. Explicit Unix bounds
+    # above still apply, even when the host and role have different dates.
+    local_window = routine or bool(_FORTNIGHT.search(query))
+    if plan.start is not None or local_window:
+        zones = conn.execute(
+            "SELECT DISTINCT timezone FROM role_life WHERE " + sql, args
+        ).fetchall()
+        if not zones:
             return ""
-        sql += f" AND EXISTS (SELECT 1 FROM role_life_terms t WHERE t.receipt=r.receipt AND t.term IN ({','.join('?' for _ in features)}))"
-        args.extend(sorted(features))
-        sql += f" ORDER BY (SELECT count(*) FROM role_life_terms t WHERE t.receipt=r.receipt AND t.term IN ({','.join('?' for _ in features)})) DESC,occurred_at DESC LIMIT 128"
-        args.extend(sorted(features))
+        intervals = []
+        for (name,) in zones:
+            local = (
+                plan if plan.start is None or name == access.zone else local_plan(name)
+            )
+            since = local.start or 0
+            if local_window:
+                today = datetime.fromtimestamp(now, calendar_zone(name)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                since = max(since, (today - timedelta(days=13)).timestamp())
+            intervals.append("(timezone=? AND occurred_at>=? AND occurred_at<?)")
+            args.extend((name, since, local.end if local.end is not None else now + 1))
+        sql += " AND (" + " OR ".join(intervals) + ")"
+    if recent:
+        sql = f"SELECT r.* FROM role_life r WHERE {sql} ORDER BY occurred_at DESC,receipt LIMIT 128"
     else:
-        sql += " ORDER BY occurred_at DESC LIMIT 128"
+        # One common bigram such as "杯子" is insufficient for a detailed
+        # project question. Each matching term occurs only once per receipt.
+        minimum = min(len(features), 2) if suggested or len(features) > 2 else 1
+        slots = ",".join("?" for _ in features)
+        sql = f"""SELECT r.* FROM role_life r JOIN role_life_terms t USING(receipt)
+            WHERE {sql} AND t.term IN ({slots})
+            GROUP BY r.receipt HAVING count(*)>=?
+            ORDER BY count(*) DESC,r.occurred_at DESC,r.receipt LIMIT 128"""
+        args.extend((*sorted(features), minimum))
+    header = (
+        "【角色自身生活事实（subject=assistant，owner_kind=role，source_kind=partner_role_life）】\n"
+        f"{MEMORY_REFERENCE}\n"
+        "区分准备、受阻和完成，勿据此推断谁提过建议、是否采纳、习惯或心情。"
+    )
+    lines = []
+    days = set()
     for row in conn.execute(sql, args):
         if row["scope"] == "bot" and not account_live(
             memory.context,
@@ -605,24 +672,21 @@ def context(
             ),
         ):
             continue
-        content = " ".join((row["title"], row["summary"], row["location"]))
-        hits = len(features.intersection(terms(content)))
-        if hits or recent:
-            ranked.append((0 if recent else hits, row["occurred_at"], row, content))
-    output = [
-        "【角色自身生活事实（subject=assistant，owner_kind=role，source_kind=partner_role_life）】",
-        MEMORY_REFERENCE,
-    ]
-    for _, at, row, content in sorted(ranked, key=lambda x: x[:2], reverse=True)[:4]:
-        stamp = datetime.fromtimestamp(at, calendar_zone(row["timezone"])).isoformat(
-            timespec="minutes"
+        when = datetime.fromtimestamp(
+            row["occurred_at"], calendar_zone(row["timezone"])
         )
-        line = f"- {stamp} {row['kind']}：{content}"
-        remaining = budget - count_tokens("\n".join(output) + "\n")
-        if remaining < 24:
+        if routine and when.date() in days:
+            continue
+        content = " ".join((row["title"], row["summary"], row["location"]))
+        line = f"- {when.isoformat(timespec='minutes')} {row['kind']}：{content}"
+        # Truncating a fact can keep the intention and lose a negated outcome.
+        if count_tokens("\n".join([header, *lines, line])) > budget:
+            continue
+        lines.append(line)
+        days.add(when.date())
+        if len(lines) == 4:
             break
-        output.append(truncate_tokens(line, remaining))
-    return "\n".join(output) if len(output) > 2 else ""
+    return "\n".join([header, *lines]) if lines else ""
 
 
 def listing(
