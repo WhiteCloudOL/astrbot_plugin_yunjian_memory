@@ -7,6 +7,9 @@ import {
   ArrowRight,
   BookOpen,
   ChevronRight,
+  ChevronLeft,
+  Orbit,
+  UsersRound,
   Expand,
   Filter,
   LocateFixed,
@@ -19,12 +22,13 @@ import { post, useLoad } from '../api'
 import { compact } from '../format'
 import { adjacency, nodeColor, nodeLabel, shortestPath } from '../network'
 import { nodeKinds, type GraphEdge, type NodeKind, type Routes } from '../types'
-import { changed, refreshing, personaOptions, route, showMemory } from '../workspace'
-import NetworkMap from '../components/NetworkMap.vue'
+import { changed, refreshing, personaName, personaOptions, route, showMemory } from '../workspace'
+import NetworkMap, { graphIcons } from '../components/NetworkMap.vue'
 import State from '../components/State.vue'
 
 const q = ref('')
-const persona = ref('')
+const persona = ref(route.value.filters?.persona_id || '')
+const ranked = ref(true)
 const user = ref('')
 const group = ref('')
 const compactMode = ref(false)
@@ -34,7 +38,20 @@ const target = ref('')
 const category = ref<NodeKind>()
 const filters = ref(false)
 const map = ref<InstanceType<typeof NetworkMap>>()
-const params = shallowRef<Routes['graph'][0]>({ limit: limit.value, focus: route.value.graphFocus })
+const params = shallowRef<Routes['graph'][0]>({
+  limit: limit.value,
+  focus: route.value.graphFocus,
+  persona_id: persona.value || undefined,
+})
+const countFilters = computed(
+  () =>
+    [
+      params.value.persona_id,
+      params.value.user_id,
+      params.value.group_id,
+      params.value.limit !== 80,
+    ].filter(Boolean).length,
+)
 const sources = ref<HTMLElement>()
 const inspector = ref<HTMLElement>()
 watch(selected, () => inspector.value?.scrollTo({ top: 0 }), { flush: 'post' })
@@ -78,6 +95,13 @@ const selectedNode = computed(() => byId.value.get(selected.value))
 const locationOptions = computed(() => locations('', '定位节点'))
 const targetOptions = computed(() => locations(selected.value, '选择终点'))
 const neighbors = computed(() => adjacency(visible.value?.edges ?? []))
+const directory = computed(() =>
+  ranked.value
+    ? [...nodes.value].sort(
+        (a, b) => (neighbors.value.get(b.id)?.size || 0) - (neighbors.value.get(a.id)?.size || 0),
+      )
+    : nodes.value,
+)
 const links = computed(() => {
   const result = new Map<string, GraphEdge>()
   for (const edge of visible.value?.edges ?? []) {
@@ -114,6 +138,12 @@ function choose(id: string, focus = false) {
   target.value = ''
   if (focus) map.value?.focus(id)
 }
+async function selectOnMap(id: string) {
+  choose(id)
+  if (!id || !window.matchMedia('(max-width:780px)').matches) return
+  await nextTick()
+  inspector.value?.querySelector('.selected')?.scrollIntoView({ block: 'nearest' })
+}
 async function fetchGraph(focus?: string) {
   const request = {
     q: focus ? undefined : q.value || undefined,
@@ -125,9 +155,11 @@ async function fetchGraph(focus?: string) {
     group_id: group.value || undefined,
   }
   params.value = request
+  filters.value = false
   choose('')
   await graph.run(true)
   if (params.value !== request) return
+  if (compactMode.value && !relationships.value.nodes.length) compactMode.value = false
   const next =
     focus ||
     nodes.value.find(
@@ -141,6 +173,7 @@ function reset() {
   persona.value = ''
   user.value = ''
   group.value = ''
+  limit.value = 80
   compactMode.value = false
   category.value = undefined
   void fetchGraph()
@@ -157,32 +190,155 @@ watch([changed, refreshing], async () => {
 })
 </script>
 <template>
-  <div class="page">
+  <div class="page explorer">
     <header class="page-head">
-      <div>
+      <div class="row wrap title">
         <h1>记忆图谱</h1>
-        <p>选择人物或群聊，查看共同事件、来源记忆和关联路径</p>
+        <span v-if="visible" class="badge indigo"
+          >{{ nodes.length }} 个节点 · {{ visible.edges.length }} 条连线</span
+        >
+        <span class="badge amber" v-if="visible?.truncated">仅显示局部</span>
       </div>
-      <button type="button" class="btn" :aria-expanded="filters" @click="filters = !filters">
-        <Filter />范围与数量
-      </button>
+      <div v-if="relationships.edges.length" v-rail class="segment" role="group" aria-label="图谱展示方式">
+        <UiButton :aria-pressed="!compactMode" @click="compactMode && toggleMode()"
+          ><Orbit />全部节点</UiButton
+        >
+        <UiButton
+          :aria-pressed="compactMode"
+          aria-label="只看人物与群聊"
+          @click="!compactMode && toggleMode()"
+          ><UsersRound />只看人物与群聊</UiButton
+        >
+      </div>
     </header>
-    <section class="panel graph-box stack">
-      <form class="stack" @submit.prevent="fetchGraph()">
-        <div class="row wrap">
-          <label class="search grow"
-            ><Search /><input
-              type="search"
-              v-model.trim="q"
-              maxlength="256"
-              aria-label="搜索图谱"
-              placeholder="人物、群号、项目或记忆"
-          /></label>
-          <button class="btn primary" type="submit" :disabled="graph.busy">搜索</button>
-          <button class="btn" type="button" title="清除搜索与过滤" @click="reset" :disabled="graph.busy">
-            全部
-          </button>
-          <div class="locate">
+    <section class="graph-box">
+      <div class="canvas" :aria-busy="graph.busy">
+        <div class="panel atlas">
+          <form class="criteria" @submit.prevent="fetchGraph()">
+            <div class="row controls">
+              <div class="search grow">
+                <Search /><UiInput
+                  type="search"
+                  v-model.trim="q"
+                  maxlength="256"
+                  aria-label="搜索图谱"
+                  placeholder="搜索人物、群号、项目或记忆"
+                />
+              </div>
+              <UiButton type="submit" class="btn primary" :disabled="graph.busy">搜索</UiButton>
+              <UiButton
+                type="button"
+                class="btn range"
+                :class="{ applied: countFilters }"
+                aria-label="范围与数量"
+                :aria-expanded="filters"
+                aria-controls="graph-options"
+                @click="filters = !filters"
+                ><Filter /><span>范围与数量</span><i v-if="countFilters">{{ countFilters }}</i></UiButton
+              >
+            </div>
+            <div class="expand" :class="{ open: filters }" :inert="!filters" id="graph-options">
+              <div>
+                <div class="input-line">
+                  <label class="field"
+                    >人格 ID<Choice v-model="persona" free :options="personaOptions()"
+                  /></label>
+                  <label class="field"
+                    >用户 ID<UiInput type="text" v-model.trim="user" maxlength="256" placeholder="全部用户"
+                  /></label>
+                  <label class="field"
+                    >群聊 ID<UiInput
+                      type="text"
+                      v-model.trim="group"
+                      maxlength="256"
+                      placeholder="全部群聊"
+                  /></label>
+                  <label class="field"
+                    >最多显示节点<Choice
+                      v-model="limit"
+                      :options="[30, 50, 80, 120, 180, 250].map((n) => ({ value: n, label: n + ' 个' }))"
+                  /></label>
+                  <UiButton class="btn" type="submit" :disabled="graph.busy">应用</UiButton>
+                </div>
+              </div>
+            </div>
+            <div class="kinds" role="group" aria-label="按节点类型筛选">
+              <UiButton
+                type="button"
+                title="清除搜索与过滤"
+                :aria-pressed="!category && !countFilters && !params.q"
+                @click="reset"
+                :disabled="graph.busy"
+                >全部</UiButton
+              >
+              <UiButton
+                type="button"
+                v-for="(label, k) of nodeKinds"
+                :key="k"
+                :aria-pressed="category === k"
+                @click="setKind(k)"
+                :disabled="graph.busy"
+              >
+                <i class="dot" :style="{ background: nodeColor[k] }" />{{ label }}
+              </UiButton>
+            </div>
+            <div v-if="countFilters || params.q || params.focus" class="active-limits row wrap">
+              <span v-if="params.focus" class="grow">正在查看所选节点附近的关联</span>
+              <span v-else-if="params.q" class="ellipsis" :title="params.q">搜索 · {{ params.q }}</span>
+              <span v-if="params.persona_id" class="ellipsis"
+                >角色 · {{ personaName(params.persona_id) }}</span
+              >
+              <span v-if="params.user_id" class="ellipsis">用户 · {{ params.user_id }}</span>
+              <span v-if="params.group_id" class="ellipsis">群聊 · {{ params.group_id }}</span>
+              <span v-if="params.limit !== 80">最多 {{ params.limit }} 个节点</span>
+              <UiButton v-if="params.focus" type="button" class="link" @click="fetchGraph()"
+                >返回搜索结果</UiButton
+              >
+              <UiButton v-else class="link" type="button" @click="reset"><X />清除筛选</UiButton>
+            </div>
+          </form>
+          <State v-if="!graph.value" :busy="graph.busy" :error="graph.error" @retry="graph.run()" />
+          <State
+            v-else-if="!nodes.length"
+            title="没有匹配的节点"
+            hint="为记忆添加关联人物、项目或地点，就能在这里查看它们的关系。"
+          >
+            <template #icon><Network /></template>
+            <UiButton class="link" @click="reset">清除条件</UiButton>
+          </State>
+          <template v-else-if="visible">
+            <NetworkMap
+              ref="map"
+              :graph="visible"
+              :selected="selected"
+              :neighbors="children"
+              :path="path"
+              :witnesses="witnesses"
+              :inert="graph.busy"
+              @select="selectOnMap"
+            />
+            <div class="foot row between wrap">
+              <div class="legend row wrap" v-if="relationships.edges.length">
+                <span>共同事件</span><span>群内记录</span><span>跨群参与</span>
+              </div>
+              <small class="muted">拖动平移 · 滚轮或双指缩放</small>
+            </div>
+          </template>
+        </div>
+        <aside class="panel map-menu" v-if="nodes.length" :inert="graph.busy" aria-label="节点与关联">
+          <div class="index-head">
+            <div class="row between">
+              <h2 class="row">
+                <span class="icon-tile"><Network /></span>{{ selectedNode ? '节点详情' : '节点索引' }}
+              </h2>
+              <UiButton v-if="selectedNode" class="link" aria-label="取消选择" @click="choose('')"
+                ><ChevronLeft />返回索引</UiButton
+              >
+              <div class="segment" v-else v-rail role="group" aria-label="排序">
+                <UiButton :aria-pressed="ranked" @click="ranked = true">关联数</UiButton>
+                <UiButton :aria-pressed="!ranked" @click="ranked = false">名称</UiButton>
+              </div>
+            </div>
             <Choice
               aria-label="定位节点"
               :model-value="selected"
@@ -193,288 +349,312 @@ watch([changed, refreshing], async () => {
               <template #prefix><LocateFixed class="soft" aria-hidden="true" /></template>
             </Choice>
           </div>
-        </div>
-        <div v-if="filters" class="input-line inset">
-          <label class="field">人格 ID<Choice v-model="persona" free :options="personaOptions()" /></label>
-          <label class="field"
-            >用户 ID<input type="text" v-model.trim="user" maxlength="256" placeholder="全部用户"
-          /></label>
-          <label class="field"
-            >群聊 ID<input type="text" v-model.trim="group" maxlength="256" placeholder="全部群聊"
-          /></label>
-          <label class="field"
-            >最多显示节点<Choice
-              v-model="limit"
-              :options="[30, 50, 80, 120, 180, 250].map((n) => ({ value: n, label: n + ' 个' }))"
-          /></label>
-          <button class="btn" type="submit">应用</button>
-        </div>
-      </form>
-      <div class="kinds row wrap tight">
-        <button
-          type="button"
-          v-for="(label, k) of nodeKinds"
-          :key="k"
-          :aria-pressed="category === k"
-          @click="setKind(k)"
-        >
-          <i class="dot" :style="{ background: nodeColor[k] }" />{{ label }}
-        </button>
-        <button
-          v-if="relationships.edges.length"
-          type="button"
-          class="relation-mode"
-          :aria-pressed="compactMode"
-          @click="toggleMode"
-        >
-          <Network />只看人物与群聊
-        </button>
-        <small v-if="visible" class="muted push"
-          >{{ nodes.length }} 个节点 · {{ visible.edges.length }} 条连线{{
-            visible.truncated ? ' · 仅显示局部' : ''
-          }}</small
-        >
-      </div>
-      <State v-if="!graph.value" :busy="graph.busy" :error="graph.error" @retry="graph.run()" />
-      <State
-        v-else-if="!nodes.length"
-        title="没有匹配的节点"
-        hint="记忆关联到人物、项目或地点后，就能在图谱中查看它们的关系"
-      >
-        <template #icon><Network /></template>
-        <button type="button" class="link" @click="reset">清除条件</button>
-      </State>
-      <div class="canvas" v-else-if="visible" :aria-busy="graph.busy" :inert="graph.busy">
-        <NetworkMap
-          ref="map"
-          :graph="visible"
-          :selected="selected"
-          :neighbors="children"
-          :path="path"
-          :witnesses="witnesses"
-          @select="choose"
-        />
-        <section class="inspector stack" v-if="selectedNode" ref="inspector">
-          <div class="row between">
-            <span class="badge"
-              ><i class="dot" :style="{ background: nodeColor[selectedNode.kind] }" />{{
-                nodeKinds[selectedNode.kind] || selectedNode.kind
-              }}</span
-            >
-            <button type="button" class="icon-btn ghost" aria-label="取消选择" @click="choose('')">
-              <X />
-            </button>
-          </div>
-          <h2 v-if="selectedNode.identity && isQQ(selectedNode.identity)">
-            <QQBadge
-              :identity="selectedNode.identity"
-              :group="selectedNode.kind === 'group'"
-              :size="28"
-              show-id
-            />
-          </h2>
-          <h2 v-else-if="!selectedNode.id.startsWith('m:') || !selectedNode.detail">
-            {{ compact(selectedNode.label, 160) }}
-          </h2>
-          <small
-            v-if="
-              selectedNode.kind === 'person' &&
-              selectedNode.identity &&
-              !isQQ(selectedNode.identity) &&
-              selectedNode.label !== selectedNode.identity.user_id
-            "
-            class="hint"
-            >用户 ID {{ selectedNode.identity.user_id }}</small
-          >
-          <p
-            class="pre"
-            :class="{ muted: !selectedNode.id.startsWith('m:') }"
-            v-if="
-              selectedNode.detail &&
-              (selectedNode.id.startsWith('m:') || selectedNode.detail !== selectedNode.label)
-            "
-          >
-            {{ selectedNode.detail }}
-          </p>
-          <button
-            type="button"
-            class="btn primary"
-            v-if="selectedNode.memory_id"
-            @click="showMemory(selectedNode.memory_id)"
-          >
-            <BookOpen />查看记忆
-          </button>
-          <div class="row wrap tight">
-            <button type="button" class="btn small grow" @click="map?.focus(selected)">
-              <LocateFixed />聚焦
-            </button>
-            <button type="button" class="btn small grow" @click="fetchGraph(selected)">
-              <Expand />展开关联
-            </button>
-          </div>
-          <hr class="divider" />
-          <label class="field"
-            ><span class="row"><Route class="accent" />查看路径</span>
-            <Choice v-model="target" searchable @change="map?.fit()" :options="targetOptions" />
-          </label>
-          <div v-if="target" class="route" role="status">
-            <p v-if="!path.length" class="hint">当前显示的节点中没有连通路径</p>
-            <ol v-else>
-              <li v-for="(id, i) in path" :key="id">
-                <small v-if="i">{{ neighbors.get(path[i - 1])?.get(id) || '关联' }} <ArrowRight /></small>
-                <button type="button" @click="map?.focus(id)">
-                  {{ compact(byId.get(id)?.label || '', 22) }}
-                </button>
-              </li>
-            </ol>
-            <section v-if="evidence?.memory_ids?.length" ref="sources" class="sources inset stack tight">
-              <h3>关联依据</h3>
-              <p v-if="evidence.kind === 'shared'" class="hint">
-                当前图中有 {{ evidence.count }} 位共同参与者，列出前
-                {{ evidence.via?.length }} 位在两群的记忆
-              </p>
-              <p v-else class="hint">
-                当前图中有 {{ evidence.count }} 条{{ evidence.label }}，最多列出 3 条
-              </p>
-              <template v-for="(id, i) in evidence.memory_ids" :key="i + '-' + id">
-                <button
-                  v-if="evidence.via && i % 2 === 0"
-                  type="button"
-                  class="row"
-                  @click="choose(evidence.via[i / 2], true)"
+          <section class="inspector stack" ref="inspector" v-if="selectedNode">
+            <div class="selected stack">
+              <div class="row tight">
+                <span class="node-kind"
+                  ><i class="dot" :style="{ background: nodeColor[selectedNode.kind] }" />{{
+                    nodeKinds[selectedNode.kind]
+                  }}</span
                 >
-                  <LocateFixed />{{ byId.get(evidence.via[i / 2])?.label }}
-                </button>
-                <button type="button" class="row" @click="showMemory(id)">
-                  <BookOpen /><span
-                    ><b v-if="evidence.kind === 'shared'"
-                      >{{ byId.get(i % 2 ? evidence.target : evidence.source)?.label }} · </b
-                    >{{ compact(records.get(id)?.detail || '查看记忆', 60) }}</span
-                  >
-                </button>
-              </template>
-            </section>
-          </div>
-          <hr class="divider" />
-          <h3>
-            直接关联 <small class="muted">{{ children.length }}</small>
-          </h3>
-          <div class="links">
-            <div class="row tight neighbor" v-for="id in children" :key="id">
-              <button type="button" class="row grow" @click="choose(id, true)">
-                <i class="dot" :style="{ background: nodeColor[byId.get(id)!.kind] }" />
-                <span class="grow ellipsis">{{ byId.get(id)!.label }}</span>
-                <small>{{ neighbors.get(selected)?.get(id) }}</small><ChevronRight />
-              </button>
-              <button
-                v-if="links.get(id)?.memory_ids"
-                class="icon-btn ghost"
-                type="button"
-                :aria-label="'查看关联依据 · ' + byId.get(id)?.label"
-                title="查看关联依据"
-                @click="showLink(id)"
+                <small class="muted">{{ children.length }} 个关联</small>
+              </div>
+              <h2 v-if="selectedNode.identity && isQQ(selectedNode.identity)">
+                <QQBadge
+                  :identity="selectedNode.identity"
+                  :group="selectedNode.kind === 'group'"
+                  :size="28"
+                  show-id
+                />
+              </h2>
+              <h2 v-else-if="!selectedNode.id.startsWith('m:') || !selectedNode.detail">
+                {{ compact(selectedNode.label, 160) }}
+              </h2>
+              <small
+                v-if="
+                  selectedNode.kind === 'person' &&
+                  selectedNode.identity &&
+                  !isQQ(selectedNode.identity) &&
+                  selectedNode.label !== selectedNode.identity.user_id
+                "
+                class="hint"
+                >用户 ID {{ selectedNode.identity.user_id }}</small
               >
-                <BookOpen />
-              </button>
+              <p
+                class="pre"
+                :class="{ muted: !selectedNode.id.startsWith('m:') }"
+                v-if="
+                  selectedNode.detail &&
+                  (selectedNode.id.startsWith('m:') || selectedNode.detail !== selectedNode.label)
+                "
+              >
+                {{ selectedNode.detail }}
+              </p>
+              <UiButton
+                type="button"
+                class="btn primary"
+                v-if="selectedNode.memory_id"
+                @click="showMemory(selectedNode.memory_id)"
+              >
+                <BookOpen />查看记忆
+              </UiButton>
+              <div class="row wrap tight">
+                <UiButton type="button" class="btn small grow" @click="map?.focus(selected)">
+                  <LocateFixed />聚焦
+                </UiButton>
+                <UiButton type="button" class="btn small grow" @click="fetchGraph(selected)">
+                  <Expand />展开关联
+                </UiButton>
+              </div>
             </div>
-          </div>
-        </section>
-        <section v-else class="inspector stack">
-          <h2 class="row"><Network class="accent" />节点索引</h2>
-          <div v-if="relationships.edges.length" class="legend inset row wrap">
-            <span>共同事件</span><span>群内记录</span><span>跨群参与</span>
-          </div>
-          <p class="hint">选择节点查看直接关联，再选一个终点查看路径</p>
-          <div class="links">
-            <button type="button" v-for="n in nodes" :key="n.id" class="row" @click="choose(n.id, true)">
-              <i class="dot" :style="{ background: nodeColor[n.kind] }" />
-              <span class="grow ellipsis">{{ n.label }}</span>
-              <small>{{ neighbors.get(n.id)?.size || 0 }} 个关联</small><ChevronRight />
-            </button>
-          </div>
-        </section>
-      </div>
-      <div class="row between wrap" v-if="params.focus">
-        <span class="hint">当前仅展示所选节点附近的关联</span>
-        <button class="link" type="button" @click="fetchGraph()">返回搜索结果</button>
+            <div class="path-lookup">
+              <label class="field"
+                ><span class="row"><Route class="accent" />查看路径</span>
+                <Choice v-model="target" searchable @change="map?.fit()" :options="targetOptions" />
+              </label>
+              <div v-if="target" class="route" role="status">
+                <p v-if="!path.length" class="hint">当前显示的节点中没有连通路径</p>
+                <ol v-else>
+                  <li v-for="(id, i) in path" :key="id">
+                    <small v-if="i"
+                      >{{ neighbors.get(path[i - 1])?.get(id) || '关联' }} <ArrowRight
+                    /></small>
+                    <UiButton type="button" @click="map?.focus(id)">
+                      {{ compact(byId.get(id)?.label || '', 22) }}
+                    </UiButton>
+                  </li>
+                </ol>
+                <section
+                  v-if="evidence?.memory_ids?.length"
+                  ref="sources"
+                  class="sources inset stack tight"
+                >
+                  <h3>关联依据</h3>
+                  <p v-if="evidence.kind === 'shared'" class="hint">
+                    当前图中有 {{ evidence.count }} 位共同参与者，列出前
+                    {{ evidence.via?.length }} 位在两群的记忆
+                  </p>
+                  <p v-else class="hint">
+                    当前图中有 {{ evidence.count }} 条{{ evidence.label }}，最多列出 3 条
+                  </p>
+                  <template v-for="(id, i) in evidence.memory_ids" :key="i + '-' + id">
+                    <UiButton
+                      v-if="evidence.via && i % 2 === 0"
+                      type="button"
+                      class="row"
+                      @click="choose(evidence.via[i / 2], true)"
+                    >
+                      <LocateFixed />{{ byId.get(evidence.via[i / 2])?.label }}
+                    </UiButton>
+                    <UiButton type="button" class="row" @click="showMemory(id)">
+                      <BookOpen /><span
+                        ><b v-if="evidence.kind === 'shared'"
+                          >{{ byId.get(i % 2 ? evidence.target : evidence.source)?.label }} · </b
+                        >{{ compact(records.get(id)?.detail || '查看记忆', 60) }}</span
+                      >
+                    </UiButton>
+                  </template>
+                </section>
+              </div>
+            </div>
+            <div class="connections">
+              <h3>
+                直接关联 <small class="muted">{{ children.length }}</small>
+              </h3>
+              <p v-if="!children.length" class="hint">当前图中暂无直接关联，可以展开关联继续查找。</p>
+              <div class="links">
+                <div class="row tight neighbor" v-for="id in children" :key="id">
+                  <UiButton class="row grow" @click="choose(id, true)">
+                    <i class="dot" :style="{ background: nodeColor[byId.get(id)!.kind] }" />
+                    <span class="grow ellipsis" :title="byId.get(id)!.label">{{
+                      byId.get(id)!.label
+                    }}</span>
+                    <small>{{ neighbors.get(selected)?.get(id) }}</small><ChevronRight />
+                  </UiButton>
+                  <UiButton
+                    v-if="links.get(id)?.memory_ids"
+                    class="icon-btn ghost"
+                    :aria-label="'查看关联依据 · ' + byId.get(id)?.label"
+                    title="查看关联依据"
+                    @click="showLink(id)"
+                  >
+                    <BookOpen />
+                  </UiButton>
+                </div>
+              </div>
+            </div>
+          </section>
+          <section class="inspector stack" v-else>
+            <p class="hint">先选一个起点，再选终点看关联路径。</p>
+            <div class="links index">
+              <UiButton v-for="n in directory" :key="n.id" class="row" @click="choose(n.id, true)">
+                <span class="symbol" :style="{ '--mark': nodeColor[n.kind] }"
+                  ><component :is="graphIcons[n.kind]"
+                /></span>
+                <span class="grow ellipsis" :title="n.label">{{ n.label }}</span>
+                <small>{{ neighbors.get(n.id)?.size || 0 }} 个关联</small><ChevronRight />
+              </UiButton>
+            </div>
+          </section>
+        </aside>
       </div>
     </section>
   </div>
 </template>
 <style scoped>
-.graph-box {
-  padding: clamp(14px, 1.5vw, 22px);
+.title {
+  gap: 12px;
 }
-.search {
-  min-width: min(220px, 100%);
+.explorer .page-head {
+  align-items: center;
 }
-.locate {
-  max-width: 265px;
-  width: 25%;
+.explorer .segment button svg {
+  width: 16px;
+  height: 16px;
+}
+.canvas {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(300px, 28vw, 345px);
+  gap: var(--gap);
+  align-items: stretch;
+  --size: clamp(480px, calc(100dvh - 274px), 840px);
+}
+.canvas:not(:has(.map-menu)) {
+  grid-template-columns: minmax(0, 1fr);
+}
+.atlas {
+  display: grid;
+  grid-template-rows: auto minmax(336px, 1fr) auto;
+  min-height: var(--size);
+  gap: 13px;
+  padding: 18px;
+}
+.criteria {
+  display: grid;
+  min-width: 0;
+  gap: 0;
+}
+.atlas .search input {
+  border-radius: 999px;
+}
+.atlas .controls {
+  gap: 9px;
+}
+.range {
+  position: relative;
+}
+.range.applied,
+.range[aria-expanded='true'] {
+  border-color: var(--berry);
+  color: var(--brand);
+  background: var(--tint);
+}
+.range i {
+  display: inline-grid;
+  place-items: center;
+  position: absolute;
+  right: 0;
+  top: -9px;
+  min-width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  font-style: normal;
+  font-size: 11px;
+  background: var(--primary);
+  color: var(--surface);
+}
+.expand {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 0.32s var(--ease-smooth),
+    opacity 180ms;
+}
+.expand.open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.expand > div {
+  overflow: hidden;
+  min-height: 0;
+}
+.input-line {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  padding: 13px;
+  gap: 9px;
+  margin: 14px 0 3px;
+  border-radius: 16px;
+  align-items: end;
+  background: var(--subtle);
+}
+.input-line .field {
   min-width: 0;
 }
-.input-line .btn {
-  align-self: end;
+.kinds {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  margin-top: 12px;
 }
 .kinds button {
-  display: inline-flex;
+  min-height: 32px;
+  display: flex;
   align-items: center;
-  gap: 7px;
-  border-radius: 10px;
-  padding: 6px 9px;
+  justify-content: center;
+  gap: 6px;
   font-size: 13px;
   color: var(--muted);
-}
-.kinds button:hover,
-.kinds button[aria-pressed='true'] {
-  background: var(--tint);
-  color: var(--primary);
+  padding: 5px 9px;
+  border-radius: 999px;
 }
 .kinds .dot {
   width: 9px;
   height: 9px;
 }
-.kinds .relation-mode {
-  border: 1px solid var(--border);
+.kinds button:hover {
+  background: var(--subtle);
 }
-.kinds .lucide,
-.sources .lucide {
-  width: 16px;
-  height: 16px;
-  flex: none;
+.kinds button[aria-pressed='true'] {
+  color: var(--brand);
+  font-weight: 620;
+  background: var(--tint);
 }
-.canvas {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) clamp(246px, 24vw, 345px);
-  gap: var(--gap);
-  height: clamp(450px, calc(100dvh - 310px), 900px);
-}
-.inspector {
+.active-limits {
+  margin-top: 9px;
+  gap: 6px 12px;
   min-width: 0;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding: 5px 9px 10px 1px;
-  gap: 13px;
-  font-size: 13px;
-}
-.inspector h2 {
-  font-size: 16px;
-}
-.legend {
   font-size: 12px;
-  padding: 9px 12px;
-  gap: 8px 14px;
   color: var(--muted);
 }
+.active-limits span {
+  max-width: 100%;
+}
+.active-limits .link {
+  margin-inline-start: auto;
+  min-height: 28px;
+  font-size: 12px;
+}
+.foot {
+  padding-inline: 4px;
+  gap: 6px 12px;
+}
+.legend {
+  gap: 8px 15px;
+  color: var(--muted);
+  font-size: 12px;
+}
 .legend span {
-  display: inline-flex;
+  display: flex;
+  gap: 6px;
   align-items: center;
-  gap: 5px;
 }
 .legend span::before {
   content: '';
   width: 18px;
-  border-top: 2px solid #198660;
+  border-top: 2px solid var(--plot-teal);
 }
 .legend span:first-child::before {
   border-color: var(--plot-blue);
@@ -482,39 +662,105 @@ watch([changed, refreshing], async () => {
 .legend span:last-child::before {
   border-style: dashed none none;
 }
-.links > * {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 42px;
+.map-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 0;
+  min-height: 100%;
+  padding: 20px;
+}
+.index-head {
+  display: grid;
+  gap: 15px;
+  flex: none;
+}
+.index-head h2 {
+  font-size: 17px;
+  gap: 8px;
+}
+.index-head .icon-tile {
+  width: 32px;
+  height: 32px;
+}
+.index-head .icon-tile svg {
+  width: 17px;
+  height: 17px;
+}
+.index-head .segment {
+  padding: 3px;
+  gap: 0;
+}
+.index-head .segment button {
+  font-size: 12px;
+  padding-inline: 10px;
+  min-height: 29px;
+}
+.index-head .link {
+  font-size: 13px;
+}
+.inspector {
+  font-size: 13px;
+  overflow-y: auto;
+  min-height: 0;
+  gap: 13px;
+  overscroll-behavior: contain;
+  margin-inline: -6px;
+  padding: 0 6px;
+  outline-offset: 3px;
 }
 .inspector > * {
   flex: none;
 }
-.links button:not(.icon-btn) {
-  padding: 10px 7px;
-  text-align: left;
-  border-bottom: 1px solid var(--line);
-  width: 100%;
-  gap: 7px;
-}
-.neighbor .icon-btn {
-  flex: none;
-}
-.neighbor .icon-btn .lucide {
-  color: var(--primary);
-}
-.sources {
-  margin-top: 10px;
-  padding: 12px;
-}
-.sources button {
-  text-align: left;
+.inspector .hint {
   font-size: 13px;
 }
-.sources button:hover {
-  text-decoration: underline;
+.inspector .pre {
+  max-height: 130px;
+  overflow: auto;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
 }
-.links button:hover {
-  background: var(--hover);
+.inspector .selected {
+  background: linear-gradient(145deg, var(--tint), var(--subtle));
+  padding: 14px;
+  border-radius: 16px;
+  gap: 9px;
+}
+.selected h2 {
+  font-size: 17px;
+  line-height: 1.5;
+}
+.selected .btn.small {
+  padding-inline: 9px;
+}
+.node-kind {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  background: var(--surface);
+  font-size: 12px;
+  border-radius: 999px;
+}
+.links > * {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 48px;
+}
+.links button:not(.icon-btn) {
+  width: 100%;
+  padding: 8px;
+  min-height: 43px;
+  text-align: left;
+  gap: 8px;
+  border-radius: 13px;
+}
+.links button:not(.icon-btn):hover {
+  background: var(--subtle);
+}
+.index button {
+  font-weight: 540;
+  font-size: 14px;
 }
 .links small,
 .links .lucide {
@@ -523,70 +769,282 @@ watch([changed, refreshing], async () => {
 }
 .links small {
   max-width: 35%;
+  font-weight: 450;
+  font-size: 12px;
 }
 .links .lucide {
   width: 15px;
   height: 15px;
 }
+.index .symbol {
+  display: grid;
+  place-items: center;
+  width: 31px;
+  height: 31px;
+  border-radius: 11px;
+  background: color-mix(in srgb, var(--mark) 13%, var(--surface));
+  flex: none;
+}
+.index .symbol svg {
+  color: color-mix(in srgb, var(--mark) 78%, var(--text));
+}
+.connections h3 {
+  margin: 4px 0 9px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.neighbor .icon-btn {
+  flex: none;
+}
+.neighbor .icon-btn svg {
+  color: var(--brand);
+}
+.neighbor + .neighbor {
+  border-top: 1px solid var(--line);
+}
+.path-lookup,
+.connections {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+}
+.path-lookup .field > span {
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 620;
+  margin-bottom: 3px;
+}
+.route {
+  margin-top: 11px;
+}
 .route ol {
-  padding-left: 18px;
+  list-style: none;
+  padding-left: 0;
+  display: grid;
+  gap: 5px;
 }
 .route li {
-  margin: 3px 0;
+  display: grid;
+  gap: 3px;
+  position: relative;
+  border-left: 2px dotted var(--line);
+  margin-left: 5px;
+  padding-left: 13px;
 }
-.route li > * {
-  text-align: left;
-  display: block;
-  overflow-wrap: anywhere;
+.route li::before {
+  content: '';
+  position: absolute;
+  bottom: 7px;
+  left: -6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--berry);
+  box-shadow: 0 0 0 3px var(--surface);
+}
+.route li small {
+  display: flex;
+  align-items: center;
+  color: var(--muted);
+  gap: 5px;
+}
+.route small svg {
+  height: 13px;
+  width: 13px;
+  rotate: 90deg;
 }
 .route button {
-  color: var(--primary);
+  font-weight: 540;
+  color: var(--brand);
   min-height: 25px;
+  text-align: left;
+  justify-self: start;
 }
-.route small {
-  color: var(--muted);
+.route button:hover {
+  text-decoration: underline;
 }
-@media (max-width: 760px) {
+.sources {
+  margin-top: 10px;
+  padding: 12px;
+}
+.sources button {
+  align-items: flex-start;
+  font-size: 13px;
+  line-height: 1.7;
+}
+.sources button svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 3px;
+}
+@media (max-width: 1080px) {
+  .atlas,
+  .map-menu {
+    padding: 15px;
+  }
+  .canvas {
+    gap: 14px;
+  }
+  .input-line {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .input-line .btn {
+    grid-column: 1/-1;
+  }
+  .kinds {
+    gap: 3px;
+  }
+  .kinds button {
+    padding-inline: 8px;
+  }
+}
+@media (max-width: 899px) {
+  .canvas {
+    grid-template-columns: minmax(0, 1fr) 269px;
+  }
+  .index-head .row {
+    gap: 6px;
+  }
+  .index-head .icon-tile {
+    display: none;
+  }
+  .index-head .segment button {
+    padding-inline: 7px;
+  }
+  .atlas .range span {
+    display: none;
+  }
+  .atlas .range {
+    padding: 0;
+    width: 40px;
+  }
+}
+@media (max-width: 780px) {
   .canvas {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: clamp(330px, 52dvh, 530px) auto;
+  }
+  .atlas {
+    min-height: 0;
+    grid-template-rows: auto clamp(305px, 42dvh, 455px) auto;
+  }
+  .map-menu {
     height: auto;
+    min-height: 0;
+    padding: 17px;
+  }
+  .index-head .icon-tile {
+    display: grid;
   }
   .inspector {
-    max-height: none;
     overflow-y: visible;
   }
   .links {
-    max-height: 300px;
+    max-height: 375px;
     overflow-y: auto;
   }
-  .locate {
-    width: 100%;
-    max-width: none;
+  .index {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr));
   }
-  .kinds {
-    gap: 4px;
+  .selected {
+    scroll-margin-top: 12px;
   }
-  .kinds button {
-    padding-inline: 6px;
-  }
-  .kinds small {
-    margin-left: 0;
+  .title {
+    gap: 7px;
   }
 }
-@media (max-width: 480px) {
-  .page-head p {
+@media (max-width: 644px) {
+  .explorer .page-head {
+    gap: 11px;
+  }
+  .explorer .page-head .segment {
+    width: 100%;
+  }
+  .explorer .page-head .segment button {
+    flex: 1;
+    padding: 4px 8px;
+    font-size: 13px;
+  }
+  .explorer .page-head h1 {
+    font-size: 21px;
+  }
+  .atlas {
+    padding: 13px;
+    gap: 10px;
+  }
+  .atlas .controls {
+    gap: 7px;
+  }
+  .atlas .search input {
+    padding: 7px 5px 7px 33px;
+    font-size: 13px;
+  }
+  .atlas .search svg {
+    left: 10px;
+    width: 16px;
+  }
+  .atlas .primary {
+    padding-inline: 14px;
+  }
+  .kinds {
+    margin-top: 9px;
+    gap: 1px;
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .kinds button {
+    font-size: 12px;
+    padding: 4px 3px;
+    gap: 4px;
+    min-height: 31px;
+  }
+  .kinds button:first-child {
+    grid-row: 1/3;
+    min-width: 0;
+    min-height: 43px;
+    border-radius: 14px;
+  }
+  .kinds .dot {
+    width: 8px;
+    height: 8px;
+  }
+  .foot {
+    justify-content: center;
+  }
+  .legend + small {
     display: none;
   }
-  .page-head {
-    align-items: center;
-    flex-direction: row;
+  .legend {
+    gap: 12px;
   }
-  .page-head .btn {
+  .legend span::before {
+    width: 13px;
+  }
+  .selected .btn {
+    font-size: 13px;
+  }
+}
+@media (max-width: 370px) {
+  .kinds button {
+    font-size: 12px;
+    gap: 3px;
+  }
+  .atlas .primary {
     padding-inline: 10px;
   }
-  .search {
-    min-width: 115px;
+  .legend {
+    gap: 8px;
+  }
+  .legend span {
+    gap: 4px;
+  }
+  .title .badge {
+    font-size: 11px;
+  }
+  .explorer .page-head .segment button {
+    padding-inline: 5px;
+    font-size: 12px;
   }
 }
 </style>

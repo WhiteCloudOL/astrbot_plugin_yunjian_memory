@@ -1,21 +1,76 @@
+<script lang="ts">
+const descriptions: Record<string, string> = {
+  extract_provider: '从对话中整理经历、偏好和约定。默认跟随会话模型。',
+  embedding_provider: '按意思查找记忆，换一种说法也能找到。',
+  rerank_provider: '按与当前问题的相关度，重新排列候选记忆。',
+  deep_provider: '按需复核复杂回忆，默认复用提取模型。',
+  capture_sessions: '可直接从最近的会话选择，或添加完整的会话标识。',
+  trusted_plugins: '按插件注册名添加。名单为空时，所有已启用插件都能联动。',
+  full_capture: '关闭后只采集进入模型请求的消息。',
+  extract_detail: '精简侧重经过和结论，日常保留相处细节，细致会多关注人物和反馈。',
+  default_scope:
+    '人格可跨用户和会话，用户可跨群查找本人的经历，会话限定当前来源。三者都可访问本群公共记忆。',
+  mode: '本地关键词用全文与属性查找，语义优先使用向量，自动选择会按需使用向量。混合检索融合两者，深度回忆还可复核候选。',
+  activity_log:
+    '标准模式记录写入和召回，详细模式增加候选数与预算，调试模式还记录排队、模型调用和检索阶段。',
+}
+</script>
 <script setup lang="ts">
+import NumberTuner from './NumberTuner.vue'
+import ListEditor from './ListEditor.vue'
 import Choice from '../components/Choice.vue'
 import { isQQ, qqName } from '../qq'
 import { computed, ref, useId } from 'vue'
 import { Eye, Plus, RotateCcw, Undo2 } from '@lucide/vue'
 import { displayValue, invalid, normalized } from '../configuration'
 import { compact, memoryOwner } from '../format'
-import { modes, scopes, providerSlots, type Identity, type Settings, type Value } from '../types'
+import {
+  modes,
+  scopes,
+  providerSlots,
+  type Identity,
+  type Settings,
+  type Value,
+  type Values,
+} from '../types'
 import { overview } from '../workspace'
 
-const props = defineProps<{ name: string; settings: Settings }>()
+const props = defineProps<{ name: string; settings: Settings; draft: Values; advanced?: boolean }>()
 const emit = defineEmits<{ preview: [key: string] }>()
 const v = defineModel<Value>({ required: true })
 
 const input = useId()
 const field = computed(() => props.settings.schema[props.name])
 const title = computed(() => field.value.description)
-const help = computed(() => field.value.hint)
+const help = computed(() =>
+  props.name === 'full_capture' && v.value
+    ? '全量记忆开启时，未唤醒的群消息也参与采集。'
+    : (descriptions[props.name] ?? field.value.hint),
+)
+const modelField = computed(() => field.value._special?.startsWith('select_provider'))
+const note = computed(() => {
+  const d = props.draft
+  switch (props.name) {
+    case 'capture_sessions':
+      return !d.capture_whitelist_enabled ? '白名单未启用，已添加的会话仍会保留。' : ''
+    case 'trusted_plugins':
+      return !d.plugin_api_enabled ? '联动已关闭，名单仍会保留。' : ''
+    case 'embedding_provider':
+      return !v.value && d.mode !== 'keyword' ? '未选择向量模型，当前使用本地检索。' : ''
+    case 'rerank_provider':
+      return v.value && !d.rerank
+        ? '要使用此模型，请在「召回与上下文」开启候选重排序。'
+        : !v.value && d.rerank
+          ? '候选重排序已开启，需先选择模型。'
+          : ''
+    case 'deep_provider':
+      return v.value && !d.deep_llm ? '要使用此模型，请在「召回与上下文」开启深度校验。' : ''
+    case 'rerank':
+      return v.value && !d.rerank_provider ? '请先在「模型选择」指定重排序模型。' : ''
+    default:
+      return ''
+  }
+})
 const nonDefault = computed(
   () => JSON.stringify(normalized(field.value, v.value)) !== JSON.stringify(field.value.default),
 )
@@ -47,14 +102,17 @@ const lists = computed({
 const entry = ref('')
 const pluginList = computed(() => props.name === 'trusted_plugins')
 const userList = computed(() => ['allow_users', 'deny_users'].includes(props.name))
+const groupList = computed(() => ['allow_groups', 'deny_groups'].includes(props.name))
 const userOptions = computed(() => {
   const users = new Map<string, Identity>()
   for (const identity of overview.value?.identities ?? []) {
-    if (identity.user_id && !users.has(identity.user_id)) users.set(identity.user_id, identity)
+    const id = groupList.value ? identity.group_id : identity.user_id
+    if (id && !users.has(id)) users.set(id, identity)
   }
   return [...users].map(([value, identity]) => ({
     value,
-    label: qqName(identity),
+    label: qqName(identity, groupList.value),
+    group: groupList.value,
     hint: [identity.platform_id, value].join(' · '),
     identity,
   }))
@@ -67,9 +125,12 @@ const sessionChoices = computed(() =>
     ]),
   ].filter((s) => /^[^:\s]+:(?:GroupMessage|FriendMessage):.+$/.test(s)),
 )
-const sessionOptions = computed(() =>
-  sessionChoices.value.map((value) => {
-    const identity = overview.value?.identities.find((i) => i.source_session_id === value && isQQ(i))
+const sessionOptions = computed(() => {
+  const known = new Map<string, Identity>()
+  for (const item of overview.value?.identities ?? [])
+    if (isQQ(item) && !known.has(item.source_session_id)) known.set(item.source_session_id, item)
+  return sessionChoices.value.map((value) => {
+    const identity = known.get(value)
     const group = value.includes(':GroupMessage:')
     const label = identity ? qqName(identity, group) : ''
     return {
@@ -79,8 +140,8 @@ const sessionOptions = computed(() =>
       identity,
       group,
     }
-  }),
-)
+  })
+})
 function addEntry() {
   if (!entry.value) return
   lists.value = [
@@ -122,16 +183,19 @@ function optionLabel(i: Identity) {
     class="setting-row"
     :class="{
       flag: field.type === 'bool',
+      typed: field.type === 'text',
+      tuning: !!limits,
       wide: field.type === 'list' || field.type === 'text',
     }"
     :data-setting="name"
   >
     <div class="label">
       <div class="row tight wrap setting-title">
-        <label :for="input"
+        <label :for="input" :title="field.hint"
           >{{ title }} <span class="dot accent" v-if="changed" title="未保存"></span
         ></label>
-        <button
+        <small v-if="advanced" class="advanced-mark">高级</small>
+        <UiButton
           type="button"
           class="icon-btn ghost reset-field"
           v-if="nonDefault"
@@ -140,8 +204,8 @@ function optionLabel(i: Identity) {
           @click="restore(true)"
         >
           <RotateCcw />
-        </button>
-        <button
+        </UiButton>
+        <UiButton
           v-if="changed"
           type="button"
           class="icon-btn ghost reset-field"
@@ -150,8 +214,8 @@ function optionLabel(i: Identity) {
           @click="restore(false)"
         >
           <Undo2 />
-        </button>
-        <button
+        </UiButton>
+        <UiButton
           class="btn small ghost preview"
           v-if="field.type === 'text'"
           type="button"
@@ -160,10 +224,13 @@ function optionLabel(i: Identity) {
           @click="emit('preview', name)"
         >
           <Eye />预览
-        </button>
+        </UiButton>
       </div>
-      <p v-if="help" class="hint" :id="input + '-hint'">{{ help }}</p>
-      <small class="soft" v-if="!['bool', 'text', 'list'].includes(field.type)"
+      <p v-if="help" class="hint" :class="{ reminder: name === 'full_capture' && v }" :id="input + '-hint'">
+        {{ help }}
+      </p>
+      <p v-if="note" class="note">{{ note }}</p>
+      <small class="soft" v-if="!modelField && !['bool', 'text', 'list'].includes(field.type)"
         >默认
         {{
           compact(
@@ -177,25 +244,26 @@ function optionLabel(i: Identity) {
     </div>
     <div class="control stack tight">
       <div class="row tight">
-        <input
+        <UiInput
           v-if="field.type === 'bool'"
           :id="input"
           type="checkbox"
           role="switch"
           v-model="v"
-          :aria-describedby="field.hint ? input + '-hint' : undefined"
+          :aria-describedby="help ? input + '-hint' : undefined"
         />
-        <template v-else-if="field.type === 'int' || field.type === 'float'">
-          <input
-            :id="input"
-            v-model.number="v"
-            type="number"
-            :min="limits?.[0]"
-            :max="limits?.[1]"
-            :step="field.type === 'int' ? 1 : 'any'"
-            :aria-invalid="!!issue"
-          />
-        </template>
+        <NumberTuner
+          v-else-if="field.type === 'int' || field.type === 'float'"
+          :input="input"
+          v-model="v"
+          :name="name"
+          :field="field"
+          :limits="limits"
+          :issue="issue"
+          :paused="
+            name === 'batch_messages' && (!draft.auto_capture || !draft.use_llm || !!draft.instant_llm)
+          "
+        />
         <Choice
           v-else-if="field._special?.startsWith('select_provider')"
           :id="input"
@@ -211,6 +279,22 @@ function optionLabel(i: Identity) {
             })),
           ]"
         />
+        <div
+          v-else-if="name === 'extract_detail' && field.options"
+          class="segment"
+          v-rail
+          role="group"
+          :aria-label="title"
+        >
+          <UiButton
+            v-for="(item, i) of field.options"
+            :id="i === 0 ? input : undefined"
+            :key="item"
+            :aria-pressed="v === item"
+            @click="v = item"
+            >{{ field.labels?.[i] ?? item }}</UiButton
+          >
+        </div>
         <Choice
           v-else-if="field.options && field.type !== 'list'"
           :id="input"
@@ -219,16 +303,16 @@ function optionLabel(i: Identity) {
             field.options.map((o, i) => ({ value: o, label: field.labels?.[i] ?? options[o] ?? o }))
           "
         />
-        <textarea
+        <ListEditor
           v-else-if="field.type === 'list'"
-          :id="input"
           v-model="lists"
-          rows="2"
-          spellcheck="false"
-          :placeholder="pluginList ? '留空允许全部已启用插件' : '每行一项，留空表示空列表'"
-          :aria-invalid="!!issue"
+          :input="input"
+          :name="name"
+          :title="title"
+          :invalid="!!issue"
+          :empty="pluginList ? '留空允许全部已启用插件' : '还没有添加内容'"
         />
-        <textarea
+        <UiTextarea
           v-else-if="field.type === 'text'"
           :id="input"
           v-model="textValue"
@@ -239,7 +323,7 @@ function optionLabel(i: Identity) {
           :aria-describedby="input + '-hint'"
           :aria-invalid="!!issue"
         />
-        <input
+        <UiInput
           v-else
           :id="input"
           type="text"
@@ -255,20 +339,30 @@ function optionLabel(i: Identity) {
       </div>
       <div
         class="rule-builder input-line"
-        v-if="pluginList || userList || name === 'capture_sessions' || name === 'isolated_sessions'"
+        v-if="
+          pluginList || userList || groupList || name === 'capture_sessions' || name === 'isolated_sessions'
+        "
       >
         <Choice
           v-model="entry"
           :aria-label="
-            pluginList ? '选择受信任插件' : '选择' + field.description + (userList ? '用户' : '会话')
+            pluginList
+              ? '选择受信任插件'
+              : '选择' + field.description + (userList || groupList ? '' : '会话')
           "
           :placeholder="
-            pluginList ? '搜索已启用的插件' : userList ? '从最近的用户中选择' : '从最近的会话中选择'
+            pluginList
+              ? '搜索已启用的插件'
+              : userList
+                ? '从最近的用户中选择'
+                : groupList
+                  ? '从最近的群聊中选择'
+                  : '从最近的会话中选择'
           "
           searchable
-          :options="pluginList ? settings.plugins : userList ? userOptions : sessionOptions"
+          :options="pluginList ? settings.plugins : userList || groupList ? userOptions : sessionOptions"
         />
-        <button type="button" class="btn" :disabled="!entry" @click="addEntry"><Plus />加入</button>
+        <UiButton type="button" class="btn" :disabled="!entry" @click="addEntry"><Plus />加入</UiButton>
       </div>
       <div v-if="name === 'custom_rules' && overview?.identities.length" class="rule-builder input-line">
         <Choice
@@ -297,9 +391,9 @@ function optionLabel(i: Identity) {
             })),
           ]"
         />
-        <button type="button" class="btn" :disabled="tag < 0 || recipient < 0" @click="pickRule">
+        <UiButton type="button" class="btn" :disabled="tag < 0 || recipient < 0" @click="pickRule">
           <Plus />加入
-        </button>
+        </UiButton>
       </div>
       <small class="danger" role="alert" v-if="issue">{{ issue }}</small>
       <small
@@ -313,21 +407,30 @@ function optionLabel(i: Identity) {
 <style scoped>
 .setting-row {
   display: grid;
-  grid-template-columns: minmax(0, 1.2fr) minmax(180px, 1fr);
-  gap: 18px;
+  grid-template-columns: minmax(0, 1.19fr) minmax(190px, 1fr);
   align-items: center;
-  padding: 19px 0;
-  scroll-margin-top: 18px;
+  gap: clamp(16px, 2vw, 30px);
+  padding: 14px 0;
+  scroll-margin-block: 24px 100px;
 }
 .setting-row + .setting-row {
   border-top: 1px solid var(--line);
 }
+.setting-row.flag {
+  grid-template-columns: minmax(0, 1fr) auto;
+}
+.setting-row.tuning {
+  grid-template-columns: minmax(0, 1fr) minmax(205px, 1.1fr);
+  gap: 24px;
+  padding-block: 17px;
+}
 .setting-title {
-  min-height: 30px;
+  min-height: 26px;
+  gap: 5px;
 }
 .setting-title .reset-field {
-  width: 30px;
-  height: 30px;
+  width: 27px;
+  height: 27px;
   flex: none;
   color: var(--muted);
 }
@@ -336,45 +439,87 @@ function optionLabel(i: Identity) {
   color: var(--primary);
 }
 .setting-title .reset-field svg {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
 }
-.preview {
-  margin-left: auto;
+.setting-title .advanced-mark {
+  font-size: 11px;
+  color: var(--lilac);
+  background: var(--lilac-bg);
+  padding: 2px 7px;
+  border-radius: 999px;
 }
-.prompt-input {
-  line-height: 1.65;
-  resize: vertical;
-}
-.counter {
-  color: var(--muted);
-}
-.setting-row.flag {
-  grid-template-columns: minmax(0, 1fr) auto;
+.label {
+  min-width: 0;
 }
 .label label {
-  font-weight: 570;
+  font-weight: 630;
+  font-size: 14px;
+  color: var(--text);
   cursor: pointer;
 }
 .label .dot {
   margin-left: 5px;
   vertical-align: middle;
 }
-.label .hint {
-  margin-top: 6px;
+.label .hint,
+.label .note {
+  margin-top: 3px;
+  line-height: 1.55;
+  font-size: 13px;
 }
-.label small {
+.label .note {
+  color: var(--brand);
+}
+.label .hint.reminder {
+  color: var(--amber);
+}
+.label small.soft {
   display: block;
   margin-top: 4px;
 }
 .control > .row {
   justify-content: flex-end;
 }
-.control input[type='number'] {
-  max-width: 170px;
+.control > .row > .segment {
+  width: 100%;
+  gap: 4px;
+  padding: 4px;
+  flex-wrap: nowrap;
 }
-.control textarea {
-  min-height: 76px;
+.segment .ui-button {
+  flex: 1;
+  min-height: 32px;
+  min-width: 0;
+}
+.preview {
+  margin-left: auto;
+}
+.control textarea.prompt-input {
+  line-height: 1.7;
+  resize: vertical;
+  min-height: 112px;
+  background: var(--subtle);
+  border-color: var(--line);
+  padding: 13px 15px;
+  font-size: 14px;
+  border-radius: 16px;
+}
+.control textarea.prompt-input:focus {
+  background: var(--surface);
+  border-color: var(--berry);
+}
+.counter {
+  color: var(--muted);
+  gap: 5px;
+}
+.wide {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding-block: 17px;
+}
+.wide .control > .row {
+  align-items: flex-start;
 }
 .rule-builder {
   align-items: center;
@@ -383,20 +528,59 @@ function optionLabel(i: Identity) {
   flex: 1;
   min-width: 0;
 }
-.wide {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 10px;
+.rule-builder .btn {
+  color: var(--brand);
+  border-color: var(--line);
+  background: var(--tint);
 }
-.wide .control > .row {
-  align-items: flex-start;
+.rule-builder .btn:not(:disabled):hover {
+  border-color: var(--berry);
 }
-@media (max-width: 740px) {
+@media (max-width: 980px) {
+  .setting-row.tuning {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .setting-row:not(.tuning) .hint {
+    font-size: 12px;
+  }
+  .control > .row > .segment {
+    gap: 0;
+  }
+  .segment .ui-button {
+    padding-inline: 5px;
+  }
+}
+@media (max-width: 780px) {
+  .setting-row {
+    scroll-margin-top: 70px;
+  }
   .setting-row:not(.flag) {
     grid-template-columns: minmax(0, 1fr);
     gap: 10px;
   }
-  .control input[type='number'] {
-    max-width: 100%;
+  .label label {
+    font-size: 14px;
+  }
+  .setting-title .reset-field {
+    width: 31px;
+    height: 31px;
+  }
+  .rule-builder .choice {
+    width: 100%;
+    min-width: 136px;
+  }
+}
+@media (max-width: 460px) {
+  .setting-row,
+  .wide {
+    padding-block: 13px;
+  }
+  .setting-row.tuning {
+    padding-block: 16px;
+  }
+  .counter small {
+    font-size: 11px;
   }
 }
 </style>

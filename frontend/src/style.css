@@ -1,49 +1,64 @@
 /* The host controls data-theme, the view owns data-mode. */
 :root {
-  --bg: #f2f5fa;
+  --butter: rgba(255, 240, 211, 0.33);
+  --halo: rgba(255, 222, 234, 0.36);
+  --color-text: #261c24;
+  --on-berry: #380e20;
+  --berry-hover: #f05288;
+  --berry: #ff6b9d;
+  --brand: #b3265a;
+  --bg: #fff9fb;
   --surface: #fff;
-  --glass: rgba(255, 255, 255, 0.91);
-  --nav: rgba(251, 253, 255, 0.88);
-  --subtle: #f5f7fc;
-  --hover: #eef2fb;
-  --text: #1b2941;
-  --muted: #556580;
-  --soft: #626f89;
-  --line: #e4e9f3;
-  --border: #d5ddeb;
-  --primary: #435ac8;
-  --primary-strong: #344bb8;
-  --primary-fg: #fff;
-  --tint: #edf1ff;
-  --teal: #087669;
-  --teal-bg: #e1f6f1;
-  --purple: #7052b5;
-  --purple-bg: #f1ecff;
-  --amber: #935214;
-  --amber-bg: #fff2de;
-  --red: #bc3248;
-  --red-bg: #fff0f2;
-  --blue: #315fa9;
-  --blue-bg: #e8f1ff;
-  --plot-blue: #5a70dd;
-  --plot-teal: #1ba89e;
-  --plot-purple: #9479d5;
-  --plot-gold: #de9e4c;
-  --plot-gray: #8b9cb7;
-  --shadow: 0 6px 20px #2c446007, 0 1px 2px #2c446007;
-  --raised: 0 15px 48px #24345224, 0 2px 8px #24345212;
+  --glass: var(--surface);
+  --nav: #fffffff2;
+  --subtle: #fcf5f8;
+  --hover: #fff0f5;
+  --text: var(--color-text);
+  --muted: #7b6673;
+  --soft: #806472;
+  --line: #f3dce6;
+  --border: #edcfdd;
+  --primary: var(--brand);
+  --primary-strong: #aa1b4e;
+  --primary-fg: var(--on-berry);
+  --tint: #ffebf2;
+  --teal: #197355;
+  --teal-bg: #dff7ed;
+  --purple: #73509b;
+  --purple-bg: #f1e9ff;
+  --amber: #915110;
+  --amber-bg: #fff0d6;
+  --red: #b62644;
+  --red-bg: #ffedf0;
+  --blue: #23668b;
+  --blue-bg: #e4f4ff;
+  --plot-blue: #ee548b;
+  --plot-teal: #44b399;
+  --plot-purple: #ac8ce4;
+  --plot-gold: #efaf56;
+  --plot-gray: #a890a0;
+  --shadow: 0 6px 24px rgba(153, 68, 100, 0.045), 0 1px 3px rgba(153, 68, 100, 0.018);
+  --raised: 0 15px 48px #8122491f, 0 2px 8px #5928410d;
   --ring: 0 0 0 3px color-mix(in srgb, var(--primary) 19%, transparent);
-  --radius: 20px;
-  --radius-sm: 11px;
+  --radius: 24px;
+  --radius-sm: 13px;
   --pad: clamp(16px, 1.85vw, 28px);
   --gap: clamp(14px, 1.5vw, 22px);
-  --edge: clamp(20px, 3.1vw, 60px);
-  --max: 1680px;
-  --top: 72px;
+  --edge: clamp(28px, 4vw, 60px);
+  --max: clamp(1330px, 94vw, 1696px);
+  --top: 74px;
   --ease: 150ms cubic-bezier(0.2, 0.6, 0.25, 1);
   font-family:
-    -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei UI', 'Microsoft YaHei',
-    'Noto Sans CJK SC', system-ui, sans-serif;
+    system-ui,
+    -apple-system,
+    BlinkMacSystemFont,
+    'Segoe UI',
+    'PingFang SC',
+    'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    'Noto Sans CJK SC',
+    system-ui,
+    sans-serif;
   font-size: 14px;
   line-height: 1.55;
   font-weight: 400;
@@ -53,38 +68,45 @@
 }
 :root[data-mode='dark'],
 :root[data-theme='dark']:not([data-mode]) {
+  --butter: #59382514;
+  --halo: #6e284524;
+  --color-text: #fdf4f8;
+  --on-berry: #2a0b18;
+  --berry-hover: #ffa1c6;
+  --berry: #ff85b3;
+  --brand: #ff98bd;
   color-scheme: dark !important;
-  --bg: #101725;
-  --surface: #192334;
-  --glass: #1a2437f2;
-  --nav: #131d2fe6;
-  --subtle: #222e43;
-  --hover: #283754;
-  --text: #eef4ff;
-  --muted: #b7c5dd;
-  --soft: #a3b3d0;
-  --line: #2e3c55;
-  --border: #41516d;
-  --primary: #a9baff;
-  --primary-strong: #bdcaff;
-  --primary-fg: #121e49;
-  --tint: #2b3a66;
-  --teal: #7ce1cf;
-  --teal-bg: #183f42;
-  --purple: #c9afff;
-  --purple-bg: #393052;
-  --amber: #ffce8e;
-  --amber-bg: #483629;
-  --red: #ff9fb0;
-  --red-bg: #4b2838;
-  --blue: #9ecaff;
-  --blue-bg: #253e60;
-  --plot-blue: #96a8ff;
-  --plot-teal: #45d7c3;
-  --plot-purple: #bc99fe;
-  --plot-gold: #edb96b;
-  --plot-gray: #8094b5;
-  --shadow: 0 6px 24px #00000012, 0 2px 4px #0000000b;
+  --bg: #120e14;
+  --surface: #1c161f;
+  --glass: var(--surface);
+  --nav: #1c161ff2;
+  --subtle: #261e29;
+  --hover: #352533;
+  --text: var(--color-text);
+  --muted: #c3adba;
+  --soft: #c3adba;
+  --line: #36293a;
+  --border: #503b4c;
+  --primary: var(--brand);
+  --primary-strong: #ffafd0;
+  --primary-fg: var(--on-berry);
+  --tint: rgba(255, 133, 179, 0.16);
+  --teal: #8be4bc;
+  --teal-bg: #193a30;
+  --purple: #d7b5ff;
+  --purple-bg: #352743;
+  --amber: #ffd29b;
+  --amber-bg: #432d1e;
+  --red: #ff99ad;
+  --red-bg: #461e2e;
+  --blue: #9ddaff;
+  --blue-bg: #193447;
+  --plot-blue: #ff85b3;
+  --plot-teal: #60d5b5;
+  --plot-purple: #c7a4ff;
+  --plot-gold: #f7c373;
+  --plot-gray: #a18ea1;
+  --shadow: 0 6px 24px #0002, 0 1px 3px #0001;
   --raised: 0 15px 48px #0005, 0 2px 8px #0003;
 }
 :root[data-mode='light'] {
@@ -109,21 +131,15 @@ body::before {
   pointer-events: none;
   z-index: -1;
   background:
-    radial-gradient(
-      ellipse 70% 52% at 0 0,
-      color-mix(in srgb, var(--plot-blue) 9%, transparent),
-      transparent
-    ),
-    radial-gradient(
-      ellipse 55% 60% at 100% 0,
-      color-mix(in srgb, var(--plot-teal) 7%, transparent),
-      transparent
-    );
+    radial-gradient(ellipse 70% 52% at 0 0, var(--halo), transparent),
+    radial-gradient(ellipse 55% 60% at 100% 0, var(--butter), transparent);
 }
 body:has(dialog[open]) {
   overflow: hidden;
 }
 html {
+  /* Keep the header, navigation and content aligned while short loading states replace long pages. */
+  scrollbar-gutter: stable;
   scroll-padding-top: calc(var(--top) + 20px);
 }
 html:has(.workspace .tools) {
@@ -152,7 +168,7 @@ h3,
 h4 {
   line-height: 1.35;
   font-weight: 650;
-  letter-spacing: -0.018em;
+  letter-spacing: 0.012em;
 }
 h1 {
   font-size: clamp(22px, 1.8vw, 28px);
@@ -320,13 +336,13 @@ button:where(.btn, .icon-btn, .link),
 }
 .btn.primary {
   border-color: transparent;
-  background: var(--primary);
-  color: var(--primary-fg);
-  box-shadow: 0 3px 8px #4861bb20;
+  background: var(--berry);
+  color: var(--on-berry);
+  box-shadow: 0 3px 8px #f052881f;
 }
 .btn.primary:hover:not(:disabled) {
-  background: var(--primary-strong);
-  color: var(--primary-fg);
+  background: var(--berry-hover);
+  color: var(--on-berry);
   border-color: transparent;
 }
 .btn.danger {
@@ -417,6 +433,7 @@ button:where(.btn, .icon-btn, .link),
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .page {
+  animation: page-fade 0.16s var(--ease-smooth);
   display: flex;
   flex-direction: column;
   gap: var(--gap);
@@ -439,7 +456,7 @@ button:where(.btn, .icon-btn, .link),
 }
 .panel {
   background: var(--glass);
-  border: 1px solid color-mix(in srgb, var(--line) 76%, transparent);
+  border: 1px solid var(--line);
   border-radius: var(--radius);
   box-shadow: var(--shadow);
   padding: var(--pad);
@@ -515,7 +532,7 @@ button:where(.btn, .icon-btn, .link),
   align-items: center;
   justify-content: center;
   padding: 3px 8px;
-  border-radius: 7px;
+  border-radius: 999px;
   color: var(--muted);
   background: var(--subtle);
   font-size: 12px;
@@ -649,7 +666,7 @@ button:where(.btn, .icon-btn, .link),
   background: var(--subtle);
   padding: 3px;
   gap: 2px;
-  border-radius: 11px;
+  border-radius: 999px;
   align-items: center;
   flex-wrap: wrap;
 }
@@ -662,14 +679,14 @@ button:where(.btn, .icon-btn, .link),
   font-weight: 520;
   gap: 6px;
   padding: 5px 11px;
-  border-radius: 8px;
-  min-height: 30px;
+  border-radius: 999px;
+  min-height: 32px;
   white-space: nowrap;
 }
 .segment button[aria-pressed='true'] {
   color: var(--primary);
   background: var(--surface);
-  box-shadow: 0 1px 5px #24345214;
+  box-shadow: 0 1px 5px #75264a14;
 }
 .segment button:hover:not([aria-pressed='true'], :disabled) {
   color: var(--text);
@@ -678,4 +695,28 @@ button:where(.btn, .icon-btn, .link),
 .segment .lucide {
   width: 15px;
   height: 15px;
+}
+
+@supports (interpolate-size: allow-keywords) {
+  details {
+    interpolate-size: allow-keywords;
+  }
+  details::details-content {
+    height: 0;
+    opacity: 0;
+    overflow: clip;
+    transition:
+      height 0.35s var(--ease-smooth),
+      opacity 0.2s,
+      content-visibility 0.35s allow-discrete;
+  }
+  details[open]::details-content {
+    height: auto;
+    opacity: 1;
+  }
+}
+@media (max-width: 520px) {
+  .segment:has(:nth-child(4)) {
+    border-radius: 18px;
+  }
 }

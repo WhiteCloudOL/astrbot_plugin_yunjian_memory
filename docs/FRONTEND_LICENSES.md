@@ -1,6 +1,6 @@
 # 前端第三方许可
 
-云笺记忆的源代码许可见 [LICENSE](../LICENSE)。前端构建时由 Vite 从实际打包模块生成 [完整第三方声明](../views/dashboard/licenses.md)，其中保留原始版权、授权和免责声明。分发或重新打包时，请保留该文件。
+项目许可见 [LICENSE](../LICENSE)。Vite 按实际打包模块生成[第三方声明](../views/dashboard/licenses.md)，分发时请保留完整的版权、许可和免责声明。
 
 | 页面运行依赖 | 当前构建版本 | 作用 | 随附许可 |
 | --- | --- | --- | --- |
@@ -11,6 +11,6 @@
 | [d3-quadtree](https://github.com/d3/d3-quadtree) | 3.0.1 | 布局空间索引 | ISC |
 | [d3-timer](https://github.com/d3/d3-timer) | 3.0.2 | 布局计时 | ISC |
 
-趋势图、衰减曲线和状态环由本项目使用 SVG 绘制。页面使用设备自带字体，图标和运行库都包含在本地构建产物中。AstrBot Bridge 由运行中的宿主注入。
+趋势、衰减和状态图由本地 SVG 绘制。页面使用系统字体，图标与运行库随包提供，AstrBot Bridge 由宿主注入。
 
-构建与测试使用的 Vite、Vue 编译器与类型检查工具、TypeScript、Prettier、Playwright、Chromium 和 axe-core 不作为管理页运行时依赖分发。直接依赖见 [package.json](../frontend/package.json)，完整解析版本见 [pnpm-lock.yaml](../frontend/pnpm-lock.yaml)。更新依赖后重新构建，并核对表格与产物内的许可声明。
+构建和测试工具不随页面分发。依赖见 [package.json](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/frontend/package.json) 和 [pnpm-lock.yaml](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/frontend/pnpm-lock.yaml)。更新后请重新构建，核对表格与许可声明。

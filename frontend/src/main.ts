@@ -4,4 +4,5 @@ import './style.css'
 import './layout.css'
 import './forms.css'
 
-createApp(App).mount('#app')
+import { installControls } from './ui'
+createApp(App).use(installControls).mount('#app')

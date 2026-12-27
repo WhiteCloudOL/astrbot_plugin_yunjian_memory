@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import QQBadge from './QQBadge.vue'
-import { isQQ } from '../qq'
+import { isQQ, qqName } from '../qq'
 import { computed, ref, watch } from 'vue'
 import {
   Archive,
@@ -16,7 +16,10 @@ import {
   Save,
   Shield,
   Sparkles,
+  TrendingDown,
   Trash2,
+  UserRound,
+  UsersRound,
 } from '@lucide/vue'
 import { post, useLoad } from '../api'
 import { compact, dayText, memoryOwner, numberText, percent, stamp } from '../format'
@@ -51,14 +54,28 @@ const editing = ref(!props.source.id)
 const dirty = ref(false)
 const title = computed(() => (editing.value ? (props.source.id ? '编辑记忆' : '新建记忆') : '记忆详情'))
 const historical = computed(() => memory.value && ['superseded', 'expired'].includes(memory.value.state))
+const scores = computed(() => {
+  const m = memory.value
+  return m
+    ? [
+        { name: '重要性', value: m.importance, color: 'var(--plot-blue)' },
+        { name: '置信度', value: m.confidence, color: 'var(--plot-purple)' },
+        { name: '当前活跃度', value: m.activity, color: 'var(--plot-teal)' },
+      ]
+    : []
+})
+const horizon = ref(0)
 const chart = computed(() => {
   const m = memory.value
-  if (!m?.half_life) return null
-  const span = Math.ceil(m.half_life * 5)
+  if (!m || historical.value || (!m.pinned && !m.half_life)) return null
+  const half = m.pinned ? null : m.half_life
+  // Match the live exponential decay using the server's effective half-life,
+  // which already includes the stability multiplier and its configured cap.
+  const span = half ? horizon.value || half * 5 : 30
   const days = Array.from({ length: 41 }, (_, i) => (span * i) / 40)
   return {
-    labels: days.map((d) => numberText(d, 1) + ' 天'),
-    values: days.map((d) => 100 * m.activity * 2 ** (-d / m.half_life!)),
+    labels: days.map((d) => (d ? dayText(d) : '现在')),
+    values: days.map((d) => 100 * m.activity * (half ? 2 ** (-d / half) : 1)),
   }
 })
 const origins: Record<string, string> = {
@@ -77,11 +94,11 @@ const origins: Record<string, string> = {
 watch(
   () => props.source,
   (src) => {
-    if (src.id) {
-      editing.value = false
-      dirty.value = false
-      void detail.run()
-    }
+    horizon.value = 0
+    dirty.value = false
+    editing.value = !src.id
+    if (src.id) void detail.run()
+    else detail.value = null
   },
 )
 async function openGraph(id: number) {
@@ -126,7 +143,7 @@ async function apply(action: BatchAction) {
     await post('batch', { ids: [m.id], action, confirm: action === 'delete' })
     notify(message[action])
     if (action === 'delete') drawer.value = null
-    else await detail.run()
+    else await detail.run(true)
   })
 }
 </script>
@@ -145,29 +162,48 @@ async function apply(action: BatchAction) {
       @retry="detail.run()"
     />
     <template v-else>
-      <div class="stack">
-        <div class="row wrap">
-          <KindIcon :kind="memory.kind" />
-          <div class="grow stack tight">
-            <h3>
-              {{ types[memory.kind] }} <Pin v-if="memory.pinned" class="accent" aria-label="已固定" />
-            </h3>
-            <span v-if="detail.value.participants?.length" class="row tight wrap hint">
-              <QQBadge :identity="memory" group />
-              <span
-                >· {{ personaName(memory.persona_id) }} ·
-                {{ detail.value.participants.length }} 位关联成员</span
+      <div class="stack memory-front">
+        <div class="row who">
+          <QQBadge
+            v-if="isQQ(memory)"
+            photo-only
+            :identity="memory"
+            :group="!!detail.value.participants?.length && !!memory.group_id"
+            :size="43"
+          />
+          <span class="avatar" v-else aria-hidden="true"
+            ><UsersRound v-if="memory.group_id" /><UserRound v-else
+          /></span>
+          <div class="grow">
+            <h3 class="row wrap tight">
+              <span class="ellipsis" v-if="detail.value.participants?.length && memory.group_id"
+                >群 {{ qqName(memory, true) }}</span
               >
-            </span>
-            <span v-else-if="isQQ(memory)" class="row tight wrap hint"
-              ><QQBadge :identity="memory" /><span>· {{ personaName(memory.persona_id) }}</span
-              ><QQBadge v-if="memory.group_id" :identity="memory" group
-            /></span>
-            <span v-else class="hint">{{ memoryOwner(memory) }}</span>
+              <template v-else>
+                <span class="ellipsis">{{ qqName(memory) || '未指定用户' }}</span>
+                <span v-if="memory.group_id" class="badge ellipsis">群 {{ qqName(memory, true) }}</span>
+              </template>
+              <Pin v-if="memory.pinned" class="accent" aria-label="已固定" />
+            </h3>
+            <div class="byline muted">
+              <span class="ellipsis" :title="memory.persona_id">{{ personaName(memory.persona_id) }}</span>
+              <span v-if="detail.value.participants?.length"
+                >· {{ detail.value.participants.length }} 位关联成员</span
+              >
+              <time :title="'更新于 ' + stamp(memory.updated_at)"
+                >· {{ stamp(memory.updated_at, 'short') }}</time
+              >
+            </div>
           </div>
           <span class="badge" :class="memory.state"><i class="dot" />{{ states[memory.state] }}</span>
         </div>
-        <p class="body-text pre">{{ memory.text }}</p>
+        <article class="memory-note" :class="memory.kind">
+          <h3 class="row tight">
+            <KindIcon :kind="memory.kind" />{{ types[memory.kind] || memory.kind }}
+            <span class="hint push">修订 {{ memory.revision }}</span>
+          </h3>
+          <p class="body-text pre">{{ memory.text }}</p>
+        </article>
         <dl
           v-if="
             memory.attribute || memory.plan_status || memory.subject_name || memory.subject === 'reported'
@@ -217,54 +253,89 @@ async function apply(action: BatchAction) {
             speakerLabels[memory.subject]
           }}</span>
           <span class="badge">{{ origins[memory.source] || memory.source }}</span>
-          <span class="hint push">修订 {{ memory.revision }}</span>
         </div>
-        <p v-if="detail.value.reason" class="notice"><Sparkles />最近召回 · {{ detail.value.reason }}</p>
+        <p v-if="detail.value.reason" class="recall-reason">
+          <Sparkles />最近召回 · {{ detail.value.reason }}
+        </p>
         <p v-else class="hint">暂无最近召回原因</p>
         <p v-if="historical" class="notice warning"><Info />历史版本只读。请通过历史版本列表查看后续修订</p>
       </div>
-      <section class="inset stack">
+      <section class="stack">
         <dl class="metric-grid">
-          <div>
-            <dt>重要性</dt>
-            <dd>{{ percent(memory.importance) }}</dd>
-          </div>
-          <div>
-            <dt>置信度</dt>
-            <dd>{{ percent(memory.confidence) }}</dd>
-          </div>
-          <div>
-            <dt>当前活跃度</dt>
-            <dd>{{ percent(memory.activity) }}</dd>
+          <div v-for="score in scores" :key="score.name" :style="{ '--meter': score.color }">
+            <dt>{{ score.name }}</dt>
+            <dd>{{ percent(score.value) }}</dd>
+            <dd class="meter" aria-hidden="true"><span :style="{ width: percent(score.value) }"></span></dd>
           </div>
         </dl>
         <p v-if="['auto', 'window', 'summary', 'assistant'].includes(memory.source)" class="hint">
           置信度反映模型写入时的判断，记忆有误时可以编辑修订
         </p>
+        <div v-if="chart" class="decay stack">
+          <div class="row between wrap">
+            <h3 class="row"><TrendingDown class="accent" />遗忘衰减曲线</h3>
+            <span class="badge" :class="memory.pinned ? 'teal' : 'indigo'">{{
+              memory.pinned ? '已固定 · 不衰减' : '半衰期 ' + dayText(memory.half_life)
+            }}</span>
+          </div>
+          <div v-if="!memory.pinned" class="row horizon between wrap">
+            <div v-rail class="segment" role="group" aria-label="查看活跃度趋势">
+              <UiButton
+                v-for="n in [0, 30, 90, 180]"
+                :key="n"
+                :aria-pressed="horizon === n"
+                :class="{ active: horizon === n }"
+                @click="horizon = n"
+              >
+                {{ n ? n + ' 天' : '全程' }}
+              </UiButton>
+            </div>
+            <span v-if="horizon"
+              >期末约 <strong>{{ percent((chart.values.at(-1) ?? 0) / 100) }}</strong></span
+            >
+          </div>
+          <TrendChart
+            :labels="chart.labels"
+            :series="[
+              {
+                name: '活跃度',
+                color: memory.pinned ? 'var(--plot-teal)' : 'var(--plot-blue)',
+                values: chart.values,
+              },
+            ]"
+            title="未来活跃度"
+            :legend="false"
+            :height="155"
+            :maximum="100"
+            unit="%"
+          />
+          <p class="hint">
+            <template v-if="memory.pinned">固定后不自然衰减，召回仍取决于相关性和预算。</template>
+            <template v-else
+              >按当前活跃度和半衰期推算。若不再强化，{{ dayText(memory.half_life) }}后活跃度约为
+              {{ percent(memory.activity / 2) }}。</template
+            >
+            <template v-if="memory.state === 'archived'">这条记忆已归档，曲线仅供参考。</template>
+            <template v-if="memory.valid_to"
+              >有效期截至 {{ stamp(memory.valid_to) }}，失效后不再召回。</template
+            >
+          </p>
+        </div>
         <dl class="kv">
-          <dt>动态半衰期</dt>
-          <dd>{{ dayText(memory.half_life) }}</dd>
+          <template v-if="!chart">
+            <dt>动态半衰期</dt>
+            <dd>{{ dayText(memory.half_life) }}</dd>
+          </template>
           <dt>强化次数</dt>
           <dd>{{ memory.reinforcements }} 次 · 稳定性 {{ numberText(memory.stability, 2) }} ×</dd>
           <dt>上次有效强化</dt>
           <dd>{{ stamp(memory.reinforced_at) }}</dd>
         </dl>
-        <template v-if="chart && !historical">
-          <TrendChart
-            :labels="chart.labels"
-            :series="[{ name: '活跃度', color: 'var(--plot-blue)', values: chart.values }]"
-            title="未来活跃度"
-            :legend="false"
-            :height="136"
-            :maximum="100"
-            unit="%"
-          />
-          <p class="hint">按当前半衰期推算，假设之后不再强化</p>
-        </template>
-        <p v-if="memory.pinned" class="hint">固定后不自然衰减，召回仍取决于相关性和预算</p>
       </section>
-      <section class="stack">
-        <h3 class="row"><CalendarDays class="accent" />时间信息</h3>
+      <details class="fold">
+        <summary>
+          <CalendarDays />时间信息 <small>{{ stamp(memory.event_at, 'short') }}</small>
+        </summary>
         <dl class="kv">
           <dt>发生时间</dt>
           <dd>{{ stamp(memory.event_at) }}</dd>
@@ -277,7 +348,7 @@ async function apply(action: BatchAction) {
           <dt>更新时间</dt>
           <dd>{{ stamp(memory.updated_at) }}</dd>
         </dl>
-      </section>
+      </details>
       <section v-if="detail.value.entities.length" class="stack">
         <h3>人物与实体</h3>
         <div class="row wrap tight">
@@ -324,7 +395,7 @@ async function apply(action: BatchAction) {
       <section class="stack tight">
         <div class="row between wrap">
           <h3>关联记忆</h3>
-          <button
+          <UiButton
             v-if="current !== 'graph' && !historical && memory.state !== 'archived'"
             type="button"
             class="link"
@@ -332,7 +403,7 @@ async function apply(action: BatchAction) {
             @click="openGraph(memory.id)"
           >
             <Network />查看关系图谱
-          </button>
+          </UiButton>
         </div>
         <MemoryLinks v-if="detail.value.related.length" :items="detail.value.related" owner />
         <p v-else class="hint">暂无直接关联的记忆</p>
@@ -340,13 +411,13 @@ async function apply(action: BatchAction) {
     </template>
     <template #footer>
       <template v-if="editing">
-        <button type="button" class="btn" :disabled="mutation" @click="close(true)">取消</button>
-        <button type="submit" form="memory-form" class="btn primary" :disabled="mutation">
+        <UiButton type="button" class="btn" :disabled="mutation" @click="close(true)">取消</UiButton>
+        <UiButton type="submit" form="memory-form" class="btn primary" :disabled="mutation">
           <Save />保存记忆
-        </button>
+        </UiButton>
       </template>
       <template v-else-if="memory">
-        <button
+        <UiButton
           type="button"
           class="icon-btn ghost danger"
           title="彻底删除"
@@ -355,18 +426,18 @@ async function apply(action: BatchAction) {
           @click="apply('delete')"
         >
           <Trash2 />
-        </button>
+        </UiButton>
         <span class="push" />
         <template v-if="!historical">
-          <button
+          <UiButton
             type="button"
             class="btn"
             :disabled="mutation"
             @click="apply(memory.pinned ? 'unpin' : 'pin')"
           >
             <PinOff v-if="memory.pinned" /><Pin v-else />{{ memory.pinned ? '解除固定' : '固定' }}
-          </button>
-          <button
+          </UiButton>
+          <UiButton
             v-if="memory.state === 'archived'"
             type="button"
             class="btn"
@@ -374,22 +445,135 @@ async function apply(action: BatchAction) {
             @click="apply('restore')"
           >
             <ArchiveRestore />恢复
-          </button>
-          <button v-else type="button" class="btn" :disabled="mutation" @click="apply('archive')">
+          </UiButton>
+          <UiButton v-else type="button" class="btn" :disabled="mutation" @click="apply('archive')">
             <Archive />归档
-          </button>
-          <button type="button" class="btn primary" :disabled="mutation" @click="editing = true">
+          </UiButton>
+          <UiButton type="button" class="btn primary" :disabled="mutation" @click="editing = true">
             <Pencil />编辑
-          </button>
+          </UiButton>
         </template>
       </template>
     </template>
   </DialogFrame>
 </template>
 <style scoped>
+.memory-front {
+  gap: 13px;
+}
+.avatar {
+  display: grid;
+  place-items: center;
+  width: 43px;
+  height: 43px;
+  border-radius: 50%;
+  background: var(--blue-bg);
+  color: var(--blue);
+  flex: none;
+}
+.avatar .lucide {
+  width: 22px;
+  height: 22px;
+}
+.byline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px 6px;
+  margin-top: 4px;
+  font-size: 12px;
+}
+.byline time {
+  white-space: nowrap;
+}
+.memory-note {
+  --paper: var(--tint);
+  --pencil: var(--brand);
+  padding: 15px 18px 17px;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--paper) 73%, var(--surface));
+}
+.memory-note h3 {
+  color: var(--pencil);
+  font-size: 14px;
+  margin-bottom: 7px;
+}
+.memory-note .hint {
+  color: var(--pencil);
+  font-size: 12px;
+  font-weight: 520;
+}
+.memory-note .icon-tile {
+  width: auto;
+  height: auto;
+  background: transparent;
+}
+.memory-note :deep(.icon-tile .lucide) {
+  width: 17px;
+  height: 17px;
+}
 .body-text {
   font-size: 16px;
+  font-weight: 510;
   line-height: 1.75;
+}
+.memory-note:is(.episode, .summary) {
+  --paper: var(--purple-bg);
+  --pencil: var(--purple);
+}
+.memory-note:is(.profile, .status) {
+  --paper: var(--blue-bg);
+  --pencil: var(--blue);
+}
+.memory-note:is(.relation, .plan) {
+  --paper: var(--teal-bg);
+  --pencil: var(--teal);
+}
+.memory-note:is(.fact, .important) {
+  --paper: var(--amber-bg);
+  --pencil: var(--amber);
+}
+.memory-note.emotion {
+  --paper: var(--red-bg);
+  --pencil: var(--red);
+}
+.recall-reason {
+  font-size: 13px;
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  color: var(--brand);
+}
+.recall-reason .lucide {
+  align-self: flex-start;
+  flex: none;
+  margin-top: 2px;
+  width: 16px;
+  height: 16px;
+}
+.horizon {
+  font-size: 13px;
+  gap: 10px;
+}
+.horizon strong {
+  color: var(--brand);
+  font-size: 14px;
+}
+.horizon .segment button {
+  font-size: 12px;
+  min-height: 30px;
+  padding: 4px 10px;
+}
+@media (max-width: 410px) {
+  .memory-front {
+    gap: 11px;
+  }
+  .memory-note {
+    padding: 13px 15px;
+  }
+  .horizon .segment button {
+    padding: 5px 9px;
+  }
 }
 h3 .lucide {
   width: 15px;
@@ -404,10 +588,41 @@ h3 .lucide {
 }
 .metric-grid {
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px;
+  gap: clamp(10px, 3.2vw, 22px);
+  padding: clamp(13px, 3vw, 19px);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+}
+.metric-grid dt {
+  font-size: 13px;
 }
 .metric-grid dd {
-  font-size: 20px;
+  font-size: 22px;
+}
+.metric-grid > div {
+  min-width: 0;
+}
+.metric-grid .meter {
+  margin-top: 7px;
+  height: 6px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--meter) 17%, var(--surface));
+}
+.meter span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--meter);
+  transition: width 0.4s var(--ease-smooth);
+}
+.decay {
+  border-top: 1px solid var(--line);
+  padding-top: 17px;
+  gap: 13px;
+}
+.decay h3 svg {
+  width: 18px;
+  height: 18px;
 }
 .icon-btn.danger {
   color: var(--red);

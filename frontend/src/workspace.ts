@@ -1,4 +1,4 @@
-import { nextTick, ref, shallowRef } from 'vue'
+import { nextTick, ref, shallowRef, watch, type Ref } from 'vue'
 import { explain, locked } from './api'
 import type { Identity, MemoryFilter, Overview } from './types'
 
@@ -35,6 +35,22 @@ export function personaOptions(empty = '全部人格') {
 }
 export const route = shallowRef<{ filters?: MemoryFilter; setting?: string; graphFocus?: string }>({})
 export const dirty = ref(false)
+// An editor can be open over a separate settings draft. Its guard must not clear that draft.
+export function guardDraft(changed: Readonly<Ref<boolean>>) {
+  watch(
+    changed,
+    (pending, _, clear) => {
+      if (!pending) return
+      const warn = (event: BeforeUnloadEvent) => {
+        event.preventDefault()
+        event.returnValue = true
+      }
+      window.addEventListener('beforeunload', warn)
+      clear(() => window.removeEventListener('beforeunload', warn))
+    },
+    { immediate: true },
+  )
+}
 export const mutation = ref(false)
 export const drawer = shallowRef<{ id?: number; identity?: Identity } | null>(null)
 export const confirmation = shallowRef<{

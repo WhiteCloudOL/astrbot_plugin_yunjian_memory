@@ -16,6 +16,7 @@ import { post, useLoad } from '../api'
 import { dayText, numberText, percent } from '../format'
 import { states, types, type MemoryKind } from '../types'
 import { changed, refreshing, go } from '../workspace'
+import KindIcon from '../components/KindIcon.vue'
 import JobList from '../components/JobList.vue'
 import MemoryLinks from '../components/MemoryLinks.vue'
 import State from '../components/State.vue'
@@ -49,6 +50,18 @@ const simulation = computed(() => {
     reinforced: boost[60] / 100,
   }
 })
+const total = computed(() =>
+  Object.values(lifecycle.value?.forecast || {}).reduce((a: number, b: number) => a + b, 0),
+)
+const milestones = computed(
+  () =>
+    [
+      { state: 'active', time: 0 },
+      { state: 'fading', time: curve.value?.fading_days ?? null },
+      { state: 'dormant', time: curve.value?.dormant_days ?? null },
+      { state: 'archived', time: curve.value?.archive_days ?? null },
+    ] as const,
+)
 const jobs = computed(() => lifecycle.value?.jobs ?? [])
 function setDay(n: number) {
   if (n === days.value) return
@@ -64,9 +77,9 @@ watch([changed, refreshing], () => void lifecycle.run(true))
         <h1>遗忘与生命周期</h1>
         <p>模拟自然衰减，检查哪些记忆即将归档。模拟不会更新实际数据</p>
       </div>
-      <button class="btn" type="button" @click="go('settings', { setting: 'half_' + kind })">
+      <UiButton class="btn" type="button" @click="go('settings', { setting: 'half_' + kind })">
         <SlidersHorizontal />调整半衰期
-      </button>
+      </UiButton>
     </header>
     <State
       v-if="!lifecycle.value"
@@ -75,8 +88,32 @@ watch([changed, refreshing], () => void lifecycle.run(true))
       @retry="lifecycle.run()"
     />
     <template v-else>
+      <section class="panel forecast">
+        <header class="panel-head">
+          <h2><CalendarClock />未来 {{ days }} 天</h2>
+          <div v-rail class="segment" role="group" aria-label="预测天数">
+            <UiButton
+              v-for="n in [7, 30, 90, 180, 365]"
+              :key="n"
+              :aria-pressed="days === n"
+              @click="setDay(n)"
+              >{{ n }} 天</UiButton
+            >
+          </div>
+        </header>
+        <dl class="counts" :aria-busy="lifecycle.busy">
+          <div v-for="(n, state) of lifecycle.value.forecast" :key="state" :class="state">
+            <dt><i class="dot" />{{ states[state] }}</dt>
+            <dd>
+              <b>{{ lifecycle.busy ? '…' : numberText(n) }}</b>
+              <span v-if="total && !lifecycle.busy">{{ percent(n / total, 1) }}</span>
+            </dd>
+          </div>
+        </dl>
+        <p class="hint">按全库当前记忆预测，不含届时已失效的记录。下方模拟不改变预测结果。</p>
+      </section>
       <div class="grid top">
-        <section class="panel stack">
+        <section class="panel stack simulator">
           <header class="panel-head">
             <h2><ChartSpline />活跃度模拟</h2>
             <Choice
@@ -87,20 +124,6 @@ watch([changed, refreshing], () => void lifecycle.run(true))
               "
             />
           </header>
-          <div class="row between wrap">
-            <div class="segment" role="group" aria-label="预测天数">
-              <button
-                type="button"
-                v-for="n in [7, 30, 90, 180, 365]"
-                :key="n"
-                :aria-pressed="days === n"
-                @click="setDay(n)"
-              >
-                {{ n }} 天
-              </button>
-            </div>
-            <span class="hint">基础半衰期 {{ dayText(curve?.half_life ?? null) }}</span>
-          </div>
           <template v-if="simulation">
             <TrendChart
               :title="types[kind] + '的模拟衰减'"
@@ -108,58 +131,66 @@ watch([changed, refreshing], () => void lifecycle.run(true))
               :series="simulation.series"
               :maximum="100"
               unit="%"
-              :height="221"
+              :height="190"
             />
-            <div class="inset stack">
-              <label class="row wrap"
-                >模拟半衰期倍数<input
-                  type="range"
-                  min="1"
-                  max="8"
-                  step=".25"
-                  v-model.number="multiplier"
-                /><strong>{{ numberText(multiplier, 2) }} ×</strong></label
-              >
+            <div class="adjustment">
+              <div class="row between wrap">
+                <label class="row tight" for="half-boost"
+                  >模拟半衰期倍数 <b>{{ numberText(multiplier, 2) }} ×</b></label
+                >
+                <div class="snaps">
+                  <UiButton
+                    v-for="n of [1, 2, 4, 8]"
+                    :key="n"
+                    :aria-pressed="n === multiplier"
+                    @click="multiplier = n"
+                    >{{ n }}×</UiButton
+                  >
+                </div>
+              </div>
+              <UiInput
+                type="range"
+                id="half-boost"
+                min="1"
+                max="8"
+                step=".25"
+                v-model.number="multiplier"
+                :aria-valuetext="numberText(multiplier, 2) + ' 倍'"
+              />
               <p>
-                {{ days }} 天后，基础活跃度
-                <strong class="accent">{{ percent(simulation.remaining) }}</strong>，模拟强化后
-                <strong class="success">{{ percent(simulation.reinforced) }}</strong>
+                第 {{ days }} 天的基础活跃度为
+                <strong class="accent">{{ percent(simulation.remaining) }}</strong>，模拟强化后为
+                <strong class="success">{{ percent(simulation.reinforced) }}</strong>。
               </p>
             </div>
           </template>
-          <p v-else class="notice">固定记忆不随时间自然淡化</p>
+          <p class="notice" v-else>固定记忆不随时间自然淡化</p>
         </section>
-        <section class="panel stack forecast">
-          <h2 class="row"><CalendarClock class="accent" />未来 {{ days }} 天</h2>
-          <p class="hint">根据当前数据与配置预测。滑块只改变左侧示例，不会影响全库预测</p>
-          <dl class="counts" :aria-busy="lifecycle.busy">
-            <div v-for="(n, state) of lifecycle.value.forecast" :key="state">
-              <dt>
-                <span class="badge" :class="state"><i class="dot" />{{ states[state] }}</span>
-              </dt>
-              <dd>{{ lifecycle.busy ? '…' : numberText(n) }}</dd>
+        <section class="panel stack phases">
+          <header class="panel-head">
+            <h2><Clock3 />{{ types[kind] }}的变化节点</h2>
+            <span class="badge indigo">基础半衰期 {{ dayText(curve?.half_life ?? null) }}</span>
+          </header>
+          <div v-if="curve" class="stage-chart">
+            <div class="stage-title"><span>记忆状态</span><span>基础时间</span><span>模拟强化后</span></div>
+            <div class="stage-item" v-for="row in milestones" :key="row.state" :class="row.state">
+              <b><i class="dot" />{{ states[row.state] }}</b>
+              <span>{{ row.time === 0 ? '现在' : dayText(row.time) }}</span>
+              <strong>{{ row.time === 0 ? '现在' : dayText(row.time && row.time * multiplier) }}</strong>
             </div>
-          </dl>
-          <hr class="divider" />
-          <h3>{{ types[kind] }}的预计转换时间</h3>
-          <dl class="kv" v-if="curve">
-            <dt>从活跃到淡化</dt>
-            <dd>{{ dayText(curve.fading_days) }}</dd>
-            <dt>从活跃到休眠</dt>
-            <dd>{{ dayText(curve.dormant_days) }}</dd>
-            <dt>从活跃到归档</dt>
-            <dd>{{ dayText(curve.archive_days) }}</dd>
-          </dl>
-          <p class="hint">从最近一次有效强化开始，假设没有新的互动。实际时间受每条记忆的稳定性影响</p>
+          </div>
+          <p class="hint">
+            从上一次有效强化开始估算，假设之后不再互动。实际时间还取决于稳定性上限、有效期与固定状态。
+          </p>
         </section>
       </div>
       <div class="grid two">
         <section class="panel">
           <header class="panel-head">
             <h2><Archive />即将归档</h2>
-            <button class="link" type="button" @click="go('memories', { filters: { state: 'dormant' } })">
+            <UiButton class="link" type="button" @click="go('memories', { filters: { state: 'dormant' } })">
               查看休眠记录
-            </button>
+            </UiButton>
           </header>
           <MemoryLinks
             v-if="lifecycle.value.upcoming.length"
@@ -173,9 +204,9 @@ watch([changed, refreshing], () => void lifecycle.run(true))
         <section class="panel">
           <header class="panel-head">
             <h2><Pin />固定保护</h2>
-            <button class="link" type="button" @click="go('memories', { filters: { pinned: true } })">
+            <UiButton class="link" type="button" @click="go('memories', { filters: { pinned: true } })">
               查看全部固定
-            </button>
+            </UiButton>
           </header>
           <MemoryLinks v-if="lifecycle.value.protected.length" :items="lifecycle.value.protected" owner />
           <State v-else compact title="没有固定的记录" hint="可在记忆详情中固定需要长期保护的内容" />
@@ -187,24 +218,25 @@ watch([changed, refreshing], () => void lifecycle.run(true))
             <h2><Clock3 />各类半衰期</h2>
           </header>
           <div class="rows">
-            <button
+            <UiButton
               type="button"
               v-for="c in lifecycle.value.curves"
               :key="c.kind"
               class="row between"
               @click="go('settings', { setting: 'half_' + c.kind })"
             >
-              <span>{{ types[c.kind] || c.kind }}</span><b>{{ dayText(c.half_life) }}</b>
-            </button>
+              <span><KindIcon :kind="c.kind" />{{ types[c.kind] || c.kind }}</span
+              ><b>{{ dayText(c.half_life) }}</b>
+            </UiButton>
           </div>
           <p class="hint"><Info /> 选择类型可在设置中修改。固定的核心记忆不使用此处的半衰期</p>
         </section>
         <section class="panel">
           <header class="panel-head">
             <h2><TimerReset />维护记录</h2>
-            <button class="link" type="button" @click="go('settings', { setting: 'maintenance' })">
+            <UiButton class="link" type="button" @click="go('settings', { setting: 'maintenance' })">
               前往维护
-            </button>
+            </UiButton>
           </header>
           <JobList :items="jobs" />
         </section>
@@ -213,8 +245,11 @@ watch([changed, refreshing], () => void lifecycle.run(true))
   </div>
 </template>
 <style scoped>
+.page {
+  container: life / inline-size;
+}
 .top {
-  grid-template-columns: minmax(0, 1.65fr) minmax(290px, 1fr);
+  grid-template-columns: minmax(0, 1.6fr) minmax(355px, 1fr);
 }
 .panel-head :deep(.choice) {
   width: auto;
@@ -223,22 +258,221 @@ watch([changed, refreshing], () => void lifecycle.run(true))
 .panel-head + * {
   margin-top: 0;
 }
-.forecast {
-  justify-content: space-between;
+.forecast .panel-head {
+  gap: 12px;
 }
 .counts {
   display: grid;
-  gap: 16px;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: clamp(10px, 1.3cqi, 18px);
+  margin: 16px 0 12px;
+}
+.active {
+  --ink: var(--teal);
+  --paper: var(--teal-bg);
+}
+.fading {
+  --ink: var(--amber);
+  --paper: var(--amber-bg);
+}
+.dormant {
+  --ink: var(--purple);
+  --paper: var(--purple-bg);
+}
+.archived {
+  --ink: var(--blue);
+  --paper: var(--blue-bg);
+}
+.counts > div {
+  background: color-mix(in srgb, var(--paper) 82%, var(--surface));
+  border-radius: 16px;
+  padding: 13px 18px;
+}
+.counts dt,
+.stage-item b {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 13px;
+  font-weight: 610;
+  color: var(--ink);
 }
 .counts dd {
-  font-weight: 640;
-  font-size: 26px;
-  letter-spacing: -0.02em;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  line-height: 1.25;
   margin-top: 5px;
 }
-.counts .badge {
-  padding-inline: 9px;
+.counts dd b {
+  font-size: clamp(22px, 2.15cqi, 28px);
+  font-weight: 670;
+  letter-spacing: -0.03em;
+  overflow-wrap: anywhere;
+}
+.counts dd span {
+  color: var(--ink);
+  font-weight: 580;
+  font-size: 13px;
+}
+.simulator,
+.phases {
+  gap: 17px;
+  justify-content: space-between;
+}
+.stage-chart {
+  display: grid;
+  gap: 5px;
+  font-size: 13px;
+}
+.stage-chart > div {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 5px;
+  align-items: center;
+  text-align: right;
+}
+.stage-chart > div > :first-child {
+  text-align: left;
+}
+.stage-title {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 0 10px 4px 0;
+}
+.stage-item {
+  position: relative;
+  padding: 12px 10px 12px 5px;
+  min-height: 49px;
+}
+.stage-item b {
+  gap: 12px;
+}
+.stage-item:not(:last-child):after {
+  position: absolute;
+  left: 10px;
+  top: calc(50% + 9px);
+  height: calc(100% - 13px);
+  content: '';
+  width: 2px;
+  background: var(--line);
+}
+.stage-item .dot {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--surface);
+  box-shadow: 0 0 0 3px var(--paper);
+  color: var(--ink);
+}
+.stage-item strong {
+  color: var(--teal);
+  font-weight: 620;
+}
+.stage-item span {
+  font-weight: 550;
+}
+.adjustment {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: var(--subtle);
+  font-size: 13px;
+}
+.adjustment label {
+  font-weight: 560;
+}
+.adjustment label b {
+  color: var(--brand);
+  font-size: 15px;
+}
+.adjustment input {
+  width: 100%;
+  margin: 0;
+}
+.snaps {
+  display: flex;
+  gap: 6px;
+}
+.snaps button {
+  min-width: 37px;
+  min-height: 30px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  font-weight: 600;
+}
+.snaps button[aria-pressed='true'],
+.snaps button:hover {
+  color: var(--brand);
+  background: var(--tint);
+  border-color: var(--berry);
+}
+.rows .row span {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+}
+.rows .row .icon-tile {
+  width: 26px;
+  height: 26px;
+  border-radius: 9px;
+}
+.rows .row :deep(.icon-tile svg) {
+  height: 15px;
+  width: 15px;
+}
+@container life (width < 815px) {
+  .top {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .stage-item {
+    min-height: 42px;
+    padding-block: 8px;
+  }
+}
+@container life (width < 650px) {
+  .counts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .forecast .segment {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .forecast .segment button {
+    flex: 1;
+    padding-inline: 3px;
+    font-size: 12px;
+  }
+  .counts > div {
+    padding: 13px;
+  }
+  .adjustment {
+    padding: 13px;
+  }
+}
+@container life (width < 390px) {
+  .counts dd span {
+    font-size: 12px;
+  }
+  .stage-item b {
+    gap: 6px;
+  }
+  .stage-chart {
+    font-size: 12px;
+  }
+  .rows .row .icon-tile {
+    display: none;
+  }
+  .stage-item {
+    padding-inline: 5px 0;
+  }
+  .stage-title {
+    padding-right: 0;
+  }
 }
 .rows {
   display: grid;
@@ -261,21 +495,7 @@ watch([changed, refreshing], () => void lifecycle.run(true))
   width: 14px;
   height: 14px;
 }
-@media (max-width: 860px) {
-  .top {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .counts {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
-}
 @media (max-width: 500px) {
-  .counts {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .segment button {
-    padding-inline: 8px;
-  }
   .rows {
     gap: 0 10px;
   }

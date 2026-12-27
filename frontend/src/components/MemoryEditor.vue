@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import Choice from '../components/Choice.vue'
 import { choices } from '../choices'
-import { computed, ref, watch } from 'vue'
-import { CircleAlert, Plus, ScanFace, X } from '@lucide/vue'
-import { identityOf, inputDate, memoryOwner, percent } from '../format'
+import { computed, ref, watch, onMounted } from 'vue'
+import { CircleAlert, Pin, Plus, ScanFace, X } from '@lucide/vue'
+import ImportanceField from './ImportanceField.vue'
+import { calendar, identityOf, inputDate, memoryOwner } from '../format'
 import {
   emptyIdentity,
   entityKinds,
@@ -14,13 +15,37 @@ import {
   type Identity,
   type SaveInput,
 } from '../types'
-import { confirmAction, drawer, mutate, mutation, notify, overview } from '../workspace'
+import {
+  confirmAction,
+  drawer,
+  guardDraft,
+  mutate,
+  mutation,
+  notify,
+  overview,
+  personaName,
+} from '../workspace'
 import { post } from '../api'
 import IdentityFields from './IdentityFields.vue'
 
 const props = defineProps<{ detail?: Detail; identity?: Identity }>()
 const emit = defineEmits<{ dirty: [value: boolean] }>()
 const old = props.detail?.memory
+const form = ref<HTMLFormElement>()
+const origin = ref<InstanceType<typeof IdentityFields>>()
+const contextual =
+  !!old &&
+  (['assistant', 'reported', 'dialogue'].includes(old.subject) || !!props.detail?.participants?.length)
+const kindOptions = choices(types).map((option) => ({
+  ...option,
+  disabled: contextual && ['profile', 'preference', 'relation', 'plan'].includes(String(option.value)),
+}))
+onMounted(() => {
+  if (old) {
+    form.value?.closest('.dialog-content')?.scrollTo(0, 0)
+    form.value?.querySelector('textarea')?.focus({ preventScroll: true })
+  }
+})
 const draft = ref<SaveInput>({
   identity: identityOf(old ?? props.identity ?? emptyIdentity),
   text: old?.text ?? '',
@@ -32,11 +57,32 @@ const draft = ref<SaveInput>({
   entities: props.detail?.entities.map((e) => ({ ...e })) ?? [],
 })
 const eventDate = ref(old ? inputDate(old.event_at, true) : '')
-const initial = JSON.stringify([draft.value, eventDate.value])
-watch(
-  () => JSON.stringify([draft.value, eventDate.value]),
-  (v) => emit('dirty', initial !== v),
-)
+const originalEntities = props.detail?.entities ?? []
+const expandedEntities = ref(originalEntities.length <= 24)
+const entityNotice = ref<HTMLElement>()
+const changedEntities = computed(() => {
+  const values = draft.value.entities
+  return (
+    values.length !== originalEntities.length ||
+    values.some((value, index) => {
+      const previous = originalEntities[index]
+      return (
+        value.name !== previous.name || value.kind !== previous.kind || value.relation !== previous.relation
+      )
+    })
+  )
+})
+const tooMany = computed(() => changedEntities.value && draft.value.entities.length > 24)
+function restoreEntities() {
+  draft.value.entities = originalEntities.map((entity) => ({ ...entity }))
+  expandedEntities.value = false
+}
+const contents = computed(() => JSON.stringify([{ ...draft.value, entities: undefined }, eventDate.value]))
+const initial = contents.value
+const invalidDate = ref(false)
+const dirty = computed(() => invalidDate.value || changedEntities.value || initial !== contents.value)
+guardDraft(dirty)
+watch(dirty, (changed) => emit('dirty', changed))
 const shared = computed(() => !['default', 'session'].includes(draft.value.scope))
 const alert = computed(() => {
   switch (draft.value.scope) {
@@ -64,6 +110,14 @@ async function save() {
   if (mutation.value) return
   const item = draft.value
   if (!item.text.trim()) return notify('请填写有效的记忆正文', true)
+  if (!old && !origin.value?.validatePersona()) return
+  if (kindOptions.some((option) => option.disabled && item.kind === option.value))
+    return notify('请将这条记忆改为经历或事实等非个人资料类型', true)
+  if (tooMany.value) {
+    entityNotice.value?.scrollIntoView({ block: 'center' })
+    entityNotice.value?.focus({ preventScroll: true })
+    return
+  }
   const confirm = shared.value || (!!old && item.scope !== old.scope)
   if (
     confirm &&
@@ -81,7 +135,7 @@ async function save() {
       ...item,
       text: item.text.trim(),
       event_at,
-      entities: old || item.entities.length ? item.entities : undefined,
+      entities: changedEntities.value ? item.entities : undefined,
       plan_status:
         item.kind === 'plan'
           ? item.plan_status || 'unknown'
@@ -98,11 +152,11 @@ async function save() {
 }
 </script>
 <template>
-  <form id="memory-form" class="stack" @submit.prevent="save">
+  <form ref="form" id="memory-form" class="stack" @submit.prevent="save">
     <fieldset class="stack" :disabled="mutation">
-      <label class="field"
+      <label class="field draft-body"
         >记忆正文
-        <textarea
+        <UiTextarea
           v-model="draft.text"
           rows="4"
           maxlength="2000"
@@ -116,7 +170,7 @@ async function save() {
       <div class="field-grid">
         <label class="field"
           >记忆类型
-          <Choice v-model="draft.kind" :options="types" />
+          <Choice v-model="draft.kind" :options="kindOptions" />
         </label>
         <label class="field"
           >记忆范围
@@ -139,22 +193,28 @@ async function save() {
         </label>
         <label class="field" :class="{ full: draft.kind !== 'plan' }"
           >事件发生时间（留空取当前时间）
-          <input type="datetime-local" v-model="eventDate" />
+          <UiDate
+            type="datetime-local"
+            v-model="eventDate"
+            :min="calendar.firstMinute"
+            :max="calendar.lastMinute"
+            @invalid="invalidDate = $event"
+          />
         </label>
       </div>
+      <p v-if="contextual" class="hint row">
+        <CircleAlert />自身回复、转述和共同对话不能改为个人档案、偏好、关系或约定。
+      </p>
       <p v-if="alert" :class="shared ? 'notice warning' : 'hint row'"><CircleAlert />{{ alert }}</p>
-      <div class="row wrap">
-        <label class="row grow"
-          >重要性<input
-            type="range"
-            v-model.number="draft.importance"
-            min="0"
-            max="1"
-            step="0.01"
-          /><strong>{{ percent(draft.importance, 0) }}</strong></label
-        >
-        <label class="check"><input type="checkbox" role="switch" v-model="draft.pinned" />固定记忆</label>
-      </div>
+      <ImportanceField v-model="draft.importance">
+        <label class="pin-choice row">
+          <Pin class="accent" />
+          <span class="grow"
+            ><b>固定记忆</b><small class="hint">固定后不会自然衰减，仍会按相关性参与召回</small></span
+          >
+          <UiInput type="checkbox" aria-label="固定记忆" role="switch" v-model="draft.pinned" />
+        </label>
+      </ImportanceField>
       <hr class="divider" />
       <h3 class="row"><ScanFace class="accent" />来源身份</h3>
       <div v-if="old" class="inset stack tight">
@@ -163,43 +223,110 @@ async function save() {
       </div>
       <IdentityFields
         v-else
+        ref="origin"
         v-model="draft.identity"
         :require-session="draft.scope === 'session'"
         :require-group="draft.scope === 'group'"
       />
+      <p
+        v-if="
+          !old &&
+          identity?.persona_id &&
+          draft.identity.persona_id &&
+          draft.identity.persona_id !== identity.persona_id
+        "
+        class="hint row"
+      >
+        <CircleAlert />将保存到「{{ personaName(draft.identity.persona_id) }}」，原角色「{{
+          personaName(identity.persona_id)
+        }}」的列表中不会显示这条记忆。
+      </p>
       <hr class="divider" />
       <div class="row between">
         <h3>实体与关系</h3>
-        <button
+        <UiButton v-if="!expandedEntities" type="button" class="link" @click="expandedEntities = true"
+          >查看与调整</UiButton
+        >
+        <UiButton
+          v-else
           type="button"
           class="link"
           :disabled="draft.entities.length >= 24"
           @click="draft.entities.push({ kind: 'topic', name: '', relation: '' })"
         >
           <Plus />添加实体
-        </button>
+        </UiButton>
       </div>
-      <div v-for="(e, i) of draft.entities" :key="i" class="entity">
+      <div v-if="originalEntities.length > 24" class="stack tight">
+        <p ref="entityNotice" tabindex="-1" :class="tooMany ? 'notice warning' : 'hint'" role="status">
+          <template v-if="tooMany"
+            >修改实体后最多保留 24 个，还需移除
+            {{ draft.entities.length - 24 }} 个。也可以恢复原关联后只改正文。</template
+          >
+          <template v-else-if="!changedEntities"
+            >合并后共有 {{ originalEntities.length }} 个实体。直接保存会完整保留，调整实体后最多可保存 24
+            个。</template
+          >
+          <template v-else
+            >调整后保留 {{ draft.entities.length }} 个实体。保存时会替换原来的
+            {{ originalEntities.length }} 个。</template
+          >
+        </p>
+        <UiButton v-if="changedEntities" type="button" class="link" @click="restoreEntities"
+          >恢复原关联</UiButton
+        >
+      </div>
+      <div v-for="(e, i) of expandedEntities ? draft.entities : []" :key="i" class="entity">
         <label class="field"><span>类别</span><Choice v-model="e.kind" :options="entityKinds" /></label>
         <label class="field"
-          >名称<input type="text" v-model.trim="e.name" maxlength="120" required
+          >名称<UiInput type="text" v-model.trim="e.name" maxlength="120" required
         /></label>
         <label class="field"
-          >关系<input type="text" v-model.trim="e.relation" placeholder="例如：参与" maxlength="120"
+          >关系<UiInput type="text" v-model.trim="e.relation" placeholder="例如：参与" maxlength="120"
         /></label>
-        <button
+        <UiButton
           type="button"
           class="icon-btn ghost"
           aria-label="移除实体"
           @click="draft.entities.splice(i, 1)"
         >
           <X />
-        </button>
+        </UiButton>
       </div>
     </fieldset>
   </form>
 </template>
 <style scoped>
+.draft-body {
+  gap: 9px;
+  font-weight: 650;
+}
+.draft-body textarea {
+  background: color-mix(in srgb, var(--tint) 36%, var(--surface));
+  font-size: 15px;
+  padding: 15px 17px;
+  line-height: 1.65;
+  border-radius: 16px;
+}
+.draft-body small {
+  color: var(--muted);
+  font-weight: 450;
+}
+.pin-choice {
+  gap: 10px;
+  margin-top: 5px;
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+}
+.pin-choice .hint {
+  display: block;
+  margin-top: 3px;
+  line-height: 1.5;
+}
+.pin-choice b {
+  font-weight: 600;
+}
+
 .entity {
   display: grid;
   align-items: end;

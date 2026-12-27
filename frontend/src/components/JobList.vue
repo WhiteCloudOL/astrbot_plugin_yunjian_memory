@@ -73,7 +73,7 @@ function report(job: Job) {
           "
           >{{ outcome(j) }}</span
         >
-        <button
+        <UiButton
           type="button"
           v-if="j.state === 'failed' && retryable"
           class="icon-btn"
@@ -83,8 +83,8 @@ function report(job: Job) {
           @click="$emit('retry', j.id)"
         >
           <RotateCcw />
-        </button>
-        <button
+        </UiButton>
+        <UiButton
           type="button"
           v-if="j.state === 'failed' && retryable"
           class="icon-btn ghost"
@@ -94,7 +94,7 @@ function report(job: Job) {
           @click="$emit('ignore', j.id)"
         >
           <X />
-        </button>
+        </UiButton>
       </div>
       <small v-if="j.first_at && j.last_at" class="hint">
         {{ j.kind === 'summarize' ? '整理时段' : '消息时段' }} · {{ stamp(j.first_at, 'short')

@@ -16,7 +16,7 @@ defineProps<{
 </script>
 <template>
   <div class="memory-links">
-    <button
+    <UiButton
       type="button"
       v-for="item of items"
       :key="item.id"
@@ -26,7 +26,7 @@ defineProps<{
       <KindIcon :kind="item.kind" />
       <span class="grow stack">
         <span class="clamp" :title="item.text">{{ item.text }}</span>
-        <small class="row muted tight">
+        <small class="row muted tight link-meta">
           <Pin v-if="item.pinned" class="accent" aria-label="已固定" />
           <span v-if="speakerLabels[item.subject]" class="accent">{{ speakerLabels[item.subject] }}</span>
           <span>{{ types[item.kind] || item.kind }}</span>
@@ -43,7 +43,7 @@ defineProps<{
       </span>
       <span v-if="status" class="badge" :class="item.state">{{ states[item.state] }}</span>
       <ChevronRight class="soft chevron" />
-    </button>
+    </UiButton>
   </div>
 </template>
 <style scoped>
@@ -74,8 +74,12 @@ defineProps<{
   --lines: 1;
   font-weight: 500;
 }
-small {
-  gap: 10px;
+.link-meta {
+  flex-wrap: wrap;
+  gap: 3px 10px;
+}
+.link-meta > .ellipsis {
+  max-width: 100%;
 }
 small .lucide {
   width: 13px;
@@ -100,9 +104,9 @@ small time {
   .chevron {
     display: none;
   }
-  small {
+  .link-meta {
     font-size: 11px;
-    gap: 6px;
+    gap: 3px 6px;
   }
 }
 </style>

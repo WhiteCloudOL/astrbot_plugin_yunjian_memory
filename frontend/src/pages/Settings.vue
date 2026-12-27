@@ -1,48 +1,54 @@
 <script setup lang="ts">
 import Choice from '../components/Choice.vue'
+import StrategyPresets from '../components/StrategyPresets.vue'
 
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
-  Brain,
-  Check,
+  ArrowRight,
+  Compass,
+  CircleCheck,
   ChevronRight,
-  Cloud,
+  Pencil,
   Coins,
   Cpu,
   Eye,
   FolderClock,
-  Leaf,
+  Undo2,
   MessageSquareText,
   RotateCcw,
   Save,
   Search,
   Settings2,
   Shield,
-  SlidersHorizontal,
   Sparkles,
   TextQuote,
   Timer,
   TriangleAlert,
   Wrench,
+  X,
 } from '@lucide/vue'
 import { download, explain, post, readJsonFile, useLoad } from '../api'
-import { displayValue, invalid, normalized, validateFile } from '../configuration'
+import { displayValue, invalid, matchesSetting, normalized, validateFile } from '../configuration'
 import { inputDate } from '../format'
-import { modes, type Preset, type Values } from '../types'
+import { type Preset, type Values } from '../types'
 import { confirmAction, dirty, refreshing, mutate, mutation, notify, route } from '../workspace'
 import CapturePolicy from '../components/CapturePolicy.vue'
 import MaintenanceTools from '../components/MaintenanceTools.vue'
 import SettingField from '../components/SettingField.vue'
 import State from '../components/State.vue'
 import DialogFrame from '../components/DialogFrame.vue'
+import SetupAssistant from '../components/SetupAssistant.vue'
 
+const originalGuide = ref('')
+const guiding = computed(() => !!originalGuide.value)
 const settings = useLoad((signal) => post('settings', {}, signal), route.value.setting !== 'maintenance')
 const data = computed(() => settings.value!)
 const draft = ref<Values>({})
 const group = ref('models')
 const query = ref('')
+const panels = ref<HTMLElement>()
 const advanced = ref(false)
 const maintenance = ref(route.value.setting === 'maintenance')
 const reviewing = ref(false)
@@ -65,34 +71,36 @@ function idleLabel(seconds: number) {
   if (seconds % 60 === 0) return seconds / 60 + ' 分钟'
   return seconds + ' 秒'
 }
-const presets = {
-  light: { name: '轻量', icon: Leaf },
-  balanced: { name: '均衡', icon: Cloud },
-  deep: { name: '增强', icon: Brain },
+const fieldBreaks: Record<string, string> = {
+  instant_llm: '整理方式',
+  batch_messages: '整理窗口',
+  plugin_api_enabled: '插件联动',
+  rerank: '候选复核',
+  prompt_search: '对话工具',
+  model_concurrency: '并发与间隔',
+  storage_mb: '存储与队列',
+  backup_hours: '自动备份',
 }
-const presetLookup: Record<string, string> = { ...modes, hybrid: '本地 + 语义', deep: '混合 + 复核' }
 const keys = computed(() => Object.keys(settings.value?.schema ?? {}))
-const matching = computed(() => {
+const grouped = computed(() => {
   const term = query.value.trim().toLowerCase()
-  return data.value.groups
-    .map((g) => {
-      const entries = g.keys.filter(
-        (k) =>
-          !term ||
-          [g.title, data.value.schema[k].description, data.value.schema[k].hint || '', k].some((s) =>
-            s.toLowerCase().includes(term),
-          ),
-      )
-      const basic = entries.filter((k) => {
-        if (term) return true
-        if (k === 'trusted_plugins')
-          return draft.value.plugin_api_enabled || invalid(k, normalizedDraft.value[k], data.value)
-        return !g.advanced.includes(k)
-      })
-      return { ...g, basic, advanced: term ? [] : g.advanced }
+  return data.value.groups.map((g) => {
+    const entries = g.keys.filter((k) => matchesSetting(data.value, g.title, k, term))
+    const basic = entries.filter((k) => {
+      if (term) return true
+      if (k === 'trusted_plugins')
+        return draft.value.plugin_api_enabled || invalid(k, normalizedDraft.value[k], data.value)
+      return !g.advanced.includes(k)
     })
-    .filter((g) => (term ? g.basic.length : g.key === group.value))
+    return { ...g, basic, advanced: term ? [] : g.advanced }
+  })
 })
+const matching = computed(() =>
+  grouped.value.filter((g) => (query.value ? g.basic.length : g.key === group.value)),
+)
+const count = computed(() => matching.value.reduce((n, g) => n + g.basic.length, 0))
+const currentGroup = computed(() => data.value.groups.find((g) => g.key === group.value)?.title)
+const different = computed(() => new Set(changedKeys.value))
 const normalizedDraft = computed(() =>
   Object.fromEntries(keys.value.map((k) => [k, normalized(data.value.schema[k], draft.value[k])])),
 )
@@ -102,13 +110,6 @@ const changedKeys = computed(() =>
   ),
 )
 const backgroundSlots = computed(() => Math.max(1, Number(draft.value.model_concurrency) - 1))
-const needsEncoder = computed(
-  () =>
-    draft.value.mode !== 'keyword' &&
-    !data.value.models.some(
-      (item) => item.type === 'embedding' && item.id === draft.value.embedding_provider,
-    ),
-)
 const sharing = computed(() => {
   if (draft.value.default_scope === 'user') return '回忆同一用户跨会话、跨群的经历及本群公共记忆'
   if (draft.value.default_scope === 'session') return '回忆当前来源会话及本群公共记忆'
@@ -168,7 +169,7 @@ const warnings = computed(() => {
   return messages
 })
 const currentPreset = computed(() =>
-  Object.keys(presets).find((k) => {
+  Object.keys(settings.value?.presets ?? {}).find((k) => {
     const patch = settings.value?.presets[k as Preset]
     return (
       patch &&
@@ -185,6 +186,7 @@ watch(changedKeys, (x) => {
 onBeforeUnmount(() => (dirty.value = false))
 watch(refreshing, async () => {
   if (maintenance.value) return
+  originalGuide.value = ''
   if (settings.value) draft.value = structuredClone(settings.value.values)
   await settings.run(true)
 })
@@ -196,27 +198,62 @@ watch(
     if (route.value.setting && !maintenance.value) void focusField(route.value.setting)
   },
 )
+watch(route, async (next) => {
+  if (!next.setting) return
+  if (next.setting === 'maintenance') return toggle(true)
+  if (maintenance.value) await toggle(false)
+  if (settings.value) await focusField(next.setting)
+})
 async function focusField(key: string) {
+  if (mutation.value) return
+  reviewing.value = false
+  if (key === 'guide') {
+    route.value = {}
+    if (!guiding.value) originalGuide.value = JSON.stringify(draft.value)
+    window.scrollTo({ top: 0, behavior: 'instant' })
+    return
+  }
+  originalGuide.value = ''
   const g = settings.value?.groups.find((item) => item.keys.includes(key))
   if (!g) return
-  query.value = ''
+  query.value = key === 'trusted_plugins' && !draft.value.plugin_api_enabled ? key : ''
   group.value = g.key
   advanced.value = g.advanced.includes(key)
   await nextTick()
   const row = [...document.querySelectorAll<HTMLElement>('[data-setting]')].find(
     (el) => el.dataset.setting === key,
   )
-  row?.scrollIntoView({ block: 'center' })
-  row?.querySelector<HTMLElement>("input,[role='combobox'],textarea")?.focus({ preventScroll: true })
+  if (!row) return
+  const fold = row.closest('details')
+  // A programmatic jump must reveal ::details-content before scrolling and focusing.
+  fold?.classList.add('jump')
+  row.scrollIntoView({ block: 'center' })
+  if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    row.animate([{ background: 'var(--tint)' }, { background: 'transparent' }], { duration: 1150 })
+  }
+  row
+    .querySelector<HTMLElement>(
+      "input:not([type=range]),[role='combobox'],textarea,.segment button[aria-pressed=true]",
+    )
+    ?.focus({ preventScroll: true })
+  fold?.classList.remove('jump')
 }
-async function changeGroup(key: string) {
+function changeGroup(key: string) {
   group.value = key
   query.value = ''
   advanced.value = false
-  await nextTick()
-  const first = document.querySelector<HTMLElement>('.config')
-  if (first && first.getBoundingClientRect().top < 60) first.scrollIntoView({ block: 'start' })
 }
+watch(
+  [group, query],
+  () => {
+    const area = panels.value
+    const nav = area?.previousElementSibling?.getBoundingClientRect()
+    if (!area || !nav) return
+    const visibleTop = window.matchMedia('(max-width: 780px)').matches ? nav.bottom : nav.top
+    if (area.getBoundingClientRect().top < visibleTop - 1) area.scrollIntoView({ block: 'start' })
+  },
+  { flush: 'post' },
+)
 function applyPreset(key: Preset) {
   const patch = data.value.presets[key]
   for (const [k, v] of Object.entries(patch)) {
@@ -231,11 +268,7 @@ function applyPreset(key: Preset) {
       continue
     draft.value[k] = structuredClone(v)
   }
-  notify(
-    changedKeys.value.length
-      ? presets[key].name + '预设已写入草稿。请检查修改后保存'
-      : '当前配置已符合所选预设',
-  )
+  if (!changedKeys.value.length) notify('当前设置已与所选预设一致，无需保存')
 }
 function undo() {
   draft.value = structuredClone(data.value.values)
@@ -321,10 +354,15 @@ async function save() {
       version: data.value.version,
       confirm: true,
     })
+    originalGuide.value = ''
     settings.value = response
     reviewing.value = false
     notify('设置已保存并生效')
   })
+}
+async function startGuide() {
+  if (maintenance.value) await toggle(false)
+  if (settings.value && !settings.busy) await focusField('guide')
 }
 async function toggle(value: boolean) {
   if (
@@ -334,21 +372,35 @@ async function toggle(value: boolean) {
   )
     return
   if (value && dirty.value) draft.value = structuredClone(data.value.values)
+  if (guiding.value) window.scrollTo({ top: 0, behavior: 'instant' })
+  originalGuide.value = ''
   maintenance.value = value
   if (!value && !settings.value && !settings.busy) await settings.run()
 }
 </script>
 <template>
-  <div class="page" :inert="settings.busy && !!settings.value && !maintenance">
+  <div class="page studio" :inert="settings.busy && !!settings.value && !maintenance">
     <header class="page-head">
       <h1>设置与维护</h1>
-      <div class="segment">
-        <button type="button" :aria-pressed="!maintenance" @click="toggle(false)" :disabled="mutation">
+      <div v-rail class="segment">
+        <UiButton
+          type="button"
+          :aria-pressed="!maintenance && !guiding"
+          @click="toggle(false)"
+          :disabled="mutation"
+        >
           <Settings2 />参数设置
-        </button>
-        <button type="button" :aria-pressed="maintenance" @click="toggle(true)" :disabled="mutation">
+        </UiButton>
+        <UiButton
+          type="button"
+          :aria-pressed="guiding"
+          :disabled="mutation || settings.busy"
+          @click="startGuide"
+          ><Compass />配置向导</UiButton
+        >
+        <UiButton type="button" :aria-pressed="maintenance" @click="toggle(true)" :disabled="mutation">
           <Wrench />维护与备份
-        </button>
+        </UiButton>
       </div>
     </header>
     <MaintenanceTools v-if="maintenance" />
@@ -359,188 +411,219 @@ async function toggle(value: boolean) {
       @retry="settings.run()"
     />
     <template v-else>
-      <section class="panel presets">
-        <div class="intro">
-          <h2 class="row"><SlidersHorizontal class="accent" />策略预设</h2>
-          <p class="hint">轻量和均衡都结合本地与语义检索。轻量减少整理次数和注入量，增强按需复核</p>
-          <button v-if="needsEncoder" class="link" type="button" @click="focusField('embedding_provider')">
-            当前仅本地检索 · 选择向量模型
-          </button>
-          <details class="preset-info">
-            <summary>预设会修改哪些设置？</summary>
-            <p class="hint">
-              三档都会调整整理窗口和检索预算，开启全量记忆，关闭采集白名单开关和即时
-              LLM，保留名单内容、模型、提示词、访问规则和保留期
-            </p>
-            <p class="hint">
-              向量模型会接收记忆摘要和检索问题，建库与查询可能产生费用。保存前可预览每项修改
-            </p>
-          </details>
-        </div>
-        <div class="choices">
-          <button
-            type="button"
-            class="row"
-            v-for="(p, key) of presets"
-            :key="key"
-            :aria-pressed="currentPreset === key"
-            @click="applyPreset(key)"
-          >
-            <component :is="p.icon" />
-            <span class="stack grow"
-              ><b>{{ p.name }}</b
-              ><small>每窗 {{ data.presets[key].batch_messages }} 条</small>
-              <small>{{ presetLookup[String(data.presets[key].mode)] }}</small></span
-            >
-            <Check v-if="currentPreset === key" />
-          </button>
-        </div>
-      </section>
-      <aside
-        v-if="draft.full_capture || emptyWhitelist || !draft.auto_capture"
-        class="notice warning policy-notice"
-      >
-        <TriangleAlert />
-        <div>
-          <p v-if="!draft.auto_capture">自动采集已关闭，手动记住和召回照常运行</p>
-          <p v-if="emptyWhitelist">采集白名单已开启且为空，当前采集范围为空</p>
-          <p v-if="draft.full_capture">全量记忆开启时，未唤醒的群消息也参与采集</p>
-        </div>
-        <button v-if="dirty" type="button" class="link" @click="review">
-          预览 {{ changedKeys.length }} 项修改
-        </button>
-      </aside>
-      <div class="grid settings">
-        <aside class="stack sticky">
-          <label class="search"
-            ><Search /><input
-              type="search"
-              v-model.trim="query"
-              placeholder="查找设置"
-              aria-label="查找设置"
-          /></label>
-          <div class="groups">
-            <button
-              type="button"
-              v-for="g in data.groups"
-              :key="g.key"
-              class="row"
-              :aria-pressed="!query && group === g.key"
-              @click="changeGroup(g.key)"
-            >
-              <component :is="icons[g.key] || Settings2" /><span class="grow">{{ g.title }}</span>
-              <span class="dot accent" v-if="g.keys.some((k) => changedKeys.includes(k))"></span>
-              <ChevronRight v-else />
-            </button>
-          </div>
-          <div class="compact-groups">
-            <Choice
-              aria-label="设置分组"
-              :model-value="query ? '' : group"
-              placeholder="搜索结果"
-              @change="changeGroup"
-              :options="data.groups.map((g) => ({ value: g.key, label: g.title }))"
-            />
-          </div>
-        </aside>
-        <div class="stack">
-          <section v-for="g in matching" :key="g.key" class="panel config">
-            <header class="panel-head">
-              <h2><component :is="icons[g.key] || Settings2" />{{ g.title }}</h2>
-              <small v-if="g.key === 'models'" class="muted">自动入库使用 AstrBot 已配置的对话模型</small>
-            </header>
-            <p class="hint" v-if="g.key === 'privacy'">{{ sharing }}</p>
-            <p class="hint" v-if="g.key === 'capture'">
-              全量记忆控制采集范围，白名单选择来源会话，LLM 整理窗口记忆
-            </p>
-            <p class="notice warning" v-if="g.key === 'capture' && draft.auto_capture && !draft.use_llm">
-              <TriangleAlert />自动模型处理已暂停，消息按队列容量和保留期限暂存
-            </p>
-            <p
-              class="notice warning"
-              v-else-if="g.key === 'capture' && draft.auto_capture && draft.instant_llm"
-            >
-              <TriangleAlert />即时 LLM 逐条整理消息；窗口 LLM 合并请求并保留上下文
-            </p>
-            <p class="hint" v-else-if="g.key === 'capture' && draft.auto_capture">
-              窗口 LLM · 每批最多 {{ draft.batch_messages }} 条，达到 {{ draft.batch_chars }} 字或空闲
-              {{ idleLabel(Number(draft.idle_seconds)) }} 也会处理。从首条消息起最长等待
-              {{ idleLabel(Number(draft.max_window_seconds || draft.idle_seconds)) }}，每窗最多归纳
-              {{ draft.extract_limit }} 条记忆
-            </p>
-            <p class="hint" v-if="g.key === 'limits'">
-              后台共用 {{ backgroundSlots }} 个模型请求名额，提取最多同时处理
-              {{ Math.min(Number(draft.extract_concurrency), backgroundSlots) }} 批，向量索引最多同时处理
-              {{ Math.min(Number(draft.vector_concurrency), backgroundSlots) }} 批。提取请求至少间隔
-              {{ draft.extract_interval_ms }} 毫秒。提取失败后最多自动重试 {{ draft.extract_retries }} 次。
-              模型总并发大于 1 时为聊天保留一个名额
-            </p>
-            <p class="hint" v-if="g.key === 'prompts'">
-              自定义记忆提取、摘要与引用方式。使用示例消息预览实际提示词
-            </p>
-            <p class="notice warning" v-if="g.key === 'prompts' && (!draft.use_llm || !draft.auto_capture)">
-              <TriangleAlert />自动提取已暂停，提示词保存后将在恢复提取时使用
-            </p>
-            <div>
-              <SettingField
-                v-for="key of g.basic"
-                :name="key"
-                :settings="data"
-                v-model="draft[key]"
-                @preview="previewPrompt"
-                :key="key"
+      <SetupAssistant
+        v-if="guiding"
+        :data="data"
+        :draft="draft"
+        :values="normalizedDraft"
+        :active="currentPreset"
+        :count="changedKeys.length"
+        :can-undo="originalGuide !== JSON.stringify(draft)"
+        @preset="applyPreset"
+        @undo="draft = JSON.parse(originalGuide)"
+        @review="review"
+        @locate="focusField"
+        @close="toggle(false)"
+      />
+      <template v-else>
+        <StrategyPresets :presets="data.presets" :active="currentPreset" @choose="applyPreset" />
+        <div class="grid settings">
+          <aside class="panel sticky">
+            <div class="search" :class="{ filled: query }">
+              <Search /><UiInput
+                type="search"
+                v-model.trim="query"
+                placeholder="查找设置"
+                aria-label="查找设置"
+                @keydown.esc="query = ''"
+              />
+              <UiButton class="clear" v-if="query" aria-label="清除设置搜索" @click="query = ''"
+                ><X
+              /></UiButton>
+            </div>
+            <nav class="groups" aria-label="参数分类" v-rail>
+              <UiButton
+                type="button"
+                v-for="g in grouped"
+                :key="g.key"
+                class="row"
+                :aria-label="g.title"
+                :aria-pressed="!query && group === g.key"
+                @click="changeGroup(g.key)"
+              >
+                <component :is="icons[g.key] || Settings2" /><span class="grow">{{ g.title }}</span>
+                <span
+                  class="dot accent"
+                  v-if="g.keys.some((k) => different.has(k))"
+                  title="有未保存的修改"
+                ></span>
+                <small v-if="query" :class="{ match: g.basic.length }">{{ g.basic.length }}</small>
+                <ChevronRight v-else />
+              </UiButton>
+            </nav>
+            <div class="compact-groups">
+              <Choice
+                aria-label="设置分组"
+                :model-value="query ? '' : group"
+                placeholder="搜索结果"
+                @change="changeGroup"
+                :options="
+                  grouped.map((g) => ({
+                    value: g.key,
+                    label: g.title,
+                    hint: g.keys.some((k) => different.has(k))
+                      ? '有未保存的修改'
+                      : query
+                        ? g.basic.length + ' 项匹配'
+                        : '',
+                  }))
+                "
               />
             </div>
-            <details
-              class="fold"
-              v-if="g.advanced.length"
-              :open="advanced"
-              @toggle="advanced = ($event.target as HTMLDetailsElement).open"
-            >
-              <summary>
-                高级参数 <small>{{ g.advanced.length }} 项</small>
-              </summary>
-              <SettingField
-                v-for="key of g.advanced"
-                :name="key"
+          </aside>
+          <div class="stack panels" ref="panels">
+            <div v-if="query" class="results row between wrap">
+              <span role="status">找到 {{ count }} 项设置</span>
+              <UiButton class="link" @click="query = ''">返回{{ currentGroup }}</UiButton>
+            </div>
+            <section v-for="g in matching" :key="g.key" class="panel config">
+              <header class="panel-head">
+                <h2>
+                  <span class="heading-icon"><component :is="icons[g.key] || Settings2" /></span
+                  >{{ g.title }}
+                </h2>
+                <small v-if="g.keys.some((k) => different.has(k))" class="edited"
+                  >已改 {{ g.keys.filter((k) => different.has(k)).length }} 项</small
+                >
+              </header>
+              <p class="annotation" v-if="g.key === 'privacy'">{{ sharing }}</p>
+              <template v-if="g.key === 'capture'">
+                <div
+                  v-if="!draft.auto_capture || emptyWhitelist || !draft.use_llm || draft.instant_llm"
+                  class="notice warning policy-notice"
+                >
+                  <TriangleAlert />
+                  <div>
+                    <p v-if="!draft.auto_capture">自动采集已关闭，手动记住和召回照常运行</p>
+                    <p v-if="emptyWhitelist">采集白名单已开启且为空，当前采集范围为空</p>
+                    <p v-if="draft.auto_capture && !draft.use_llm">
+                      自动模型处理已暂停，消息按队列容量和保留期限暂存
+                    </p>
+                    <p v-else-if="draft.auto_capture && draft.instant_llm">
+                      即时 LLM 逐条整理消息，窗口 LLM 合并请求并保留上下文
+                    </p>
+                  </div>
+                </div>
+              </template>
+              <div v-if="g.key === 'limits'" class="annotation">
+                <p>
+                  后台共用 {{ backgroundSlots }} 个请求名额，提取可同时处理
+                  {{ Math.min(Number(draft.extract_concurrency), backgroundSlots) }} 批，向量索引可同时处理
+                  {{ Math.min(Number(draft.vector_concurrency), backgroundSlots) }} 批。模型总并发大于 1
+                  时为聊天保留一个名额。
+                </p>
+                <p>
+                  提取请求至少间隔 {{ draft.extract_interval_ms }} 毫秒，失败后最多自动重试
+                  {{ draft.extract_retries }} 次。
+                </p>
+              </div>
+              <template v-if="g.key === 'prompts'">
+                <p v-if="!draft.use_llm || !draft.auto_capture" class="notice warning policy-notice">
+                  <TriangleAlert />自动提取已暂停，提示词保存后将在恢复提取时使用
+                </p>
+                <p v-else class="annotation">
+                  可以用示例消息预览提取、摘要和引用时的提示词，不会请求模型。
+                </p>
+              </template>
+              <div>
+                <template v-for="key of g.basic" :key="key">
+                  <div v-if="!query && fieldBreaks[key]" class="subhead">
+                    <h3>{{ fieldBreaks[key] }}</h3>
+                    <p
+                      v-if="
+                        key === 'batch_messages' &&
+                        draft.auto_capture &&
+                        draft.use_llm &&
+                        !draft.instant_llm
+                      "
+                    >
+                      每批最多 {{ draft.batch_messages }} 条，达到 {{ draft.batch_chars }} 字或空闲
+                      {{ idleLabel(Number(draft.idle_seconds)) }} 也会处理。从首条消息起最长等待
+                      {{ idleLabel(Number(draft.max_window_seconds || draft.idle_seconds)) }}，每窗最多归纳
+                      {{ draft.extract_limit }} 条记忆。
+                    </p>
+                    <p v-else-if="key === 'batch_messages'">
+                      恢复窗口整理后，以下消息数量和等待时间限制才会生效。
+                    </p>
+                  </div>
+                  <SettingField
+                    :name="key"
+                    :settings="data"
+                    :draft="draft"
+                    :advanced="!!query && data.groups.some((group) => group.advanced.includes(key))"
+                    v-model="draft[key]"
+                    @preview="previewPrompt"
+                  />
+                </template>
+              </div>
+              <details
+                class="fold"
+                v-if="g.advanced.length"
+                :open="advanced"
+                @toggle="advanced = ($event.target as HTMLDetailsElement).open"
+              >
+                <summary>
+                  <ChevronRight /> 高级参数 <small>{{ g.advanced.length }} 项</small
+                  ><i
+                    v-if="g.advanced.some((k) => different.has(k))"
+                    class="dot accent"
+                    title="高级参数有未保存的修改"
+                  ></i>
+                </summary>
+                <SettingField
+                  v-for="key of g.advanced"
+                  :draft="draft"
+                  :name="key"
+                  :settings="data"
+                  v-model="draft[key]"
+                  @preview="previewPrompt"
+                  :key="key"
+                />
+              </details>
+              <CapturePolicy
+                v-if="!query && ['models', 'capture', 'retrieval'].includes(g.key)"
                 :settings="data"
-                v-model="draft[key]"
-                @preview="previewPrompt"
-                :key="key"
+                :draft="normalizedDraft"
+                @locate="focusField"
               />
-            </details>
-            <CapturePolicy
-              v-if="!query && (g.key === 'models' || g.key === 'capture')"
-              :settings="data"
-              :draft="draft"
-            />
-          </section>
-          <State v-if="!matching.length" class="panel" title="没有匹配的设置"
-            ><button class="link" @click="query = ''">清除搜索</button></State
-          >
+            </section>
+            <State v-if="!matching.length" class="panel" title="没有匹配的设置"
+              ><UiButton class="link" @click="query = ''">清除搜索</UiButton></State
+            >
+          </div>
         </div>
-      </div>
-      <footer class="panel tools row wrap between">
-        <div class="row wrap tight">
-          <button type="button" class="btn small ghost" @click="fileInput?.click()">
-            <ArrowUpFromLine />导入配置
-          </button>
-          <input type="file" hidden accept=".json" ref="fileInput" @change="importConfig" />
-          <button type="button" class="btn small ghost" @click="exportConfig">
-            <ArrowDownToLine />导出配置
-          </button>
-          <button type="button" class="btn small ghost" @click="reset"><RotateCcw />恢复默认</button>
+        <footer class="file-actions row between wrap">
+          <div class="row wrap tight">
+            <UiButton type="button" class="btn small ghost" @click="fileInput?.click()"
+              ><ArrowUpFromLine />导入配置</UiButton
+            >
+            <UiInput type="file" hidden accept=".json" ref="fileInput" @change="importConfig" />
+            <UiButton type="button" class="btn small ghost" @click="exportConfig"
+              ><ArrowDownToLine />导出配置</UiButton
+            >
+            <UiButton type="button" class="btn small ghost" @click="reset"><RotateCcw />恢复默认</UiButton>
+          </div>
+          <div v-if="!dirty" class="row status">
+            <span><CircleCheck />当前设置已生效</span>
+            <UiButton class="btn" disabled><Eye />检查并保存</UiButton>
+          </div>
+        </footer>
+        <div class="panel tools pending" v-if="dirty">
+          <span class="changes" aria-live="polite"><Pencil />已改动 {{ changedKeys.length }} 项</span>
+          <UiButton class="link" @click="undo" :disabled="mutation"><Undo2 />撤销</UiButton>
+          <UiButton class="btn primary" :disabled="mutation" @click="review"><Eye />检查并保存</UiButton>
         </div>
-        <div class="row">
-          <span class="hint" aria-live="polite" :class="{ warning: dirty }">{{
-            dirty ? changedKeys.length + ' 项未保存' : '当前设置已生效'
-          }}</span>
-          <button v-if="dirty" class="link" type="button" @click="undo">撤销</button>
-          <button type="button" class="btn primary" :disabled="!dirty || mutation" @click="review">
-            <Eye />检查并保存
-          </button>
-        </div>
-      </footer>
+      </template>
       <DialogFrame
         v-if="preview"
         :title="preview.title + ' · 提示词预览'"
@@ -552,7 +635,7 @@ async function toggle(value: boolean) {
         </p>
         <pre class="preview-text inset">{{ preview.text }}</pre>
         <template #footer>
-          <button type="button" class="btn primary" @click="preview = undefined">返回编辑</button>
+          <UiButton type="button" class="btn primary" @click="preview = undefined">返回编辑</UiButton>
         </template>
       </DialogFrame>
       <DialogFrame
@@ -562,13 +645,30 @@ async function toggle(value: boolean) {
         :busy="mutation"
         @close="reviewing = false"
       >
-        <p class="notice warning" v-for="warning in warnings" :key="warning">
-          <TriangleAlert />{{ warning }}
-        </p>
+        <div class="notice warning" v-if="warnings.length">
+          <TriangleAlert />
+          <div>
+            <p v-for="warning in warnings" :key="warning">{{ warning }}</p>
+          </div>
+        </div>
         <div class="diff" v-for="k in changedKeys" :key="k">
-          <strong>{{ data.schema[k].description }}</strong>
-          <small class="muted">{{ displayValue(data.values[k], data.schema[k]) }}</small>
-          <span>{{ displayValue(normalizedDraft[k], data.schema[k]) }}</span>
+          <UiButton
+            class="diff-link"
+            :disabled="mutation"
+            :aria-label="'返回调整' + data.schema[k].description"
+            @click="focusField(k)"
+          >
+            <strong>{{ data.schema[k].description }}</strong><Pencil />
+          </UiButton>
+          <div class="values">
+            <div>
+              <b>修改前</b><small>{{ displayValue(data.values[k], data.schema[k]) }}</small>
+            </div>
+            <ArrowRight />
+            <div>
+              <b>保存后</b><span>{{ displayValue(normalizedDraft[k], data.schema[k]) }}</span>
+            </div>
+          </div>
         </div>
         <CapturePolicy
           v-if="
@@ -583,170 +683,374 @@ async function toggle(value: boolean) {
                   'capture_replies',
                   'extract_detail',
                   'mode',
+                  'max_tokens',
+                  'image_captions',
+                  'capture_sessions',
                   'rerank',
                   'deep_llm',
                 ].includes(k) || k.endsWith('_provider'),
             )
           "
           :settings="data"
-          :draft="draft"
+          :draft="normalizedDraft"
+          @locate="focusField"
         />
         <template #footer>
-          <button class="btn" type="button" :disabled="mutation" @click="reviewing = false">
+          <UiButton class="btn" type="button" :disabled="mutation" @click="reviewing = false">
             返回编辑
-          </button>
-          <button class="btn primary" type="button" :disabled="mutation" @click="save">
+          </UiButton>
+          <UiButton class="btn primary" type="button" :disabled="mutation" @click="save">
             <Save />确认保存
-          </button>
+          </UiButton>
         </template>
       </DialogFrame>
     </template>
   </div>
 </template>
 <style scoped>
-.policy-notice {
-  align-items: center;
-  flex-wrap: wrap;
+.studio {
+  --columns: clamp(200px, 16vw, 228px);
+  --studio-gap: clamp(14px, 1.5vw, 22px);
 }
-.policy-notice div {
-  flex: 1;
-  min-width: 160px;
+.settings {
+  grid-template-columns: var(--columns) minmax(0, 1fr);
+  align-items: start;
+  gap: var(--studio-gap);
 }
-.policy-notice button {
-  margin-left: auto;
-}
-.presets {
+.sticky {
   display: grid;
-  grid-template-columns: minmax(255px, 1fr) minmax(500px, 1.6fr);
-  align-items: center;
-  gap: 22px;
+  gap: 14px;
+  position: sticky;
+  top: calc(var(--top) + 20px);
+  padding: 15px;
+  min-width: 0;
 }
-.intro h2 {
-  margin-bottom: 8px;
-}
-.preset-info {
-  margin-top: 6px;
-  font-size: 12px;
-  color: var(--primary);
-}
-.preset-info summary {
-  cursor: pointer;
-  width: fit-content;
-}
-.preset-info p {
-  margin-top: 6px;
-}
-.choices {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-.choices button {
-  position: relative;
+.search input[type='search'] {
+  border-radius: 16px;
   background: var(--subtle);
-  border: 1px solid transparent;
-  border-radius: 14px;
-  padding: 16px 13px;
-  text-align: left;
-  gap: 10px;
+  border-color: var(--line);
+  height: 40px;
+  font-size: 13px;
 }
-.choices .lucide:last-child {
+.search input:focus {
+  background: var(--surface);
+  border-color: var(--berry);
+}
+.search.filled input {
+  padding-right: 36px;
+}
+.clear {
+  display: grid;
+  place-items: center;
   position: absolute;
-  top: 9px;
-  right: 9px;
+  right: 5px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: var(--muted);
+}
+.clear:hover {
+  background: var(--hover);
+}
+.clear svg {
   width: 16px;
   height: 16px;
 }
-.choices button:hover {
-  background: var(--hover);
-}
-.choices button[aria-pressed='true'] {
-  background: var(--tint);
-  color: var(--primary);
-  border-color: color-mix(in srgb, var(--primary) 58%, var(--line));
-}
-.choices small {
-  color: var(--muted);
-}
-.choices .stack {
-  gap: 2px;
-}
-.choices .lucide:first-child {
-  width: 21px;
-  height: 21px;
-  color: var(--primary);
-}
-.settings {
-  grid-template-columns: clamp(195px, 19vw, 290px) minmax(0, 1fr);
-  align-items: start;
-}
-.sticky {
-  position: sticky;
-  top: calc(var(--top) + 18px);
-}
 .groups {
+  overflow: auto;
+  scrollbar-width: thin;
+  max-height: calc(100dvh - var(--top) - 122px);
+  --paint: var(--tint);
+  --rail-shadow: none;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 .groups button {
   width: 100%;
+  flex: none;
   text-align: left;
   color: var(--muted);
-  font-weight: 520;
-  padding: 11px 12px;
-  border-radius: 11px;
+  font-weight: 530;
+  padding: 9px 12px;
+  min-height: 42px;
+  border-radius: 999px;
+  gap: 9px;
+  line-height: 1.4;
 }
 .groups button:hover {
   background: var(--hover);
+  color: var(--brand);
 }
 .groups button[aria-pressed='true'] {
-  background: var(--surface);
+  background: var(--tint);
   color: var(--primary);
-  box-shadow: var(--shadow);
-  font-weight: 620;
+  font-weight: 640;
+}
+.groups[data-marked] button[aria-pressed='true'] {
+  background: transparent;
+}
+.groups button:focus-visible {
+  outline-offset: -2px;
 }
 .groups .lucide:last-child {
   width: 14px;
   height: 14px;
 }
+.groups small {
+  font-size: 12px;
+  text-align: center;
+  min-width: 14px;
+}
+.groups .match {
+  font-weight: 650;
+  color: var(--brand);
+}
 .compact-groups {
   display: none;
 }
+.panels {
+  gap: var(--studio-gap);
+}
+.results {
+  font-size: 14px;
+  color: var(--muted);
+  padding: 0 5px;
+}
+.config {
+  --pad: clamp(18px, 1.7vw, 24px);
+  scroll-margin-top: 4px;
+  animation: ui-arrive 0.28s var(--ease-smooth);
+  padding-top: 20px;
+}
 .config .panel-head {
   border-bottom: 1px solid var(--line);
-  padding-bottom: 16px;
+  padding-bottom: 14px;
+}
+.heading-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 12px;
+  color: var(--primary);
+  background: var(--tint);
+}
+.panel-head h2 {
+  font-size: 18px;
+  gap: 10px;
+}
+.panel-head .edited {
+  color: var(--primary);
+  background: var(--tint);
+  padding: 4px 10px;
+  border-radius: 999px;
 }
 .config .panel-head + * {
   margin-top: 0;
 }
-.config .panel-head small {
-  flex: 1 1 230px;
-  text-align: right;
+.config .annotation,
+.config .policy-notice {
+  margin-top: 15px;
 }
-@media (max-width: 600px) {
-  .config .panel-head small {
-    text-align: left;
+.annotation,
+.subhead p {
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+.annotation p + p {
+  margin-top: 4px;
+}
+.subhead {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  display: grid;
+  gap: 8px;
+}
+.subhead h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--brand);
+  font-size: 15px;
+}
+.subhead h3::before {
+  content: '';
+  width: 4px;
+  height: 14px;
+  background: var(--berry);
+  border-radius: 999px;
+}
+details.fold {
+  padding-top: 6px;
+}
+details.fold summary {
+  display: flex;
+  gap: 6px;
+  width: fit-content;
+  align-items: center;
+  color: var(--brand);
+  min-height: 38px;
+  list-style: none;
+  font-size: 13px;
+  font-weight: 600;
+}
+.fold summary small {
+  margin-left: 0;
+}
+.fold summary::-webkit-details-marker {
+  display: none;
+}
+.fold summary svg {
+  width: 15px;
+  height: 15px;
+  transition: rotate 0.28s var(--ease-smooth);
+}
+.fold[open] summary svg {
+  rotate: 90deg;
+}
+.fold[open] summary {
+  margin-bottom: 0;
+}
+@supports (interpolate-size: allow-keywords) {
+  .fold {
+    interpolate-size: allow-keywords;
+  }
+  .fold::details-content {
+    height: 0;
+    overflow: clip;
+    transition:
+      height 0.34s var(--ease-smooth),
+      content-visibility 0.34s allow-discrete;
+  }
+  .fold[open]::details-content {
+    height: auto;
   }
 }
-.config {
-  padding-bottom: 14px;
+.config > .policy {
+  margin-top: 10px;
 }
-.tools {
+.file-actions {
+  margin-left: calc(var(--columns) + var(--studio-gap));
+  gap: 10px;
+  padding: 0 2px;
+}
+.file-actions .btn.small {
+  color: var(--muted);
+  padding-inline: 10px;
+}
+.file-actions .btn.small:hover {
+  color: var(--brand);
+}
+.status span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--teal);
+}
+.status span svg {
+  width: 16px;
+  height: 16px;
+}
+.tools.pending {
   position: sticky;
-  bottom: 10px;
-  z-index: 5;
-  backdrop-filter: blur(17px);
-  padding: 12px 15px;
-  border-radius: 16px;
-  box-shadow: 0 10px 28px #263d670e;
+  bottom: max(14px, env(safe-area-inset-bottom));
+  z-index: 9;
+  align-self: center;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 9px 10px 9px 20px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--berry) 45%, var(--line));
+  box-shadow: var(--raised);
+  animation: ui-arrive 0.42s var(--ease-spring);
+}
+.tools .link {
+  min-height: 38px;
+}
+.tools .btn.primary {
+  border-radius: 999px;
+  min-height: 42px;
+  padding-inline: 19px;
+}
+.changes {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 620;
+  color: var(--brand);
+  white-space: nowrap;
+}
+.changes svg {
+  width: 15px;
+  height: 15px;
 }
 .diff {
+  display: grid;
+  gap: 8px;
+}
+.diff-link {
   display: flex;
-  flex-direction: column;
-  gap: 3px;
-  overflow-wrap: anywhere;
+  gap: 6px;
+  align-items: center;
+  justify-content: flex-start;
+  width: fit-content;
+  min-height: 30px;
+  max-width: 100%;
+  text-align: left;
+}
+.diff-link:hover,
+.diff-link svg {
+  color: var(--primary);
+}
+.diff-link svg {
+  width: 14px;
+  height: 14px;
+}
+.values {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: stretch;
+}
+.values > div {
+  background: var(--subtle);
+  border-radius: 14px;
+  min-width: 0;
+  padding: 12px 14px;
+  display: grid;
+  align-content: start;
+  gap: 4px;
+}
+.values > div:last-child {
+  background: var(--tint);
+}
+.values small,
+.values span {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+.values b {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 540;
+}
+.values svg {
+  color: var(--primary);
+  align-self: center;
+}
+.values > div:last-child b {
+  color: var(--primary);
 }
 .preview-text {
   white-space: pre-wrap;
@@ -756,20 +1060,24 @@ async function toggle(value: boolean) {
   line-height: 1.75;
   margin: 15px 0 0;
 }
-.diff small {
-  text-decoration: line-through;
-}
-.diff span {
-  color: var(--primary);
-  font-size: 13px;
-}
-@media (max-width: 955px) {
-  .presets {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
+@media (max-width: 1050px) {
+  .studio {
+    --columns: 193px;
   }
-  .settings {
-    grid-template-columns: 180px minmax(0, 1fr);
+  .sticky {
+    padding: 12px;
+  }
+  .groups button {
+    gap: 6px;
+    padding: 9px 10px;
+    font-size: 13px;
+  }
+  .groups button .lucide:first-child {
+    width: 16px;
+    height: 16px;
+  }
+  .file-actions .btn.small {
+    padding-inline: 6px;
   }
 }
 @media (max-width: 780px) {
@@ -781,51 +1089,134 @@ async function toggle(value: boolean) {
   }
   .compact-groups {
     display: block;
+    min-width: 0;
   }
   .sticky {
-    position: static;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) minmax(124px, 41%);
+    align-items: center;
+    top: calc(var(--top) + 5px);
+    gap: 8px;
+    padding: 8px;
+    z-index: 5;
+    border-radius: 20px;
+    box-shadow: var(--ui-pop);
   }
-  .tools {
-    justify-content: center;
+  .sticky .search input[type='search'] {
+    min-height: 41px;
   }
-  .tools .row {
-    justify-content: center;
+  .compact-groups :deep(.choice) {
+    background: var(--tint);
+    border-color: transparent;
+    color: var(--primary);
+    border-radius: 16px;
+    font-weight: 620;
+    font-size: 13px;
   }
-  .tools .btn.small {
-    padding-inline: 6px;
+  .panels {
+    scroll-margin-top: 56px;
+  }
+  .file-actions {
+    margin-left: 0;
   }
 }
-@media (max-width: 540px) {
-  .choices {
-    gap: 6px;
+@media (max-width: 560px) {
+  .config {
+    padding: 16px;
   }
-  .choices button {
-    flex-direction: column;
-    gap: 6px;
-    text-align: center;
-    padding: 10px 2px;
+  .tools.pending {
+    gap: 13px;
+    padding: 7px 8px 7px 14px;
+    font-size: 13px;
   }
-  .choices small {
-    font-size: 11px;
+  .tools .link {
+    gap: 4px;
   }
-  .choices .lucide:last-child {
-    top: 6px;
-    right: 4px;
-    width: 14px;
-    height: 14px;
+  .tools .btn.primary {
+    padding-inline: 13px;
+    min-height: 39px;
   }
-  .tools {
-    padding: 8px;
-    gap: 6px;
+  .file-actions,
+  .file-actions .row {
+    justify-content: center;
   }
-  .tools .btn.small {
-    font-size: 12px;
-    padding-inline: 4px;
+  .file-actions .row {
+    gap: 4px;
   }
-  .tools .btn.small .lucide {
+  .file-actions .btn.small {
+    padding-inline: 8px;
+  }
+  .panel-head .heading-icon {
+    width: 31px;
+    height: 31px;
+  }
+  .panel-head h2 {
+    font-size: 17px;
+  }
+  .values {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+  .values svg {
     display: none;
+  }
+}
+@media (max-width: 680px) {
+  .studio .page-head > .segment {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .studio .page-head > .segment button {
+    flex: 1 1 auto;
+    padding-inline: 8px;
+    font-size: 13px;
+    justify-content: center;
+  }
+}
+@media (max-width: 460px) {
+  .studio .page-head {
+    gap: 7px;
+    align-items: center;
+  }
+  .studio .page-head h1 {
+    font-size: 21px;
+    letter-spacing: 0;
+  }
+  .studio .page-head > .segment button {
+    padding-inline: 10px;
+    min-height: 34px;
+    font-size: 13px;
+  }
+  .studio .page-head > .segment button svg {
+    display: none;
+  }
+}
+@media (max-width: 370px) {
+  .studio .page-head h1 {
+    font-size: 19px;
+  }
+  .studio .page-head > .segment button {
+    padding-inline: 6px;
+    font-size: 12px;
+  }
+  .changes svg,
+  .file-actions .btn.small svg,
+  .tools .link svg {
+    display: none;
+  }
+  .tools.pending {
+    gap: 10px;
+  }
+  .tools .btn.primary {
+    padding-inline: 11px;
+    gap: 5px;
+  }
+}
+.fold.jump::details-content {
+  transition: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .fold::details-content {
+    transition: none !important;
   }
 }
 </style>

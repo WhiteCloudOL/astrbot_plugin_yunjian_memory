@@ -168,6 +168,7 @@ export class Sandbox {
         return {
           ...state,
           default_scope: this.settings.values.default_scope,
+          commands_enabled: this.settings.values.commands_enabled,
           max_tokens: this.settings.values.max_tokens,
           retrieval_mode: this.settings.values.mode,
           rerank_enabled: Boolean(this.settings.values.rerank && this.settings.values.rerank_provider),
@@ -293,6 +294,7 @@ export class Sandbox {
             (!f.q || m.text.includes(f.q)) &&
             (!f.kind || f.kind === m.kind) &&
             (!f.state || m.state === f.state) &&
+            (!f.persona_id || f.persona_id === m.persona_id) &&
             (!f.ids || f.ids.includes(m.id)),
         )
         const items = this.large

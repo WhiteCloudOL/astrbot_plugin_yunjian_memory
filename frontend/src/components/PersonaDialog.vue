@@ -95,7 +95,7 @@ async function apply() {
 }
 </script>
 <template>
-  <DialogFrame title="人格绑定" wide :busy="mutation" @close="emit('close')">
+  <DialogFrame class="catalog" title="人格绑定" wide :busy="mutation" @close="emit('close')">
     <p class="notice info">
       <BadgeCheck />同一人格改名后，记忆自动跟随。删除重建或换用其他人格时，可手动绑定
     </p>
@@ -133,36 +133,39 @@ async function apply() {
       <p v-if="source && !targets.length" class="hint">
         没有其他可选人格，请先在 AstrBot 创建或启用目标人格，再刷新列表
       </p>
-      <section v-if="source" aria-label="绑定预览" class="preview stack">
+      <section aria-label="绑定预览" class="preview stack">
         <div class="row between wrap">
           <strong>绑定预览</strong><span class="badge indigo">全部用户和会话</span>
         </div>
         <dl class="totals">
           <div>
             <dt>记忆与版本</dt>
-            <dd>{{ numberText(source.memories) }}</dd>
+            <dd>{{ source ? numberText(source.memories) : '—' }}</dd>
           </div>
           <div>
             <dt>来源标识</dt>
-            <dd>{{ numberText(source.evidence) }}</dd>
+            <dd>{{ source ? numberText(source.evidence) : '—' }}</dd>
           </div>
           <div>
             <dt>待整理</dt>
-            <dd>{{ numberText(source.pending) }}</dd>
+            <dd>{{ source ? numberText(source.pending) : '—' }}</dd>
           </div>
           <div>
             <dt>人物档案</dt>
-            <dd>{{ numberText(source.profiles) }}</dd>
+            <dd>{{ source ? numberText(source.profiles) : '—' }}</dd>
           </div>
         </dl>
-        <p class="hint">
+        <p v-if="source" class="hint">
           记忆标识「{{ source.slot }}」保持不变，来源、访问范围和有效期不变<span v-if="source.active"
             >。原人格之后会从空白开始记录</span
           >
         </p>
+        <p v-else class="hint">
+          先选记忆来源，查看会跟随人格迁移的内容。再选目标人格，核对两边已有的记录。
+        </p>
         <p class="hint">原本允许跨人格读取的记忆，仍按原来的授权生效</p>
-        <p v-if="source.linked" class="hint">
-          包含 {{ numberText(source.linked) }} 份已关联账号的档案，已有授权会随记忆一起保留
+        <p v-if="source?.linked" class="hint">
+          包含 {{ source ? numberText(source.linked) : '—' }} 份已关联账号的档案，已有授权会随记忆一起保留
         </p>
       </section>
       <template v-if="target && needsConsent">
@@ -171,23 +174,27 @@ async function apply() {
           {{ counts(target) }}。绑定后，目标原有数据将单独保留，可从「记忆来源」再次绑定。不会自动合并或删除
         </p>
         <label class="check"
-          ><input type="checkbox" v-model="separate" :disabled="mutation" />确认单独保留目标原有数据</label
+          ><UiInput
+            type="checkbox"
+            v-model="separate"
+            :disabled="mutation"
+          />确认单独保留目标原有数据</label
         >
       </template>
       <p v-if="error" role="alert" class="notice danger">{{ error }}</p>
     </div>
     <template #footer>
-      <button type="button" class="btn ghost" :disabled="directory.busy || mutation" @click="reload">
+      <UiButton type="button" class="btn ghost" :disabled="directory.busy || mutation" @click="reload">
         <RefreshCw />刷新列表
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         type="button"
         class="btn primary"
         :disabled="!ready || directory.busy || mutation || !!error"
         @click="apply"
       >
         <Link2 />重新绑定
-      </button>
+      </UiButton>
     </template>
   </DialogFrame>
 </template>

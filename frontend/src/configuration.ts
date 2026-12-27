@@ -1,5 +1,35 @@
 import type { Field, Settings, Value, Values } from './types'
 
+const aliases: Record<string, string> = {
+  default_scope: '按角色记忆 人格 作用范围 共享',
+  trusted_plugins: '云栖 受信任插件 联动插件 白名单',
+  capture_sessions: '采集范围 群聊白名单 私聊白名单',
+  extract_provider: '整理模型 摘要模型 LLM',
+  embedding_provider: '嵌入模型 embedding 语义搜索',
+  rerank_provider: '排序模型 重排 rerank',
+  batch_messages: '窗口消息量 每窗条数',
+  max_tokens: '上下文预算 注入上限 token',
+  capture_replies: '机器人 发言 自身回复',
+}
+export function matchesSetting(data: Settings, group: string, key: string, term: string) {
+  if (!term) return true
+  const field = data.schema[key]
+  const haystack = [
+    group,
+    field.description,
+    field.hint || '',
+    key,
+    aliases[key] || '',
+    ...(field.labels ?? []),
+  ]
+    .join(' ')
+    .toLowerCase()
+  return term
+    .toLowerCase()
+    .split(/\s+/)
+    .every((word) => haystack.includes(word))
+}
+
 export function normalized(field: Field, v: Value): Value {
   if (field.type === 'text' && typeof v === 'string')
     return v.replace(/\r\n?/g, '\n').trim() || field.default

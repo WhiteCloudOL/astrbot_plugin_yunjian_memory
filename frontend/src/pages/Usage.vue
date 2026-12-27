@@ -4,6 +4,9 @@ import { suggestions } from '../choices'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
   Activity,
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  Sparkles,
   ChartNoAxesCombined,
   ChevronRight,
   Cpu,
@@ -15,20 +18,33 @@ import {
   Timer,
 } from '@lucide/vue'
 import { post, useLoad } from '../api'
-import { bounds, bytes, chartDays, duration, inputDate, numberText, percent } from '../format'
+import { bounds, calendar, bytes, chartDays, duration, inputDate, numberText, percent } from '../format'
 import { taskLabels, type Routes, type TokenUsage } from '../types'
 import { changed, refreshing, go, personaOptions } from '../workspace'
+import MetricCard from '../ui/MetricCard.vue'
 import State from '../components/State.vue'
 import TrendChart from '../components/TrendChart.vue'
 
-const today = inputDate()
+const periods = [1, 7, 14, 30]
+const today = ref(inputDate())
 function firstDay(n: number) {
-  const date = new Date()
+  const date = new Date(today.value + 'T12:00:00')
   date.setDate(date.getDate() - n + 1)
   return inputDate(date.getTime() / 1000)
 }
 const start = ref(firstDay(14))
-const end = ref(today)
+const end = ref(today.value)
+const dateReset = ref(0)
+const activePeriod = computed(() =>
+  end.value === today.value ? periods.find((n) => start.value === firstDay(n)) : undefined,
+)
+function choosePeriod(n: number) {
+  dateReset.value++
+  today.value = inputDate()
+  start.value = firstDay(n)
+  end.value = today.value
+  search()
+}
 const persona = ref('')
 const model = ref('')
 const task = ref('')
@@ -79,9 +95,7 @@ function reset() {
   persona.value = ''
   task.value = ''
   model.value = ''
-  start.value = firstDay(14)
-  end.value = today
-  search()
+  choosePeriod(14)
 }
 watch([changed, refreshing], () => void usage.run(true))
 </script>
@@ -92,39 +106,89 @@ watch([changed, refreshing], () => void usage.run(true))
         <h1>用量与性能</h1>
         <p>仅统计云笺发起的模型请求。记忆注入单独估算，不计入模型输入，主聊天和其他插件的用量不在此列</p>
       </div>
+      <UiButton class="btn" @click="go('settings', { setting: 'daily_calls' })"
+        ><Layers3 />调整模型预算</UiButton
+      >
     </header>
-    <form class="filter-row" @submit.prevent="search">
-      <label class="field">从<input type="date" v-model="start" :max="end" /></label>
-      <label class="field">至<input type="date" v-model="end" :min="start" /></label>
-      <label class="field"
-        >人格<Choice aria-label="人格" v-model="persona" free :options="personaOptions()" />
-      </label>
-      <label class="field"
-        >模型<Choice aria-label="模型" v-model="model" free :options="suggestions(modelList, '全部模型')" />
-      </label>
-      <label class="field"
-        >任务类型<Choice
-          v-model="task"
-          :options="[
-            { value: '', label: '全部任务' },
-            ...tasks.map((t) => ({ value: t, label: taskLabels[t] || t })),
-          ]"
-      /></label>
-      <div class="row tight">
-        <button class="btn primary" type="submit" :disabled="usage.busy"><Filter />筛选</button>
-        <button class="icon-btn" type="button" aria-label="清除用量筛选" @click="reset">
-          <RotateCcw />
-        </button>
+    <form class="panel usage-filter" @submit.prevent="search">
+      <header class="row wrap between">
+        <h2 class="row"><Filter class="accent" />统计范围</h2>
+        <div class="segment" v-rail aria-label="用量日期" role="group">
+          <UiButton
+            v-for="n of periods"
+            :key="n"
+            :aria-pressed="n === activePeriod"
+            @click="choosePeriod(n)"
+            >{{ n === 1 ? '今天' : '近 ' + n + ' 天' }}</UiButton
+          >
+        </div>
+      </header>
+      <div class="filter-row">
+        <label class="field"
+          >从<UiDate
+            :key="dateReset"
+            type="date"
+            v-model="start"
+            :min="calendar.firstDay"
+            :max="end || calendar.lastDay"
+        /></label>
+        <label class="field"
+          >至<UiDate
+            :key="dateReset"
+            type="date"
+            v-model="end"
+            :min="start || calendar.firstDay"
+            :max="calendar.lastDay"
+        /></label>
+        <label class="field"
+          >人格<Choice aria-label="人格" v-model="persona" free :options="personaOptions()" />
+        </label>
+        <label class="field"
+          >模型<Choice
+            aria-label="模型"
+            v-model="model"
+            free
+            :options="suggestions(modelList, '全部模型')"
+          />
+        </label>
+        <label class="field"
+          >任务类型<Choice
+            v-model="task"
+            :options="[
+              { value: '', label: '全部任务' },
+              ...tasks.map((t) => ({ value: t, label: taskLabels[t] || t })),
+            ]"
+        /></label>
+        <div class="row tight">
+          <UiButton class="btn primary" type="submit" :disabled="usage.busy">筛选</UiButton>
+          <UiButton class="icon-btn" type="button" aria-label="清除用量筛选" @click="reset">
+            <RotateCcw />
+          </UiButton>
+        </div>
       </div>
     </form>
     <State v-if="!usage.value" :busy="usage.busy" :error="usage.error" @retry="usage.run()" />
     <template v-else>
+      <section class="usage-totals" aria-label="筛选范围用量">
+        <MetricCard label="实际输入" :icon="ArrowDownToLine" color="berry" :value="data.input">
+          <span>估算 {{ numberText(data.estimated_input) }} Token</span>
+        </MetricCard>
+        <MetricCard label="实际输出" :icon="ArrowUpFromLine" color="mint" :value="data.output">
+          <span>估算 {{ numberText(data.estimated_output) }} Token</span>
+        </MetricCard>
+        <MetricCard label="记忆注入估算" :icon="Sparkles" color="lilac" :value="data.injected">
+          <span>{{ data.estimate_source }} · Token</span>
+        </MetricCard>
+        <MetricCard label="调用次数" :icon="Activity" color="peach" :value="data.calls" unit="次">
+          <span>失败 {{ numberText(data.failures) }} 次 · 降级 {{ numberText(data.degraded) }} 次</span>
+        </MetricCard>
+      </section>
       <div class="grid top">
         <section class="panel stack">
           <header class="panel-head">
             <h2><ChartNoAxesCombined />Token 趋势</h2>
-            <div class="segment">
-              <button
+            <div v-rail class="segment">
+              <UiButton
                 v-for="(label, k) in groups"
                 type="button"
                 :key="k"
@@ -132,29 +196,9 @@ watch([changed, refreshing], () => void usage.run(true))
                 @click="group = k"
               >
                 {{ label }}
-              </button>
+              </UiButton>
             </div>
           </header>
-          <dl class="metric-grid">
-            <div>
-              <dt>实际输入</dt>
-              <dd>
-                {{ numberText(data.input) }}<small>估算 {{ numberText(data.estimated_input) }}</small>
-              </dd>
-            </div>
-            <div>
-              <dt>实际输出</dt>
-              <dd>
-                {{ numberText(data.output) }}<small>估算 {{ numberText(data.estimated_output) }}</small>
-              </dd>
-            </div>
-            <div>
-              <dt>记忆注入估算</dt>
-              <dd>
-                {{ numberText(data.injected) }}<small>{{ data.estimate_source }} 估算 · Token</small>
-              </dd>
-            </div>
-          </dl>
           <TrendChart
             v-if="data.trend.length"
             title="Token 用量趋势"
@@ -284,12 +328,12 @@ watch([changed, refreshing], () => void usage.run(true))
             <dd>{{ numberText(data.queue) }}</dd>
           </dl>
           <div class="stack tight shortcuts">
-            <button type="button" class="link" @click="go('settings', { setting: 'daily_calls' })">
-              <Layers3 />调整模型预算<ChevronRight />
-            </button>
-            <button type="button" class="btn" @click="go('settings', { setting: 'maintenance' })">
+            <UiButton class="link" @click="go('lifecycle')"
+              ><Activity />查看生命周期<ChevronRight
+            /></UiButton>
+            <UiButton type="button" class="btn" @click="go('settings', { setting: 'maintenance' })">
               查看任务与诊断
-            </button>
+            </UiButton>
           </div>
         </section>
       </div>
@@ -297,6 +341,68 @@ watch([changed, refreshing], () => void usage.run(true))
   </div>
 </template>
 <style scoped>
+.page {
+  container: usage / inline-size;
+}
+.usage-totals {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: clamp(12px, 1.45cqi, 20px);
+}
+.usage-totals span {
+  display: block;
+  color: var(--muted);
+  font-weight: 480;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.usage-filter {
+  display: grid;
+  gap: 16px;
+  padding-block: 18px 20px;
+}
+.usage-filter h2 {
+  gap: 8px;
+  font-size: 16px;
+}
+.usage-filter .btn {
+  padding: 8px 18px;
+}
+.usage-filter .segment button {
+  font-size: 13px;
+}
+.filter-row label {
+  font-weight: 520;
+  font-size: 13px;
+}
+@container usage (width < 875px) {
+  .usage-totals {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container usage (width < 455px) {
+  .usage-filter .segment {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: 100%;
+  }
+  .usage-filter .segment button {
+    font-size: 12px;
+    padding-inline: 2px;
+    letter-spacing: 0;
+  }
+  .usage-filter .row.tight .btn {
+    flex: 1;
+  }
+  .usage-filter {
+    gap: 12px;
+    padding: 14px;
+  }
+  .usage-totals span {
+    font-size: 11px;
+  }
+}
+
 .filter-row {
   display: grid;
   grid-template-columns: repeat(2, minmax(156px, 1fr)) repeat(3, minmax(110px, 1fr)) auto;
@@ -321,14 +427,6 @@ watch([changed, refreshing], () => void usage.run(true))
 }
 .model-panel {
   justify-content: space-between;
-}
-.metric-grid dd small {
-  display: block;
-  letter-spacing: 0;
-  font-size: 12px;
-}
-.metric-grid dd {
-  font-size: clamp(21px, 1.9vw, 29px);
 }
 .provider-metrics {
   display: grid;

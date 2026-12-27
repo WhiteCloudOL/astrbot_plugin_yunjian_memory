@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, ref, shallowRef } from 'vue'
 import { Archive, Download, RefreshCw, Shield, Trash2 } from '@lucide/vue'
 import { download, explain, post } from '../api'
 import { confirmAction, notify, personaOptions } from '../workspace'
@@ -8,7 +8,8 @@ import Choice from './Choice.vue'
 import DialogFrame from './DialogFrame.vue'
 
 const emit = defineEmits<{ close: [] }>()
-const persona = ref('')
+const props = defineProps<{ initialPersona?: string }>()
+const persona = ref(props.initialPersona ?? '')
 const caller = ref('')
 const sources = ref<string[]>([])
 const kind = ref('')
@@ -18,29 +19,58 @@ const next = ref<string | null>(null)
 const busy = ref(false)
 const error = ref('')
 const names = { event: '活动', work: '作品', diary: '日记' }
-const applied = shallowRef({ persona_id: '', caller: '', kind: '', q: '' })
-async function load(append = false) {
-  if (busy.value) return
+const filters = computed(() => ({
+  persona_id: persona.value,
+  caller: caller.value,
+  kind: kind.value,
+  q: query.value,
+}))
+const applied = shallowRef<typeof filters.value>()
+const pending = computed(() => {
+  const previous = applied.value
+  return (
+    !!previous &&
+    (previous.persona_id !== persona.value ||
+      previous.caller !== caller.value ||
+      previous.kind !== kind.value ||
+      previous.q !== query.value)
+  )
+})
+const blocked = computed(() => busy.value || pending.value || !applied.value)
+async function load(append = false, refresh = false) {
+  if (busy.value || (append && (blocked.value || !next.value))) return
   busy.value = true
   error.value = ''
-  if (!append)
-    applied.value = { persona_id: persona.value, caller: caller.value, kind: kind.value, q: query.value }
+  const requested = filters.value
+  if (!append && (!refresh || pending.value)) {
+    // Rows and cursor belong to a single successful query, including after a failed role switch.
+    applied.value = undefined
+    items.value = []
+    next.value = null
+  }
   try {
     const data = await post('role_facts', {
-      ...applied.value,
+      ...requested,
       after: append ? (next.value ?? '') : '',
       limit: 20,
     })
+    applied.value = requested
     items.value = append ? [...items.value, ...data.items] : data.items
     next.value = data.next_cursor
     sources.value = data.sources ?? []
   } catch (err) {
+    if (!append) {
+      items.value = []
+      applied.value = undefined
+      next.value = null
+    }
     error.value = explain(err)
   } finally {
     busy.value = false
   }
 }
 async function change(row: RoleFact, action: 'archive' | 'restore' | 'delete' | 'restrict') {
+  if (blocked.value) return
   const labels = { archive: '归档', restore: '恢复', delete: '彻底删除', restrict: '限制为私聊' }
   if (!(await confirmAction(labels[action], row.title, labels[action], action === 'delete'))) return
   busy.value = true
@@ -57,11 +87,11 @@ async function change(row: RoleFact, action: 'archive' | 'restore' | 'delete' | 
     notify(explain(err), true)
   } finally {
     busy.value = false
-    await load()
+    await load(false, true)
   }
 }
 async function exportFacts() {
-  if (busy.value) return
+  if (blocked.value || !applied.value) return
   busy.value = true
   try {
     const rows: RoleFact[] = []
@@ -82,7 +112,7 @@ async function exportFacts() {
 onMounted(() => load())
 </script>
 <template>
-  <DialogFrame title="角色生活事实" wide :busy="busy" @close="emit('close')">
+  <DialogFrame class="catalog" title="角色生活事实" wide :busy="busy" @close="emit('close')">
     <p class="muted">来自已授权插件的角色活动、作品和日记，独立归属到人格</p>
     <form class="stack" @submit.prevent="load()">
       <div class="row wrap role-filters">
@@ -108,16 +138,19 @@ onMounted(() => load())
       </div>
       <div class="row wrap">
         <label class="search grow"
-          ><input
+          ><UiInput
             v-model.trim="query"
             type="search"
             placeholder="搜索角色事实"
             aria-label="搜索角色事实"
             maxlength="256" /></label
-        ><button class="btn primary" :disabled="busy">搜索</button
-        ><button class="btn" type="button" :disabled="busy" @click="exportFacts"><Download />导出</button>
+        ><UiButton type="submit" class="btn primary" :disabled="busy">搜索</UiButton
+        ><UiButton class="btn" type="button" :disabled="blocked" @click="exportFacts"
+          ><Download />导出</UiButton
+        >
       </div>
     </form>
+    <p v-if="pending" role="status" class="muted">筛选条件已更改，请点击搜索更新列表。</p>
     <p v-if="error" role="alert" class="muted">{{ error }}</p>
     <p v-else-if="!items.length" class="muted">{{ busy ? '正在读取…' : '暂无角色生活事实' }}</p>
     <article v-for="row in items" :key="row.receipt" class="panel role-fact stack">
@@ -155,31 +188,33 @@ onMounted(() => load())
         {{ row.source_id }}
       </details>
       <div class="row wrap">
-        <button
+        <UiButton
           v-if="row.visibility === 'public'"
           type="button"
           class="btn"
-          :disabled="busy"
+          :disabled="blocked"
           @click="change(row, 'restrict')"
         >
           <Shield />限制为私聊
-        </button>
-        <button
+        </UiButton>
+        <UiButton
           type="button"
           class="btn"
-          :disabled="busy"
+          :disabled="blocked"
           @click="change(row, row.state === 'active' ? 'archive' : 'restore')"
         >
           <component :is="row.state === 'active' ? Archive : RefreshCw" />{{
             row.state === 'active' ? '归档' : '恢复'
           }}
-        </button>
-        <button type="button" class="btn danger" :disabled="busy" @click="change(row, 'delete')">
+        </UiButton>
+        <UiButton type="button" class="btn danger" :disabled="blocked" @click="change(row, 'delete')">
           <Trash2 />删除
-        </button>
+        </UiButton>
       </div>
     </article>
-    <button v-if="next" class="btn" type="button" :disabled="busy" @click="load(true)">加载更多</button>
+    <UiButton v-if="next" class="btn" type="button" :disabled="blocked" @click="load(true)"
+      >加载更多</UiButton
+    >
   </DialogFrame>
 </template>
 <style scoped>

@@ -164,13 +164,19 @@ async function exportRows() {
 }
 </script>
 <template>
-  <DialogFrame :title="importing ? '导入记忆' : '导出记忆'" :busy="mutation" @close="emit('close')">
+  <DialogFrame
+    :class="{ catalog: importing }"
+    style="--catalog-height: 520px"
+    :title="importing ? '导入记忆' : '导出记忆'"
+    :busy="mutation"
+    @close="emit('close')"
+  >
     <template v-if="importing">
       <p class="hint">
         请选择云笺导出的 UTF-8 JSON 或 JSONL 文件。一次最多 100 条、1 MiB，只导入当前事实和身份
       </p>
       <label class="field"
-        >记忆文件<input type="file" accept=".json,.jsonl" :disabled="busy || mutation" @change="load"
+        >记忆文件<UiFile type="file" accept=".json,.jsonl" :disabled="busy || mutation" @change="load"
       /></label>
       <section class="stack tight" v-if="picked.length">
         <p v-if="omitted" class="notice warning">
@@ -210,22 +216,33 @@ async function exportRows() {
           ]"
       /></label>
       <p class="hint" v-if="filters.semantic">语义排序可能随模型变化，请先勾选要导出的记录</p>
-      <div class="segment">
-        <button type="button" :aria-pressed="format === 'json'" :disabled="busy" @click="format = 'json'">
+      <div v-rail class="segment">
+        <UiButton type="button" :aria-pressed="format === 'json'" :disabled="busy" @click="format = 'json'">
           JSON
-        </button>
-        <button type="button" :aria-pressed="format === 'jsonl'" :disabled="busy" @click="format = 'jsonl'">
+        </UiButton>
+        <UiButton
+          type="button"
+          :aria-pressed="format === 'jsonl'"
+          :disabled="busy"
+          @click="format = 'jsonl'"
+        >
           JSONL
-        </button>
+        </UiButton>
       </div>
-      <p v-if="busy" class="row hint" role="status">
-        <LoaderCircle class="spin" />正在读取 {{ numberText(progress) }} / {{ numberText(total) }}
+      <p class="row hint" role="status">
+        <template v-if="busy"
+          ><LoaderCircle class="spin" />正在读取 {{ numberText(progress) }} /
+          {{ numberText(total) }}</template
+        >
+        <template v-else>{{
+          format === 'json' ? '所有记录保存为一个 JSON 数组' : '每行保存一条 JSON 记录'
+        }}</template>
       </p>
     </template>
     <p v-if="error" class="notice danger" role="alert">{{ error }}</p>
     <template #footer>
-      <button type="button" class="btn" :disabled="mutation" @click="emit('close')">取消</button>
-      <button
+      <UiButton type="button" class="btn" :disabled="mutation" @click="emit('close')">取消</UiButton>
+      <UiButton
         type="button"
         v-if="importing"
         class="btn primary"
@@ -233,8 +250,8 @@ async function exportRows() {
         @click="importRows"
       >
         <FileUp />确认导入
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         type="button"
         v-else
         class="btn primary"
@@ -242,7 +259,7 @@ async function exportRows() {
         @click="exportRows"
       >
         <Download />下载文件
-      </button>
+      </UiButton>
     </template>
   </DialogFrame>
 </template>

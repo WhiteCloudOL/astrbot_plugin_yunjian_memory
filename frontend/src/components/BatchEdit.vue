@@ -4,9 +4,11 @@ import Choice from '../components/Choice.vue'
 import { computed, ref } from 'vue'
 import { CircleAlert } from '@lucide/vue'
 import { post } from '../api'
-import { compact, memoryOwner, percent } from '../format'
+import { choices } from '../choices'
+import ImportanceField from './ImportanceField.vue'
+import { compact, memoryOwner } from '../format'
 import { speakerLabels, scopes, type BatchAction, type MemoryRow } from '../types'
-import { confirmAction, mutate, mutation, notify } from '../workspace'
+import { confirmAction, guardDraft, mutate, mutation, notify } from '../workspace'
 import DialogFrame from './DialogFrame.vue'
 
 const props = defineProps<{ items: MemoryRow[]; action: BatchAction }>()
@@ -21,15 +23,32 @@ const names = {
   archive: '归档',
   restore: '恢复',
 }
-const text = ref(props.items.map((m) => m.text).join('\n'))
+const initialText = props.items.map((m) => m.text).join('\n')
+const text = ref(initialText)
+const dirty = computed(() => props.action === 'merge' && text.value !== initialText)
+guardDraft(dirty)
+async function close() {
+  if (mutation.value) return
+  if (dirty.value && !(await confirmAction('舍弃合并内容？', '已修改的合并正文尚未保存。', '舍弃', true)))
+    return
+  emit('close')
+}
 const importance = ref(props.items[0].importance)
 const scope = ref(props.items[0].scope)
+const missingGroup = props.items.some((item) => !item.group_id)
+const missingSession = props.items.some((item) => !item.source_session_id)
+const scopeOptions = choices(scopes).map((option) => ({
+  ...option,
+  disabled: (option.value === 'group' && missingGroup) || (option.value === 'session' && missingSession),
+}))
 const issue = computed(() => {
   if (props.action === 'delete') return ''
   if (props.items.some((m) => m.state === 'superseded' || m.state === 'expired'))
     return '历史版本不能修改，请取消勾选已替代或失效的记忆'
   if (props.action === 'restore' && props.items.some((m) => m.state !== 'archived'))
     return '只能恢复已归档的记忆，请检查所选状态'
+  if (props.action === 'scope' && scopeOptions.some((o) => o.value === scope.value && o.disabled))
+    return '当前范围不适用于所有已选记忆，请重新选择'
   if (props.action !== 'merge') return ''
   const first = props.items[0]
   if (props.items.some((m) => m.subject !== first.subject)) return '所选记录的说话方不同，请分开整理'
@@ -84,31 +103,27 @@ async function save() {
 }
 </script>
 <template>
-  <DialogFrame
-    :title="names[action] + ' · ' + items.length + ' 条'"
-    :busy="mutation"
-    @close="emit('close')"
-  >
+  <DialogFrame :title="names[action] + ' · ' + items.length + ' 条'" :busy="mutation" @close="close">
     <form id="batch-form" class="stack" @submit.prevent="save">
       <template v-if="action === 'merge'">
         <p class="hint">
           首条记录为合并目标。仅支持合并平台、机器人、人格、用户、群聊、来源会话和权限范围一致的记忆，请检查时间和否定关系
         </p>
         <label class="field"
-          >合并后的正文<textarea rows="5" v-model="text" maxlength="2000" required /><small
+          >合并后的正文<UiTextarea rows="5" v-model="text" maxlength="2000" required /><small
             >{{ text.length }} / 2000</small
           ></label
         >
       </template>
       <template v-else-if="action === 'scope'">
         <p class="notice warning"><CircleAlert />调整范围可能使其他用户、人格或群成员读取这些记忆</p>
-        <label class="field">新范围<Choice v-model="scope" :options="scopes" /></label>
+        <label class="field">新范围<Choice v-model="scope" :options="scopeOptions" /></label>
+        <p class="hint" v-if="missingGroup || missingSession">
+          <template v-if="missingGroup">包含私聊记忆，不能设为当前群聊。</template>
+          <template v-if="missingSession">部分记忆没有来源会话，不能限制在该会话内。</template>
+        </p>
       </template>
-      <label v-else-if="action === 'importance'" class="row"
-        >重要性<input type="range" v-model.number="importance" min="0" max="1" step=".01" /><strong>{{
-          percent(importance, 0)
-        }}</strong></label
-      >
+      <ImportanceField v-else-if="action === 'importance'" v-model="importance" />
       <p class="notice danger" role="alert" v-if="issue">{{ issue }}</p>
       <div class="stack tight">
         <article class="inset" v-for="m in items" :key="m.id">
@@ -121,8 +136,8 @@ async function save() {
       </div>
     </form>
     <template #footer>
-      <button type="button" class="btn" :disabled="mutation" @click="emit('close')">取消</button>
-      <button
+      <UiButton type="button" class="btn" :disabled="mutation" @click="close">取消</UiButton>
+      <UiButton
         type="submit"
         form="batch-form"
         :disabled="mutation || !!issue || (action === 'merge' && (!text.trim() || text.length > 2000))"
@@ -130,7 +145,7 @@ async function save() {
         :class="action === 'delete' ? 'danger-fill' : 'primary'"
       >
         {{ names[action] }}
-      </button>
+      </UiButton>
     </template>
   </DialogFrame>
 </template>

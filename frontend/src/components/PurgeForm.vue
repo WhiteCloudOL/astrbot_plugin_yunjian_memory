@@ -102,7 +102,7 @@ async function run() {
         /></div
     ></template>
     <div class="row end">
-      <button
+      <UiButton
         v-if="!identity"
         type="button"
         class="btn ghost"
@@ -110,10 +110,10 @@ async function run() {
         @click="keys.forEach((k) => (filters[k] = ''))"
       >
         清空条件
-      </button>
-      <button type="submit" class="btn danger" :disabled="mutation || !valid">
+      </UiButton>
+      <UiButton type="submit" class="btn danger" :disabled="mutation || !valid">
         <Trash2 />预览清理范围
-      </button>
+      </UiButton>
     </div>
   </form>
 </template>

@@ -21,7 +21,7 @@ onBeforeUnmount(() => dialog.value?.close())
     <div class="dialog-shell">
       <header class="row between">
         <h2 :id="label">{{ title }}</h2>
-        <button
+        <UiButton
           type="button"
           class="icon-btn ghost"
           aria-label="关闭"
@@ -29,9 +29,9 @@ onBeforeUnmount(() => dialog.value?.close())
           @click="emit('close')"
         >
           <X />
-        </button>
+        </UiButton>
       </header>
-      <div class="dialog-content stack"><slot /></div>
+      <div class="dialog-content stack" tabindex="0"><slot /></div>
       <footer v-if="$slots.footer" class="row wrap"><slot name="footer" /></footer>
     </div>
   </dialog>

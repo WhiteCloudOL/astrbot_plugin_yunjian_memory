@@ -1,3 +1,6 @@
+:root {
+  --form-control-height: 40px;
+}
 form {
   min-width: 0;
 }
@@ -38,7 +41,7 @@ input:not([type='checkbox'], [type='radio'], [type='range'], [type='file']),
 .choice,
 textarea {
   border: 1px solid var(--border);
-  min-height: 39px;
+  min-height: var(--form-control-height);
   background-color: var(--surface);
   line-height: 1.5;
   border-radius: 10px;
@@ -93,33 +96,6 @@ input[type='range'] {
 input[type='date'],
 input[type='datetime-local'] {
   appearance: none;
-}
-input[type='checkbox'][role='switch'] {
-  appearance: none;
-  display: inline-flex;
-  align-items: center;
-  width: 38px;
-  height: 23px;
-  background: var(--soft);
-  border-radius: 20px;
-  transition: background var(--ease);
-}
-input[type='checkbox'][role='switch']::before {
-  content: '';
-  width: 17px;
-  height: 17px;
-  background: white;
-  border-radius: 50%;
-  margin-left: 3px;
-  box-shadow: 0 1px 4px #162c4f33;
-  transition: transform var(--ease);
-}
-input[type='checkbox'][role='switch']:checked {
-  background: var(--primary);
-}
-input[type='checkbox'][role='switch']:checked::before {
-  transform: translateX(15px);
-  background: var(--primary-fg);
 }
 label.check {
   display: inline-flex;
@@ -199,12 +175,19 @@ details.fold small {
   min-width: 0;
   flex-wrap: wrap;
 }
+.input-line > .btn,
+.filters > .btn.apply-filters {
+  min-height: var(--form-control-height);
+}
 .input-line > *:not(.btn, .icon-btn, .segment, .link) {
   min-width: 120px;
   width: auto;
   flex: 1;
 }
 @media (max-width: 520px) {
+  :root {
+    --form-control-height: 42px;
+  }
   .field-grid {
     gap: 12px;
   }
@@ -215,7 +198,7 @@ details.fold small {
   .choice,
   textarea {
     padding-inline: 10px;
-    min-height: 41px;
+    min-height: var(--form-control-height);
   }
   .input-line > .search {
     min-width: 165px;

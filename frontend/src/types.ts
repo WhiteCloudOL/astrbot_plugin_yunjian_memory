@@ -259,6 +259,7 @@ export interface Counts {
 export interface Overview extends Counts {
   window_counts: Diagnostics['window_counts']
   default_scope: 'persona_user' | 'session' | 'user'
+  commands_enabled: boolean
   max_tokens: number
   retrieval_mode: Mode
   rerank_enabled: boolean
@@ -277,7 +278,14 @@ export interface Overview extends Counts {
   models: Model[]
   providers: Record<keyof typeof providerSlots, string>
   recent: MemoryLink[]
-  trend: { day: string; new: number; recalls: number; hits: number; tokens: number }[]
+  trend: {
+    day: string
+    new: number
+    recalls: number
+    hits: number
+    tokens: number
+    latency_ms?: number | null
+  }[]
   warnings: string[]
   identities: Identity[]
   personas: string[]

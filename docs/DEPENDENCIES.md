@@ -1,6 +1,6 @@
 # 依赖与许可
 
-云笺记忆的原创代码采用 [GNU AGPL 第 3 版](../LICENSE)，标识为 `AGPL-3.0-only`。完整对应源码含 [前端](../frontend)、[后端](../yun) 和 [构建脚本](../scripts/package.py)，可从 [公开仓库](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory) 克隆。安装 ZIP 为运行子集。重新分发或提供修改版的网络服务时请保留许可证、第三方声明和对应源码获取方式。
+原创代码采用 [AGPL-3.0-only](../LICENSE)。[公开仓库](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory)提供[前端](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/tree/main/frontend)、[后端](../yun)和[构建脚本](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/scripts/package.py)。安装包附有运行文件、文档与截图。重新分发或提供修改版网络服务时，请保留许可、第三方声明及对应源码获取方式。
 
 ## 运行环境
 
@@ -13,10 +13,18 @@
 | [tzdata](https://pypi.org/project/tzdata/) ≥2024.1 | [Apache-2.0](https://github.com/python/tzdata/blob/master/LICENSE) | 系统缺少 IANA 时区库时供 Python 标准库使用，覆盖 Windows 和精简容器 |
 | Vue、Lucide、D3 | MIT 与 ISC，版本与来源见 [前端明细](FRONTEND_LICENSES.md) | 已构建到原生插件页面，随包附 [第三方声明](../views/dashboard/licenses.md) |
 
-[requirements.txt](../requirements.txt) 列出三个直接依赖。由 AstrBot 提供的 HTTP、模型 SDK 等使用宿主已解析的版本。没有随包分发模型权重、第三方记忆插件或外部向量服务。使用在线模型须另行考虑服务条款、数据保留、费用及可用区域。
+[requirements.txt](../requirements.txt) 列出三个直接依赖。HTTP、模型 SDK 沿用宿主版本。包内无模型权重、第三方记忆插件或外部向量服务。使用在线模型前请确认服务条款、数据保留、费用和区域。
 
 ## 开发和测量
 
-可选工具不随运行包分发。Python 测试用 [pytest](https://github.com/pytest-dev/pytest) 与 [pytest-asyncio](https://github.com/pytest-dev/pytest-asyncio)（MIT），静态检查用 [Ruff](https://github.com/astral-sh/ruff) 和 [Pyright](https://github.com/microsoft/pyright)（MIT），资源测量用 [psutil](https://github.com/giampaolo/psutil)（BSD-3-Clause）。隔离环境可用 [uv](https://github.com/astral-sh/uv)（MIT 或 Apache-2.0）。前端由 pnpm 锁定，使用 Vite、TypeScript 和 vue-tsc 构建，使用 Playwright、Chromium 和 axe-core 做浏览器及可访问性检查。开发依赖完整版本见 [锁文件](../frontend/pnpm-lock.yaml)。更新构建时应重新核对已打包模块和声明。
+以下工具仅用于开发，不随运行包分发。
 
-研究参考与使用范围见 [调研](RESEARCH.md)。抱着信笺与羽毛笔的少女图标使用 Image Gen 生成，插件和管理页使用同一张 [256 × 256 PNG](../logo.png)
+| 用途 | 工具 |
+| --- | --- |
+| 环境 | [uv](https://github.com/astral-sh/uv)（MIT 或 Apache-2.0） |
+| 后端测试 | [pytest](https://github.com/pytest-dev/pytest)、[pytest-asyncio](https://github.com/pytest-dev/pytest-asyncio)（MIT） |
+| 静态检查 | [Ruff](https://github.com/astral-sh/ruff)、[Pyright](https://github.com/microsoft/pyright)（MIT） |
+| 资源测量 | [psutil](https://github.com/giampaolo/psutil)（BSD-3-Clause） |
+| 前端构建与测试 | Vite、TypeScript、vue-tsc、Playwright、Chromium、axe-core，版本见 [pnpm 锁文件](https://github.com/WhiteCloudOL/astrbot_plugin_yunjian_memory/blob/main/frontend/pnpm-lock.yaml) |
+
+插件图标由 Image Gen 生成，原件为 [256 × 256 PNG](../logo.png)。研究来源见[调研](RESEARCH.md)。

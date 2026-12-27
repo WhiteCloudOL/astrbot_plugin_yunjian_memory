@@ -31,6 +31,8 @@ const trigger = ref<HTMLButtonElement>()
 const menu = ref<HTMLElement>()
 const list = ref<HTMLElement>()
 const search = ref<HTMLInputElement>()
+const moreButton = ref<HTMLButtonElement>()
+const keepSearch = ref(false)
 const target = ref<HTMLElement>()
 const open = ref(false)
 const query = ref('')
@@ -44,8 +46,10 @@ const canSearch = computed(
   () =>
     props.searchable ||
     props.free ||
+    keepSearch.value ||
+    !!query.value ||
     items.value.length > 10 ||
-    (props.remote && (props.more || !!query.value)),
+    (props.remote && props.more),
 )
 const selected = computed(() => items.value.find((o) => Object.is(o.value, props.modelValue)))
 const display = computed(
@@ -78,34 +82,49 @@ function scrollOptions() {
   else if (props.more && !props.busy) emit('more')
 }
 let controller: AbortController | undefined
-function position(event?: Event) {
-  if (!menu.value || !trigger.value || (event?.target instanceof Node && menu.value.contains(event.target)))
-    return
+let resize: ResizeObserver | undefined
+let visibility: IntersectionObserver | undefined
+let frame = 0
+function layout(event?: Event) {
+  if (frame || !open.value || (event?.target instanceof Node && menu.value?.contains(event.target))) return
+  frame = requestAnimationFrame(() => {
+    frame = 0
+    position()
+  })
+}
+function position() {
+  if (!open.value || !menu.value || !trigger.value) return
   const box = trigger.value.getBoundingClientRect()
-  if (!box.width || !box.height) return close(false)
   const viewport = window.visualViewport
+  const left = viewport?.offsetLeft ?? 0
   const top = viewport?.offsetTop ?? 0
   const height = viewport?.height ?? window.innerHeight
-  const width = viewport?.width ?? window.innerWidth
+  const width = viewport?.width ?? document.documentElement.clientWidth
+  if (!box.width || !box.height || box.right <= left || box.left >= left + width) return close(false)
   const below = height + top - box.bottom - 14
   const above = box.top - top - 14
   const up =
     below < Math.min((results.value.length + 1) * 40 + (canSearch.value ? 52 : 0), 300) && above > below
   const w = Math.min(width - 20, Math.max(box.width, canSearch.value ? 300 : 170))
-  const max = Math.max(96, Math.min(360, up ? above : below))
-  Object.assign(menu.value.style, {
-    width: w + 'px',
-    left: Math.max(10, Math.min(box.left, width - w - 10)) + 'px',
-    maxHeight: max + 'px',
-    top: up ? 'auto' : box.bottom + 6 + 'px',
-    bottom: up ? window.innerHeight - box.top + 6 + 'px' : 'auto',
-  })
+  const max = Math.min(height - 20, 360, Math.max(144, up ? above : below))
+  const style = menu.value.style
+  style.width = w + 'px'
+  style.left = Math.max(left + 10, Math.min(box.left, left + width - w - 10)) + 'px'
+  style.maxHeight = max + 'px'
+  const h = menu.value.offsetHeight
+  style.top =
+    Math.max(top + 10, Math.min(top + height - h - 10, up ? box.top - h - 6 : box.bottom + 6)) + 'px'
 }
 function close(refocus = true) {
   if (!open.value) return
   open.value = false
-  emit('close')
   controller?.abort()
+  resize?.disconnect()
+  visibility?.disconnect()
+  cancelAnimationFrame(frame)
+  frame = 0
+  if (menu.value?.isConnected) menu.value.hidePopover?.()
+  emit('close')
   if (refocus) trigger.value?.focus({ preventScroll: true })
 }
 onBeforeUnmount(() => close(false))
@@ -119,6 +138,7 @@ function highlight(n: number) {
   if (n >= visibleCount.value) visibleCount.value = n + stepSize
   cursor.value = n
   void nextTick(() => {
+    if (n !== cursor.value) return
     const el = list.value?.children[n] as HTMLElement | undefined
     if (!el || !list.value) return
     if (el.offsetTop < list.value.scrollTop) list.value.scrollTop = el.offsetTop
@@ -127,7 +147,12 @@ function highlight(n: number) {
   })
 }
 function first() {
-  const index = results.value.findIndex((o) => !o.disabled && o === selected.value)
+  // A selected prefix match must not override a typed identifier or a new free value.
+  const term = props.remote ? '' : query.value.trim()
+  let index = term ? results.value.findIndex((o) => !o.disabled && o.value === term) : -1
+  if (index < 0 && (!term || selected.value?.label === term))
+    index = results.value.findIndex((o) => !o.disabled && o === selected.value)
+  if (index < 0 && term) index = results.value.findIndex((o) => !o.disabled && o.label === term)
   highlight(index >= 0 ? index : results.value.findIndex((o) => !o.disabled))
 }
 watch(results, (_, old) => {
@@ -138,18 +163,29 @@ watch(results, (_, old) => {
   if (index >= 0 && index < visibleCount.value) cursor.value = index
   else if (index >= 0) highlight(index)
   else first()
-  void nextTick(position)
+  layout()
+})
+watch(canSearch, () => {
+  if (!open.value) return
+  if (canSearch.value) keepSearch.value = true
+  void nextTick(() => {
+    if (open.value) (search.value ?? trigger.value)?.focus({ preventScroll: true })
+  })
 })
 async function expand() {
   if (props.disabled || !trigger.value || open.value) return
-  target.value = trigger.value.closest('dialog') ?? document.body
+  target.value = trigger.value.closest('dialog[open]') ?? document.body
   query.value = ''
+  keepSearch.value = false
   visibleCount.value = stepSize
   open.value = true
   emit('open')
   await nextTick()
-  if (!open.value || !menu.value) return
+  if (!open.value || !menu.value?.isConnected) return
+  keepSearch.value = !!canSearch.value
+  menu.value.showPopover?.()
   position()
+  if (!open.value) return
   first()
   ;(search.value ?? trigger.value)?.focus({ preventScroll: true })
   controller = new AbortController()
@@ -160,9 +196,17 @@ async function expand() {
   }
   document.addEventListener('pointerdown', outside, options)
   document.addEventListener('focusin', outside, options)
-  window.addEventListener('resize', position, options)
-  window.addEventListener('scroll', position, options)
-  window.visualViewport?.addEventListener('resize', position, options)
+  resize = new ResizeObserver(() => layout())
+  resize.observe(trigger.value)
+  resize.observe(menu.value)
+  visibility = new IntersectionObserver(([entry]) => {
+    if (entry && !entry.isIntersecting) close(false)
+  })
+  visibility.observe(trigger.value)
+  window.addEventListener('resize', layout, options)
+  window.addEventListener('scroll', layout, options)
+  window.visualViewport?.addEventListener('resize', layout, options)
+  window.visualViewport?.addEventListener('scroll', layout, options)
 }
 function select(option?: Option) {
   if (!option || option.disabled || props.disabled || props.busy) return
@@ -170,10 +214,11 @@ function select(option?: Option) {
   emit('change', option.value as T)
   close()
 }
-function move(step: number) {
+function move(step: number, from = cursor.value) {
   const n = results.value.length
+  if (from < 0 && step < 0) from = n
   for (let k = 1; k <= n; k++) {
-    const i = (cursor.value + step * k + n * 2) % n
+    const i = (from + step * k + n) % n
     if (!results.value[i].disabled) {
       highlight(i)
       return
@@ -181,7 +226,7 @@ function move(step: number) {
   }
 }
 function keyboard(e: KeyboardEvent) {
-  if (e.isComposing) return
+  if (e.isComposing || e.keyCode === 229) return
   if (!open.value) {
     if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
       e.preventDefault()
@@ -190,31 +235,48 @@ function keyboard(e: KeyboardEvent) {
     return
   }
   if (e.key === 'Tab') {
+    if (moreButton.value && (e.target === moreButton.value) === e.shiftKey) {
+      e.preventDefault()
+      if (e.shiftKey) (search.value ?? trigger.value)?.focus({ preventScroll: true })
+      else moreButton.value.focus({ preventScroll: true })
+      return
+    }
     close()
     return
   }
   if (e.key === 'Escape') close()
+  else if (e.target instanceof HTMLButtonElement && e.target !== trigger.value) return
   else if (e.key === 'ArrowDown') move(1)
   else if (e.key === 'ArrowUp') move(-1)
+  else if (e.key === 'PageDown' && cursor.value >= 0)
+    move(-1, Math.min(results.value.length, cursor.value + 7))
+  else if (e.key === 'PageUp' && cursor.value >= 0) move(1, Math.max(-1, cursor.value - 7))
   else if (e.key === 'Enter' || (e.key === ' ' && !search.value)) select(results.value[cursor.value])
-  else if (!search.value && e.key === 'Home') highlight(results.value.findIndex((o) => !o.disabled))
-  else if (!search.value && e.key === 'End') {
-    cursor.value = 0
-    move(-1)
-  } else return
+  else if (!search.value && e.key === 'Home') move(1, -1)
+  else if (!search.value && e.key === 'End') move(-1, results.value.length)
+  else return
   e.stopPropagation()
   e.preventDefault()
 }
 function onInput(e: Event) {
+  if ((e as InputEvent).isComposing) return
+  if (query.value === (e.target as HTMLInputElement).value) return
   query.value = (e.target as HTMLInputElement).value
   visibleCount.value = stepSize
   if (list.value) list.value.scrollTop = 0
   cursor.value = -1
   emit('search', query.value.trim())
+  void nextTick(() => {
+    if (open.value && cursor.value < 0) first()
+  })
+}
+function loadMore() {
+  ;(search.value ?? trigger.value)?.focus({ preventScroll: true })
+  emit('more')
 }
 </script>
 <template>
-  <button
+  <UiButton
     type="button"
     ref="trigger"
     role="combobox"
@@ -237,13 +299,23 @@ function onInput(e: Event) {
       photo-only
     />
     <slot v-else name="prefix" />
-    <span class="ellipsis grow">{{ display }}</span><ChevronDown class="choice-arrow" />
-  </button>
+    <slot name="label" :display="display"
+      ><span class="ellipsis grow">{{ display }}</span></slot
+    ><ChevronDown class="choice-arrow" />
+  </UiButton>
   <Teleport v-if="open && target" :to="target">
-    <div ref="menu" class="choice-menu" @keydown="keyboard" @click.stop>
+    <div
+      ref="menu"
+      class="choice-menu"
+      role="region"
+      aria-label="选择菜单"
+      popover="manual"
+      @keydown="keyboard"
+      @click.stop
+    >
       <div class="search" v-if="canSearch">
         <Search />
-        <input
+        <UiInput
           ref="search"
           type="search"
           aria-label="搜索选项"
@@ -254,6 +326,7 @@ function onInput(e: Event) {
           :aria-activedescendant="active"
           maxlength="256"
           @input="onInput"
+          @compositionend="onInput"
         />
       </div>
       <div
@@ -267,7 +340,7 @@ function onInput(e: Event) {
       >
         <div
           v-for="(option, n) in visible"
-          :key="String(option.value)"
+          :key="typeof option.value + ':' + String(option.value)"
           v-memo="[option, n, more, results.length, cursor === n, Object.is(option.value, modelValue)]"
           :id="id + '-' + n"
           :aria-posinset="n + 1"
@@ -278,7 +351,7 @@ function onInput(e: Event) {
           :aria-selected="Object.is(option.value, modelValue)"
           :aria-disabled="!!option.disabled"
           :data-value="String(option.value ?? '')"
-          @pointermove="!option.disabled && (cursor = n)"
+          @pointermove="$event.pointerType === 'mouse' && !option.disabled && (cursor = n)"
           @mousedown.prevent
           @click="select(option)"
         >
@@ -299,14 +372,15 @@ function onInput(e: Event) {
       <span v-if="busy" role="status" class="note muted"><LoaderCircle class="spin" />正在加载</span>
       <span v-else-if="error" role="status" class="note danger">{{ error }}</span>
       <span v-else-if="!results.length" role="status" class="note muted">没有匹配的选项</span>
-      <button
+      <UiButton
         v-else-if="more && visibleCount >= results.length"
+        ref="moreButton"
         type="button"
         class="link"
-        @click="emit('more')"
+        @click="loadMore"
       >
         加载更多
-      </button>
+      </UiButton>
     </div>
   </Teleport>
 </template>
@@ -335,6 +409,8 @@ function onInput(e: Event) {
 }
 .choice-menu {
   position: fixed;
+  inset: auto;
+  margin: 0;
   z-index: 1100;
   display: flex;
   flex-direction: column;
@@ -342,13 +418,15 @@ function onInput(e: Event) {
   box-sizing: border-box;
   padding: 6px;
   border: 1px solid var(--border);
-  border-radius: 13px;
+  border-radius: 17px;
+  animation: ui-pop 0.18s var(--ease-smooth);
   color: var(--text);
   background: var(--surface);
   font-size: 13px;
   font-weight: 450;
   box-shadow: var(--raised);
-  overflow: hidden;
+  overflow: auto;
+  overscroll-behavior: contain;
 }
 .choice-menu .search {
   flex: none;
@@ -361,9 +439,12 @@ function onInput(e: Event) {
 .choice-list {
   position: relative;
   max-width: 100%;
-  min-height: 0;
+  min-height: min-content;
   overflow: auto;
   overscroll-behavior: contain;
+}
+.choice-list:not(:empty) {
+  min-height: 42px;
 }
 .choice-option,
 .note {
@@ -399,5 +480,13 @@ function onInput(e: Event) {
 .choice-option > .lucide {
   flex-shrink: 0;
   width: 16px;
+}
+@media (pointer: coarse) {
+  .choice-menu .search input {
+    font-size: 16px;
+  }
+  .choice-option {
+    min-height: 44px;
+  }
 }
 </style>

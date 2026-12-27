@@ -22,6 +22,12 @@ REQUIRED = {
     "requirements.txt",
     "LICENSE",
     "README.md",
+    "README.webp",
+    "docs/QUICK_START.md",
+    "docs/WEBUI.md",
+    "docs/zh/webui.md",
+    "docs/en/webui.md",
+    "docs/images/by-role.webp",
     "CHANGELOG.md",
     "yun/__init__.py",
     "views/dashboard/index.html",
@@ -37,9 +43,9 @@ DEV_ROOT = {
 }
 EXTENSIONS = {
     "yun": {".py"},
-    "views": {".html", ".js", ".css", ".md", ".png"},
-    "docs": {".md", ".png"},
-    "frontend": {".vue", ".ts", ".json", ".css", ".html", ".yaml", ""},
+    "views": {".html", ".js", ".css", ".md", ".png", ".webp"},
+    "docs": {".md", ".webp"},
+    "frontend": {".vue", ".ts", ".json", ".css", ".html", ".yaml", ".webp", ""},
     "benchmarks": {".py", ".json", ".jsonl"},
     "tests": {".py"},
     "scripts": {".py"},
@@ -84,12 +90,16 @@ def verify(files: dict[str, bytes], *, source: bool) -> None:
         root = path.parts[0]
         if name not in REQUIRED and not (source and name in DEV_ROOT):
             if (
-                not source and root not in {"yun", "views"}
+                not source and root not in {"yun", "views", "docs"}
             ) or path.suffix not in EXTENSIONS.get(root, set()):
                 raise ValueError(f"File outside allowlist: {name}")
             if not path.suffix and name != "frontend/.gitignore":
                 raise ValueError(f"Unexpected extension: {name}")
-        if path.suffix != ".png" and SECRET.search(content):
+        if path.suffix == ".webp" and (
+            content[:4] != b"RIFF" or content[8:12] != b"WEBP"
+        ):
+            raise ValueError(f"Invalid WebP file: {name}")
+        if path.suffix not in {".png", ".webp"} and SECRET.search(content):
             raise ValueError(f"Potential private data: {name}")
         if path.suffix == ".py":
             ast.parse(content, filename=name)
@@ -170,7 +180,7 @@ def build(destination: Path, *, source: bool, git_export: Path | None) -> None:
     files = {
         name: blob
         for name, blob in tracked.items()
-        if name in REQUIRED or name.startswith(("yun/", "views/"))
+        if name in REQUIRED or name.startswith(("yun/", "views/", "docs/"))
     }
     match = re.search(
         rb'^version: "(\d+\.\d+\.\d+)"$', files["metadata.yaml"], re.MULTILINE

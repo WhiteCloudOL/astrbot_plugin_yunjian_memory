@@ -15,7 +15,7 @@ onBeforeUnmount(() => clearInterval(timer))
   <div class="wait inset stack tight">
     <div class="row between wrap">
       <span class="row accent"><LoaderCircle class="spin" />已等待 {{ elapsed }} 秒</span>
-      <button type="button" class="btn small" @click="$emit('stop')"><Square />停止等待</button>
+      <UiButton type="button" class="btn small" @click="$emit('stop')"><Square />停止等待</UiButton>
     </div>
     <p class="hint">每次模型调用单独计时。停止等待后，已发出的请求仍可能执行和计费</p>
   </div>

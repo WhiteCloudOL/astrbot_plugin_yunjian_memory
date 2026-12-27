@@ -2,14 +2,15 @@
 import Choice from '../components/Choice.vue'
 import RoleFacts from '../components/RoleFacts.vue'
 import { choices, suggestions as optionsFrom } from '../choices'
-import { isQQ } from '../qq'
-import QQBadge from '../components/QQBadge.vue'
+import PersonaRail from '../components/PersonaRail.vue'
+import ActionFold from '../ui/ActionFold.vue'
+import MemoryCard from '../components/MemoryCard.vue'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
   Check,
-  ChevronRight,
+  ChevronDown,
   Clock3,
   Download,
   FileUp,
@@ -20,32 +21,28 @@ import {
   Plus,
   RotateCcw,
   Search,
-  Shield,
   Star,
-  Pin,
-  Tags,
   Trash2,
 } from '@lucide/vue'
 import { post, useLoad, explain } from '../api'
-import { bounds, numberText, percent, stamp } from '../format'
+import { bounds, calendar, inputDate, numberText, stamp } from '../format'
 import {
   changed,
   refreshing,
   confirmAction,
   createMemory,
+  current,
   mutation,
   notify,
   overview,
   overviewPoll,
   personaName,
-  personaOptions,
   route,
-  showMemory,
 } from '../workspace'
 import {
+  emptyIdentity,
   scopes,
   states,
-  speakerLabels,
   types,
   visibilityLabels,
   type BatchAction,
@@ -56,7 +53,6 @@ import BatchEdit from '../components/BatchEdit.vue'
 import DialogFrame from '../components/DialogFrame.vue'
 import PurgeForm from '../components/PurgeForm.vue'
 import PersonaDialog from '../components/PersonaDialog.vue'
-import KindIcon from '../components/KindIcon.vue'
 import ModelWait from '../components/ModelWait.vue'
 import PageNav from '../components/PageNav.vue'
 import State from '../components/State.vue'
@@ -65,7 +61,29 @@ import Transfer from '../components/Transfer.vue'
 const filters = ref<MemoryFilter>({ ...route.value.filters })
 const applied = shallowRef<MemoryFilter>({ ...filters.value })
 const dates = ref({ start: '', end: '' })
-const more = ref(!!route.value.filters)
+const invalidDates = ref({ start: false, end: false })
+const dateReset = ref(0)
+const searchForm = ref<HTMLFormElement>()
+const pendingPersona = computed(() => (filters.value.persona_id || '') !== (applied.value.persona_id || ''))
+const proposed = computed<MemoryFilter>(() => ({
+  ...Object.fromEntries(
+    Object.entries(filters.value).filter(
+      ([key, value]) => value !== undefined && value !== '' && !(key === 'semantic' && !value),
+    ),
+  ),
+  ...bounds(dates.value.start, dates.value.end),
+}))
+const pendingFilters = computed(() => {
+  if (invalidDates.value.start || invalidDates.value.end) return true
+  const next = proposed.value
+  const previous = applied.value
+  const keys = Object.keys({ ...next, ...previous }) as (keyof MemoryFilter)[]
+  return keys.some((key) => !Object.is(next[key], previous[key]))
+})
+function switchPersona() {
+  if (!filters.value.semantic && searchForm.value?.checkValidity()) void search()
+}
+const more = ref(false)
 const timeline = ref(false)
 const size = ref(20)
 const page = ref(1)
@@ -101,11 +119,8 @@ const chosenAll = computed({
   get: () => !!items.value.length && selected.value.length === items.value.length,
   set: (all: boolean) => (selected.value = all ? items.value.map((item) => item.id) : []),
 })
-const activeCount = computed(
-  () => Object.keys(applied.value).filter((k) => !['q', 'semantic'].includes(k)).length,
-)
+const appliedCount = computed(() => results.value?.total ?? overview.value?.total)
 const filterIds = {
-  persona_id: '人格',
   user_id: '用户 ID',
   source_session_id: '来源会话',
   conversation_id: '对话 ID',
@@ -114,19 +129,35 @@ const filterIds = {
   bot_id: '机器人 ID',
   group_id: '群聊 ID',
 } as const
+const appliedLabels = computed(() => {
+  const f = applied.value
+  return [
+    f.state && states[f.state],
+    f.kind && types[f.kind],
+    f.scope && scopes[f.scope],
+    f.visibility && visibilityLabels[f.visibility],
+    f.pinned === undefined ? '' : f.pinned ? '已固定' : '未固定',
+    f.min_importance && '重要性 ≥ ' + Math.round(100 * f.min_importance) + '%',
+    f.start != null && '从 ' + inputDate(f.start),
+    f.end != null && '至 ' + inputDate(f.end - 1),
+    ...Object.entries(filterIds).map(([key, label]) => {
+      const value = f[key as keyof typeof filterIds]
+      return value && label + ' ' + value
+    }),
+  ].filter(Boolean)
+})
 const suggestions = computed(() => {
   const options: Record<string, string[]> = {}
   for (const k of Object.keys(filterIds) as (keyof typeof filterIds)[]) {
     options[k] = [...new Set((overview.value?.identities ?? []).map((i) => i[k]).filter(Boolean))]
   }
-  options.persona_id = overview.value?.personas ?? []
   return options
 })
 function groupDate(i: number) {
   const date = stamp(items.value[i].event_at, 'date')
   return !i || stamp(items.value[i - 1].event_at, 'date') !== date ? date : ''
 }
-async function search() {
+async function search(collapse = false) {
   try {
     if (filters.value.semantic) {
       if (!filters.value.q?.trim()) return notify('请先输入语义查询内容', true)
@@ -139,12 +170,15 @@ async function search() {
       )
         return
     }
-    const cleaned = Object.fromEntries(
-      Object.entries(filters.value).filter(([, v]) => v !== undefined && v !== ''),
-    )
-    if (cleaned.semantic === false) delete cleaned.semantic
-    if (cleaned.semantic) timeline.value = false
-    applied.value = { ...cleaned, ...bounds(dates.value.start, dates.value.end) }
+    if (proposed.value.semantic) timeline.value = false
+    applied.value = proposed.value
+    if (collapse && more.value) {
+      const form = searchForm.value
+      if (form?.querySelector('.reveal-filters:focus-within'))
+        form.querySelector<HTMLButtonElement>('.filter-open')?.focus({ preventScroll: true })
+      more.value = false
+      if (form && form.getBoundingClientRect().top < 0) form.scrollIntoView({ block: 'start' })
+    }
     await loadPage(1)
   } catch (e) {
     notify(explain(e), true)
@@ -172,9 +206,17 @@ function stopWaiting() {
   notify('已停止等待并切回本地搜索。已发送的模型请求仍可能计费')
   void loadPage(1)
 }
-function reset() {
-  filters.value = {}
+watch(route, (next) => {
+  if (current.value !== 'memories' || !next.filters) return
+  more.value = false
+  reset(next.filters)
+})
+function reset(next: MemoryFilter = {}) {
+  filters.value = { ...next }
   dates.value = { start: '', end: '' }
+  // The picker can contain an invalid typed draft while its last committed value is already empty.
+  invalidDates.value = { start: false, end: false }
+  dateReset.value++
   void search()
 }
 function setView(value: boolean) {
@@ -221,107 +263,174 @@ watch([changed, refreshing], () => {
 </script>
 <template>
   <div class="page">
-    <header class="page-head">
-      <div class="row">
-        <h1>记忆管理</h1>
-        <span class="badge indigo">{{ numberText(results.value?.total ?? overview?.total) }} 条</span>
-      </div>
-      <div class="row wrap memory-actions">
-        <button class="btn" type="button" @click="roleFacts = true"><Star />角色生活事实</button>
-        <button class="btn" type="button" :disabled="mutation" @click="binding = true">
-          <Link2 />人格绑定
-        </button>
-        <button class="btn danger" type="button" :disabled="mutation" @click="cleanup = true">
-          <Trash2 />清理记忆
-        </button>
-        <button class="btn" type="button" :disabled="mutation" @click="transfer = 'import'">
-          <FileUp />导入
-        </button>
-        <button
-          class="btn"
-          type="button"
-          :disabled="mutation || !items.length || (applied.semantic && !chosen.length)"
-          @click="transfer = 'export'"
+    <header class="page-head memory-head">
+      <h1>记忆管理</h1>
+      <div class="memory-actions">
+        <UiButton class="fact-shortcut" type="button" @click="roleFacts = true"
+          ><Star />角色生活事实</UiButton
         >
-          <Download />导出
-        </button>
-        <button class="btn primary" type="button" :disabled="mutation" @click="createMemory()">
-          <Plus />新建记忆
-        </button>
+        <ActionFold label="记忆工具">
+          <UiButton class="btn" type="button" :disabled="mutation" @click="binding = true">
+            <Link2 />人格绑定
+          </UiButton>
+          <UiButton class="btn danger" type="button" :disabled="mutation" @click="cleanup = true">
+            <Trash2 />清理记忆
+          </UiButton>
+          <UiButton class="btn" type="button" :disabled="mutation" @click="transfer = 'import'">
+            <FileUp />导入
+          </UiButton>
+          <UiButton
+            class="btn"
+            type="button"
+            :disabled="
+              mutation ||
+              results.busy ||
+              pendingFilters ||
+              !items.length ||
+              (applied.semantic && !chosen.length)
+            "
+            @click="transfer = 'export'"
+          >
+            <Download />导出
+          </UiButton>
+        </ActionFold>
       </div>
     </header>
-    <section class="panel main-list">
-      <form class="stack" @submit.prevent="search">
-        <div class="bar row wrap">
-          <label class="search grow"
-            ><Search /><input
+    <section class="main-list">
+      <form ref="searchForm" class="panel stack find-form" @submit.prevent="search(true)">
+        <div class="bar">
+          <div class="search grow">
+            <Search aria-hidden="true" />
+            <UiInput
               type="search"
               v-model.trim="filters.q"
               aria-label="搜索记忆"
               maxlength="500"
-              placeholder="输入关键词，搜索记忆正文"
-          /></label>
-          <label class="check"><input type="checkbox" v-model="filters.semantic" />语义搜索</label>
-          <button type="button" class="btn" :aria-expanded="more" @click="more = !more">
-            <Filter />筛选{{ activeCount ? ' · ' + activeCount : '' }}
-          </button>
-          <button type="submit" class="btn primary" :disabled="results.busy">搜索</button>
-          <button
-            v-if="Object.keys(applied).length || more"
-            class="icon-btn ghost"
+              placeholder="按关键词搜索记忆正文"
+            />
+            <UiButton type="submit" class="submit-query" :disabled="results.busy">搜索</UiButton>
+          </div>
+          <label class="check semantic"
+            ><UiInput type="checkbox" v-model="filters.semantic" />语义搜索</label
+          >
+          <UiButton
+            type="button"
+            class="btn filter-open"
+            :aria-expanded="more"
+            @click="!more || searchForm?.reportValidity() ? (more = !more) : undefined"
+          >
+            <Filter />筛选{{ appliedLabels.length ? ' · ' + appliedLabels.length : '' }}
+          </UiButton>
+          <UiButton
+            :disabled="!Object.keys(applied).length && !more && !pendingFilters"
+            class="icon-btn ghost reset"
             type="button"
             title="重置筛选"
             aria-label="重置筛选"
-            @click="reset"
+            @click="reset()"
+            ><RotateCcw
+          /></UiButton>
+          <UiButton
+            class="btn primary"
+            type="button"
+            :disabled="mutation"
+            @click="
+              createMemory(
+                filters.persona_id ? { ...emptyIdentity, persona_id: filters.persona_id } : undefined,
+              )
+            "
+            ><Plus />新建记忆</UiButton
           >
-            <RotateCcw />
-          </button>
         </div>
-        <div v-if="more" class="filters">
-          <label class="field" v-for="(label, k) in filterIds" :key="k"
-            >{{ label }}
-            <Choice
-              free
-              v-model="filters[k]"
-              :options="k === 'persona_id' ? personaOptions('全部') : optionsFrom(suggestions[k])"
-            />
-          </label>
-          <label class="field"
-            >类型<Choice v-model="filters.kind" :options="choices(types, '全部类型')"
-          /></label>
-          <label class="field"
-            >状态<Choice v-model="filters.state" :options="choices(states, '全部状态')"
-          /></label>
-          <label class="field"
-            >记忆范围<Choice v-model="filters.scope" :options="choices(scopes, '全部范围')"
-          /></label>
-          <label class="field"
-            >可见性<Choice v-model="filters.visibility" :options="choices(visibilityLabels, '全部')"
-          /></label>
-          <label class="field"
-            >最低重要性<Choice
-              v-model="filters.min_importance"
-              :options="[
-                { value: undefined, label: '不限' },
-                ...Array.from({ length: 10 }, (_, i) => ({
-                  value: (i + 1) / 10,
-                  label: (i + 1) * 10 + '%',
-                })),
-              ]"
-          /></label>
-          <label class="field">起始日期<input type="date" v-model="dates.start" :max="dates.end" /></label>
-          <label class="field">结束日期<input type="date" v-model="dates.end" :min="dates.start" /></label>
-          <label class="field"
-            >固定状态<Choice
-              v-model="filters.pinned"
-              :options="[
-                { value: undefined, label: '全部' },
-                { value: true, label: '已固定' },
-                { value: false, label: '未固定' },
-              ]"
-          /></label>
-          <button type="submit" class="btn" :disabled="results.busy"><Check />应用筛选</button>
-        </div>
+        <Transition name="filters"
+          ><div v-if="more" class="reveal-filters" :inert="!more">
+            <div class="reveal-inner">
+              <div class="filters">
+                <h3>查找范围</h3>
+                <label class="field" v-for="(label, k) in filterIds" :key="k"
+                  >{{ label }}
+                  <Choice free v-model="filters[k]" :options="optionsFrom(suggestions[k])" />
+                </label>
+                <h3>内容与状态</h3>
+                <label class="field"
+                  >类型<Choice v-model="filters.kind" :options="choices(types, '全部类型')"
+                /></label>
+                <label class="field"
+                  >状态<Choice v-model="filters.state" :options="choices(states, '全部状态')"
+                /></label>
+                <label class="field"
+                  >适用范围<Choice v-model="filters.scope" :options="choices(scopes, '全部范围')"
+                /></label>
+                <label class="field"
+                  >可见性<Choice v-model="filters.visibility" :options="choices(visibilityLabels, '全部')"
+                /></label>
+                <label class="field"
+                  >最低重要性<Choice
+                    v-model="filters.min_importance"
+                    :options="[
+                      { value: undefined, label: '不限' },
+                      ...Array.from({ length: 10 }, (_, i) => ({
+                        value: (i + 1) / 10,
+                        label: (i + 1) * 10 + '%',
+                      })),
+                    ]"
+                /></label>
+                <label class="field"
+                  >起始日期<UiDate
+                    :key="dateReset"
+                    type="date"
+                    v-model="dates.start"
+                    :min="calendar.firstDay"
+                    :max="dates.end || calendar.lastDay"
+                    @invalid="invalidDates.start = $event"
+                /></label>
+                <label class="field"
+                  >结束日期<UiDate
+                    :key="dateReset"
+                    type="date"
+                    v-model="dates.end"
+                    :min="dates.start || calendar.firstDay"
+                    :max="calendar.lastDay"
+                    @invalid="invalidDates.end = $event"
+                /></label>
+                <label class="field"
+                  >固定状态<Choice
+                    v-model="filters.pinned"
+                    :options="[
+                      { value: undefined, label: '全部' },
+                      { value: true, label: '已固定' },
+                      { value: false, label: '未固定' },
+                    ]"
+                /></label>
+                <UiButton type="submit" class="btn apply-filters" :disabled="results.busy"
+                  ><Check />应用筛选</UiButton
+                >
+              </div>
+            </div>
+          </div></Transition
+        >
+        <UiButton
+          v-if="!more && appliedLabels.length"
+          type="button"
+          class="active-summary"
+          :title="appliedLabels.join(' · ')"
+          @click="more = true"
+        >
+          <Check /><span class="ellipsis">已应用 · {{ appliedLabels.join(' · ') }}</span
+          ><ChevronDown />
+        </UiButton>
+        <p v-if="pendingFilters" class="filter-hint row" role="status">
+          <Info />
+          <span v-if="pendingPersona"
+            >角色筛选尚未应用。当前列表为{{
+              applied.persona_id ? '「' + personaName(applied.persona_id) + '」' : '全部角色'
+            }}的记忆，点击搜索更新。</span
+          >
+          <span v-else-if="invalidDates.start || invalidDates.end"
+            >请修正日期或重置筛选，再搜索或导出。</span
+          >
+          <span v-else>搜索条件有改动，点击搜索更新列表后即可导出。</span>
+        </p>
         <p v-if="filters.semantic || applied.semantic" class="notice warning">
           <Info />语义搜索和翻页可能产生向量调用费用。导出时请先勾选记录
         </p>
@@ -332,30 +441,12 @@ watch([changed, refreshing], () => {
           <p v-for="w in results.value.degraded" :key="w">{{ w }}</p>
         </div>
       </div>
-      <div class="list-controls row between wrap">
-        <div class="row">
-          <label class="check"
-            ><input
-              type="checkbox"
-              v-model="chosenAll"
-              :indeterminate="!!selected.length && !chosenAll"
-              :disabled="!items.length || results.busy"
-              aria-label="选择当前页"
-            />本页</label
-          >
-          <div class="segment">
-            <button type="button" :aria-pressed="!timeline" @click="setView(false)"><List />列表</button>
-            <button
-              type="button"
-              :aria-pressed="timeline"
-              :disabled="applied.semantic"
-              title="时间线适用于本地搜索结果"
-              @click="setView(true)"
-            >
-              <Clock3 />时间线
-            </button>
-          </div>
-        </div>
+
+      <div class="list-controls">
+        <PersonaRail v-model="filters.persona_id" :disabled="results.busy" @change="switchPersona" />
+        <span class="total"
+          >共 <b>{{ numberText(appliedCount) }}</b> 条记忆</span
+        >
         <div class="row tight sorter">
           <span class="hint" v-if="applied.semantic">按相关性</span>
           <Choice
@@ -371,7 +462,7 @@ watch([changed, refreshing], () => {
             }"
           />
           <span v-else class="hint">按事件时间</span>
-          <button
+          <UiButton
             v-if="!applied.semantic"
             class="icon-btn ghost"
             type="button"
@@ -379,7 +470,7 @@ watch([changed, refreshing], () => {
             @click="reverseOrder"
           >
             <ArrowDownWideNarrow v-if="order === 'desc'" /><ArrowUpNarrowWide v-else />
-          </button>
+          </UiButton>
           <Choice
             v-model="size"
             :disabled="applied.semantic && results.busy"
@@ -388,6 +479,31 @@ watch([changed, refreshing], () => {
             :options="[10, 20, 50, 100].map((n) => ({ value: n, label: n + ' 条/页' }))"
           />
         </div>
+        <div v-rail class="segment">
+          <UiButton type="button" :aria-pressed="!timeline" @click="setView(false)"><List />列表</UiButton>
+          <UiButton
+            type="button"
+            :aria-pressed="timeline"
+            :disabled="applied.semantic"
+            title="时间线适用于本地搜索结果"
+            @click="setView(true)"
+          >
+            <Clock3 />时间线
+          </UiButton>
+        </div>
+      </div>
+      <div v-if="items.length" class="collection-row">
+        <label class="check"
+          ><UiInput
+            type="checkbox"
+            v-model="chosenAll"
+            :indeterminate="!!selected.length && !chosenAll"
+            :disabled="!items.length || results.busy"
+            aria-label="选择当前页"
+          />本页</label
+        >
+
+        <small class="muted" v-if="!chosen.length">勾选后可以批量管理</small>
       </div>
       <div class="batch row wrap" v-if="chosen.length">
         <strong>已选 {{ chosen.length }} 条</strong>
@@ -408,15 +524,15 @@ watch([changed, refreshing], () => {
             }).map((o) => ({ ...o, disabled: o.value === 'merge' && chosen.length < 2 }))
           "
         />
-        <button
+        <UiButton
           class="btn primary"
           type="button"
           @click="runBatch"
           :disabled="!action || (action === 'merge' && chosen.length < 2)"
         >
           执行
-        </button>
-        <button type="button" class="link" @click="selected = []">取消选择</button>
+        </UiButton>
+        <UiButton type="button" class="link" @click="selected = []">取消选择</UiButton>
       </div>
       <ModelWait v-if="results.busy && applied.semantic" @stop="stopWaiting" />
       <State
@@ -430,7 +546,7 @@ watch([changed, refreshing], () => {
         title="没有匹配的记忆"
         hint="尝试其他关键词、放宽筛选条件，或手动创建一条记忆"
       >
-        <button type="button" class="link" @click="reset">清除筛选</button>
+        <UiButton type="button" class="link" @click="reset()">清除筛选</UiButton>
       </State>
       <div
         v-else
@@ -439,63 +555,11 @@ watch([changed, refreshing], () => {
         :aria-busy="results.busy"
         :inert="results.busy"
       >
-        <div v-if="!shown.timeline" class="columns labels">
-          <span>记忆与类型</span><span>所属用户与人格</span><span>状态</span><span>重要性</span
-          ><span>{{
-            shown.sort === 'created_at' ? '创建时间' : shown.sort === 'event_at' ? '事件时间' : '更新时间'
-          }}</span>
-        </div>
         <template v-for="(m, i) of items" :key="m.id">
           <h3 class="group-title" v-if="shown.timeline && groupDate(i)">
             <i class="dot" />{{ groupDate(i) }}
           </h3>
-          <article class="entry row" :class="{ chosen: selected.includes(m.id) }">
-            <input type="checkbox" :value="m.id" v-model="selected" :aria-label="'选择记忆 ' + m.id" />
-            <button type="button" class="columns grow" @click="showMemory(m.id)">
-              <span class="copy row">
-                <KindIcon :kind="m.kind" />
-                <span class="stack grow">
-                  <strong class="clamp">{{ m.text }}</strong>
-                  <span class="meta row tight wrap">
-                    <span v-if="speakerLabels[m.subject]" class="accent">{{
-                      speakerLabels[m.subject]
-                    }}</span>
-                    <span v-if="m.pinned" class="row tight accent"><Pin />固定</span>
-                    <span class="row tight"><Tags />{{ types[m.kind] || m.kind }}</span>
-                    <span class="row tight"><Shield />{{ scopes[m.scope] }}</span>
-                  </span>
-                </span>
-              </span>
-              <span v-if="isQQ(m)" class="stack tight qq-owner"
-                ><QQBadge :identity="m" /><QQBadge
-                  v-if="m.group_id"
-                  class="muted"
-                  :identity="m"
-                  group
-                  :size="16"
-                /><small class="muted ellipsis">{{ personaName(m.persona_id) }} · QQ</small></span
-              >
-              <span v-else class="owner stack"
-                ><span class="ellipsis" :title="m.user_id">{{ m.user_id }}</span>
-                <small class="muted ellipsis" :title="m.persona_id + ' · ' + m.platform_id"
-                  >{{ personaName(m.persona_id) }} · {{ m.platform_id }}</small
-                ></span
-              >
-              <span class="badge" :class="m.state"><i class="dot" />{{ states[m.state] }}</span>
-              <span class="weight row tight"><Star />{{ percent(m.importance, 0) }}</span>
-              <time class="muted">{{
-                stamp(
-                  shown.timeline || shown.sort === 'event_at'
-                    ? m.event_at
-                    : shown.sort === 'created_at'
-                      ? m.created_at
-                      : m.updated_at,
-                  'short',
-                )
-              }}</time>
-              <ChevronRight class="soft chevron" />
-            </button>
-          </article>
+          <MemoryCard v-model="selected" :memory="m" :sort="shown.sort" :timeline="shown.timeline" />
         </template>
       </div>
       <PageNav
@@ -507,7 +571,7 @@ watch([changed, refreshing], () => {
       />
     </section>
     <PersonaDialog v-if="binding" @close="binding = false" />
-    <RoleFacts v-if="roleFacts" @close="roleFacts = false" />
+    <RoleFacts v-if="roleFacts" :initial-persona="filters.persona_id" @close="roleFacts = false" />
     <DialogFrame v-if="cleanup" wide title="清理记忆" :busy="mutation" @close="cleanup = false">
       <PurgeForm @done="cleanup = false" />
     </DialogFrame>
@@ -524,57 +588,240 @@ watch([changed, refreshing], () => {
 </template>
 <style scoped>
 .memory-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
 }
-@media (max-width: 680px) {
-  .memory-actions {
-    width: 100%;
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-  }
-  .memory-actions .btn {
-    grid-column: span 2;
-    padding-inline: 4px;
-  }
-  .memory-actions .btn:nth-child(-n + 2) {
-    grid-column: span 3;
-  }
+.fact-shortcut,
+.memory-actions :deep(.action-options .ui-button) {
+  min-height: 35px;
+  gap: 6px;
+  font-size: 13px;
+  border-radius: 999px;
+  background: none;
+  box-shadow: none;
+  padding: 6px 11px;
+  border: 1px solid transparent;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.memory-actions .fact-shortcut {
+  color: var(--brand);
+  background: var(--surface);
+  border-color: var(--line);
+}
+.memory-actions :deep(.action-options .ui-button:hover),
+.memory-actions .fact-shortcut:hover {
+  background: var(--tint);
+  color: var(--brand);
+}
+.memory-actions :deep(.action-options .danger) {
+  color: var(--red);
+}
+.memory-actions :deep(.lucide) {
+  width: 16px;
+  height: 16px;
 }
 .main-list {
-  padding-block: calc(var(--pad) - 4px) var(--pad);
+  min-width: 0;
+}
+.find-form {
+  padding: 19px 21px;
+  gap: 0;
+}
+.active-summary,
+.filter-hint {
+  font-size: 13px;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 11px;
+}
+.active-summary {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  color: var(--brand);
+  background: var(--tint);
+  padding: 6px 11px;
+}
+.active-summary .ellipsis {
+  min-width: 0;
+}
+.filter-hint {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.filter-hint .lucide,
+.active-summary .lucide {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.bar {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 13px;
 }
 .bar .search {
-  min-width: min(250px, 100%);
+  display: flex;
+  position: relative;
+  min-width: 0;
+  align-items: center;
+  flex: auto;
 }
-.bar .check {
-  margin-inline: 4px;
+.bar .search input[type='search'] {
+  width: 100%;
+  padding-right: 70px;
+  min-height: 46px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+.bar .search input:focus {
+  background: var(--surface);
+  border-color: var(--berry);
+}
+.submit-query {
+  position: absolute;
+  right: 6px;
+  height: 33px;
+  min-width: 56px;
+  color: var(--brand);
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 640;
+}
+.submit-query:hover {
+  background: var(--tint);
+}
+.semantic {
+  font-size: 13px;
+  white-space: nowrap;
+}
+.bar .btn {
+  border-radius: 999px;
+  gap: 7px;
+  padding: 9px 20px;
+  min-height: 44px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.bar .reset {
+  min-width: 33px;
+  border-radius: 50%;
+}
+.bar .filter-open[aria-expanded='true'] {
+  border-color: var(--berry);
+  background: var(--tint);
+  color: var(--primary);
+}
+.reveal-filters {
+  display: grid;
+  grid-template-rows: 1fr;
+  transition:
+    grid-template-rows 0.35s var(--ease-smooth),
+    opacity 0.25s;
+}
+.filters-enter-from,
+.filters-leave-to {
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+.reveal-inner {
+  min-height: 0;
+  overflow: hidden;
 }
 .filters {
-  display: grid;
-  gap: 12px;
-  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
-  align-items: end;
+  padding: 17px 19px 20px;
   background: var(--subtle);
-  border-radius: 14px;
-  padding: 16px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px 16px;
+  margin-top: 16px;
+  align-items: end;
+  border-radius: 16px;
+}
+.filters h3 {
+  grid-column: 1/-1;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+.filters h3:not(:first-child) {
+  margin-top: 7px;
+}
+.filters .apply-filters {
+  color: var(--brand);
+}
+.find-form .notice,
+.main-list > .notice {
+  margin-top: 14px;
+}
+.list-controls,
+.collection-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 11px;
 }
 .list-controls {
-  margin: 17px 0 12px;
-  gap: 10px;
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
+  margin-top: 20px;
+  margin-bottom: 9px;
 }
-.list-controls > div:first-child {
-  gap: 15px;
-}
-.list-controls .check {
+.total {
   color: var(--muted);
+  font-size: 13px;
+  flex: none;
+}
+.total b {
+  color: var(--brand);
+}
+.sorter {
+  margin-left: auto;
+  gap: 4px;
 }
 .sorter :deep(.choice) {
-  width: 122px;
+  width: 113px;
+  min-width: 0;
   flex: none;
-  padding-block: 6px;
+  border-radius: 999px;
+  min-height: 37px;
+  padding: 5px 13px;
+  font-size: 13px;
+  border-color: var(--line);
+}
+.sorter .icon-btn {
+  width: 30px;
   min-height: 34px;
+}
+.list-controls .segment {
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  padding: 4px;
+}
+.list-controls .segment button {
+  height: 33px;
+  font-size: 13px;
+}
+.collection-row {
+  gap: 13px;
+  font-size: 12px;
+  padding: 0 20px;
+  min-height: 34px;
+  color: var(--muted);
+  margin: 4px 0 7px;
+}
+.collection-row .check {
+  font-size: 13px;
+  color: var(--muted);
+}
+.collection-row small {
+  font-size: 12px;
 }
 .batch {
   background: var(--tint);
@@ -591,83 +838,14 @@ watch([changed, refreshing], () => {
 .batch .link {
   margin-left: auto;
 }
-.entry {
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 78px;
-  border-bottom: 1px solid var(--line);
-  gap: 14px;
-  transition: background var(--ease);
-}
-.entry:hover {
-  background: var(--subtle);
-}
-.entry.chosen {
-  background: var(--tint);
-}
-.columns {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(95px, 0.38fr) 88px 77px 108px 20px;
-  align-items: center;
-  justify-items: start;
-  gap: clamp(9px, 1vw, 24px);
-  text-align: left;
-  padding: 16px 0;
-  font-size: 13px;
-}
-.columns > * {
-  min-width: 0;
-  max-width: 100%;
-}
-.labels {
-  font-size: 12px;
-  font-weight: 550;
-  letter-spacing: 0.02em;
-  padding: 10px 0 10px 31px;
-  color: var(--muted);
-  background: var(--subtle);
-  border-radius: 10px;
-}
-.copy {
-  gap: 13px;
-}
-.copy strong {
-  font-size: 14px;
-  font-weight: 520;
-  text-align: left;
-  line-height: 1.62;
-}
-.copy .stack {
-  gap: 6px;
-}
-.qq-owner {
-  min-width: 0;
-  align-items: start;
-  font-size: 12px;
-}
-.owner {
-  gap: 4px;
-}
-.meta {
-  font-size: 12px;
-  color: var(--muted);
-  gap: 4px 13px;
-}
-.meta .lucide,
-.weight .lucide {
-  width: 13px;
-  height: 13px;
-}
-.meta .row,
-.weight {
-  gap: 5px;
-}
-.weight .lucide {
-  color: var(--amber);
-  fill: var(--amber-bg);
-}
-time {
-  font-size: 12px;
-  white-space: nowrap;
+
+.main-list .batch {
+  position: sticky;
+  top: calc(var(--top) + 8px);
+  z-index: 5;
+  box-shadow: var(--ui-pop);
+  border-radius: 18px;
+  border: 1px solid var(--line);
 }
 .timeline {
   padding-left: 17px;
@@ -692,109 +870,214 @@ time {
   transform: translateY(6px);
   box-shadow: 0 0 0 4px var(--tint);
 }
-.timeline .entry {
-  padding-inline: 7px;
+
+@media (max-width: 1140px) {
+  .list-controls {
+    gap: 9px;
+  }
+  .bar {
+    gap: 10px;
+  }
+  .sorter :deep(.choice) {
+    width: 103px;
+    padding-inline: 9px;
+  }
+  .list-controls .segment button {
+    padding-inline: 11px;
+  }
+  .bar .btn {
+    padding: 8px 13px;
+  }
 }
-@media (max-width: 1020px) {
-  .columns {
-    grid-template-columns: minmax(0, 1fr) minmax(79px, 0.35fr) 73px 63px 95px;
+@media (max-width: 960px) {
+  .bar .btn {
+    font-size: 13px;
+    gap: 6px;
+    padding-inline: 13px;
+  }
+  .list-controls .persona-select {
+    flex: 1 1 74%;
+  }
+  .total {
+    margin-left: auto;
+  }
+  .sorter {
+    margin-left: 0;
+  }
+  .list-controls .segment {
+    margin-left: auto;
+  }
+  .filters {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .memory-actions {
+    gap: 4px;
+  }
+  .memory-actions :deep(.action-options .ui-button) {
+    padding-inline: 6px;
+  }
+}
+@media (max-width: 760px) {
+  .memory-head {
+    flex-wrap: nowrap;
+    align-items: center;
     gap: 8px;
   }
-  .chevron {
-    display: none;
+  .memory-head h1 {
+    font-size: 22px;
   }
-  .copy .icon-tile {
-    display: none;
+  .fact-shortcut {
+    padding-inline: 10px;
+    font-size: 12px;
   }
-}
-@media (max-width: 800px) {
-  .columns {
-    grid-template-columns: minmax(0, 1fr) max-content max-content max-content;
-    padding: 13px 0;
-    gap: 11px;
+  .main-list .find-form {
+    padding: 14px;
+    gap: 0;
   }
-  .columns.labels {
-    display: none;
+  .memory-actions :deep(.action-options .ui-button) {
+    border-radius: 12px;
+    min-height: 40px;
+    padding: 8px 13px;
+    font-size: 14px;
   }
-  .copy {
+  .bar {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: 9px;
+  }
+  .bar .search {
     grid-column: 1/-1;
   }
-  .copy .icon-tile {
-    display: inline-grid;
+  .bar .semantic {
+    font-size: 12px;
+    gap: 5px;
   }
-  .owner {
-    flex-direction: row;
-    align-items: center;
+  .bar .btn {
+    padding-inline: 10px;
+    min-height: 40px;
   }
-  .owner span,
-  .owner small {
-    max-width: 50%;
-    display: inline-block;
+  .bar .primary {
+    grid-column: 4;
   }
-  .entry {
-    align-items: flex-start;
+  .bar .filter-open {
+    grid-column: 2;
   }
-  .entry input {
-    margin-top: 17px;
+  .bar .reset {
+    grid-column: 3;
   }
-  .entries {
-    border-top: 1px solid var(--line);
+  .bar .search input[type='search'] {
+    font-size: 13px;
   }
-}
-@media (max-width: 620px) {
+  .filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding: 12px;
+    gap: 12px 8px;
+  }
   .list-controls {
-    align-items: flex-start;
+    margin-top: 14px;
+    margin-bottom: 5px;
+    gap: 9px;
+  }
+  .collection-row {
+    padding-inline: 10px;
+  }
+  .list-controls .persona-select {
+    flex-basis: 100%;
+  }
+  .list-controls .total {
+    margin-left: 0;
+    order: 3;
+  }
+  .collection-row {
+    justify-content: flex-end;
+    min-height: 32px;
+    margin: -37px 0 6px auto;
+    width: max-content;
+  }
+  .collection-row small {
+    display: none;
   }
   .sorter {
     flex: 1;
-    justify-content: flex-end;
+    min-width: 0;
   }
-  .filters {
-    padding: 11px;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+  .list-controls .segment button {
+    font-size: 12px;
+    min-height: 30px;
+    height: 30px;
+    padding-inline: 10px;
   }
-  .bar .search {
-    flex-basis: 100%;
+  .list-controls .segment .lucide {
+    display: none;
   }
-  .bar .check {
-    margin: 0 auto 0 0;
+  .sorter :deep(.choice) {
+    width: auto;
+    min-width: 0;
+    gap: 4px;
+    font-size: 12px;
+    flex: 0 1 98px;
   }
+  .sorter :deep(.choice .choice-arrow) {
+    width: 13px;
+  }
+  .list-controls .total {
+    flex: 1 0 100%;
+    display: block;
+    line-height: 32px;
+  }
+  .batch {
+    gap: 8px;
+  }
+}
+@media (max-width: 465px) {
   .bar {
     gap: 7px;
   }
-  .columns {
-    grid-template-columns: minmax(0, 1fr) max-content max-content;
-    gap: 8px;
-  }
-  .columns .weight {
-    display: none;
-  }
-  .entry {
-    gap: 9px;
-  }
-  .copy .icon-tile {
-    display: none;
-  }
-  .owner {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0;
+  .bar .btn {
+    gap: 4px;
     font-size: 12px;
+    padding-inline: 8px;
   }
-  .owner span,
-  .owner small {
-    max-width: 100%;
-    font-size: 11px;
-  }
-  .meta {
-    gap: 4px 7px;
+  .bar .btn svg {
+    width: 14px;
   }
   .sorter :deep(.choice) {
-    flex: 1;
+    padding-inline: 8px;
+  }
+  .list-controls .segment {
+    gap: 0;
+  }
+  .list-controls .segment button {
+    padding-inline: 8px;
+  }
+}
+@media (max-width: 381px) {
+  .memory-head h1::after,
+  .memory-actions .fact-shortcut svg,
+  .filter-open svg {
+    display: none;
+  }
+  .sorter :deep(.choice .choice-arrow) {
+    display: none;
+  }
+  .bar .reset {
+    min-width: 28px;
+    width: 28px;
+  }
+  .bar .primary .lucide {
+    display: none;
+  }
+  .bar .btn {
+    padding-inline: 6px;
+  }
+  .list-controls .segment button {
+    padding-inline: 5px;
   }
   .sorter {
-    flex-basis: 100%;
+    gap: 0;
+  }
+  .filters {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 </style>

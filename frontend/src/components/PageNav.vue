@@ -19,7 +19,7 @@ function jump(n: number) {
   <div class="pagination row between wrap">
     <span>共 {{ numberText(total) }} 条</span>
     <div class="row">
-      <button
+      <UiButton
         type="button"
         class="icon-btn"
         aria-label="上一页"
@@ -27,8 +27,8 @@ function jump(n: number) {
         @click="jump(page - 1)"
       >
         <ChevronLeft />
-      </button>
-      <input
+      </UiButton>
+      <UiInput
         v-model.number="value"
         type="number"
         aria-label="跳转页码"
@@ -39,7 +39,7 @@ function jump(n: number) {
         @keydown.enter.prevent="jump(value)"
       />
       <span>/ {{ numberText(count) }}</span>
-      <button
+      <UiButton
         type="button"
         class="icon-btn"
         aria-label="下一页"
@@ -47,7 +47,7 @@ function jump(n: number) {
         @click="jump(page + 1)"
       >
         <ChevronRight />
-      </button>
+      </UiButton>
     </div>
   </div>
 </template>

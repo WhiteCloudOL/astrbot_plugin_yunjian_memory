@@ -51,14 +51,33 @@ export function stamp(seconds: number | null | undefined, mode: 'full' | 'date' 
   return date.replace('T', ' ')
 }
 
+// Match Timestamp in yun/admin/forms.py. Compute local limits when rendering so a
+// time zone change does not leave the calendar tied to the previous location.
+const lastTimestamp = Date.UTC(3000, 0, 1) / 1000
+export const calendar = {
+  get firstDay() {
+    return inputDate(0)
+  },
+  get lastDay() {
+    return inputDate(lastTimestamp - 1)
+  },
+  get firstMinute() {
+    return inputDate(0, true)
+  },
+  get lastMinute() {
+    return inputDate(lastTimestamp, true)
+  },
+}
+
 export function bounds(start: string, end: string) {
   if (start && end && end < start) throw new Error('结束日期不能早于开始日期')
   const dates: { start?: number; end?: number } = {}
-  if (start) dates.start = Date.parse(start + 'T00:00:00') / 1000
+  // A partial local day at either end still contains valid timestamps.
+  if (start) dates.start = Math.max(0, Date.parse(start + 'T00:00:00') / 1000)
   if (end) {
     const tomorrow = new Date(end + 'T00:00:00')
     tomorrow.setDate(tomorrow.getDate() + 1)
-    dates.end = tomorrow.getTime() / 1000
+    dates.end = Math.min(lastTimestamp, tomorrow.getTime() / 1000)
   }
   return dates
 }

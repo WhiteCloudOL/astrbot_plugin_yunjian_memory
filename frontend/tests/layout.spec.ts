@@ -1,6 +1,6 @@
 import { expect, test, type Frame } from '@playwright/test'
 import { resolve } from 'node:path'
-import { readFileSync, mkdirSync } from 'node:fs'
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import { Sandbox, navigate, pick } from './host'
 import { person, sample } from './examples'
 
@@ -139,21 +139,35 @@ test('screenshots with demonstration data @screenshot', async ({ page }, info) =
   host.rows = Array.from({ length: 852 }, (_, i) => sample(i))
   const frame = await host.open()
   await expect(frame.locator('.trends')).toBeVisible()
-  const folder = process.env.YUNJIAN_DOCS === '1' ? resolve('../docs/images') : info.outputDir
+  const docs = process.env.YUNJIAN_DOCS === '1'
+  const folder = docs ? resolve('../docs/images') : info.outputDir
   mkdirSync(folder, { recursive: true })
+  const save = async (name: string, png: Buffer) => {
+    if (!docs) return writeFileSync(resolve(folder, name + '.png'), png)
+    const encoded = await page.evaluate(async (source) => {
+      const bytes = Uint8Array.from(atob(source), (ch) => ch.charCodeAt(0))
+      const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }))
+      const canvas = document.createElement('canvas')
+      canvas.width = bitmap.width
+      canvas.height = bitmap.height
+      canvas.getContext('2d')!.drawImage(bitmap, 0, 0)
+      bitmap.close()
+      return canvas.toDataURL('image/webp', 0.92)
+    }, png.toString('base64'))
+    if (!encoded.startsWith('data:image/webp;base64,')) throw new Error('WebP encoder unavailable')
+    writeFileSync(resolve(folder, name + '.webp'), Buffer.from(encoded.split(',')[1]!, 'base64'))
+  }
   const capture = async (name: string) => {
     await frame.evaluate(() => window.scrollTo(0, 0))
     await frame.evaluate(() => document.fonts.ready.then(() => undefined))
     await page.waitForTimeout(160)
-    await page.screenshot({ path: resolve(folder, name + '.png'), animations: 'disabled' })
+    await save(name, await page.screenshot({ animations: 'disabled' }))
   }
   await capture('overview')
   await frame.locator('summary').filter({ hasText: '待整理窗口' }).click()
   await expect(frame.locator('.pending-window')).toBeVisible()
   await frame.locator('.pending-windows').scrollIntoViewIfNeeded()
-  await frame
-    .locator('.pending-windows')
-    .screenshot({ path: resolve(folder, 'windows.png'), animations: 'disabled' })
+  await save('windows', await frame.locator('.pending-windows').screenshot({ animations: 'disabled' }))
   await frame.locator('summary').filter({ hasText: '待整理窗口' }).click()
   await navigate(frame, '记忆管理', '.entries')
   await capture('memories')
@@ -171,18 +185,24 @@ test('screenshots with demonstration data @screenshot', async ({ page }, info) =
   await capture('lifecycle-dark')
   await navigate(frame, '用量', '.model-panel')
   await capture('usage-dark')
-  await frame
-    .locator('.provider-cache')
-    .screenshot({ path: resolve(folder, 'cache.png'), animations: 'disabled' })
+  await save('cache', await frame.locator('.provider-cache').screenshot({ animations: 'disabled' }))
   await navigate(frame, '设置', '.config')
   await capture('settings-dark')
+  await frame.getByRole('button', { name: '配置向导', exact: true }).click()
+  await expect(frame.locator('.guide .choices')).toBeVisible()
+  await capture('guide')
+  await frame.locator('.guide nav button').filter({ hasText: '确认设置' }).click()
+  await expect(frame.locator('.guide .summary')).toBeVisible()
+  await capture('guide-review')
+  await frame.getByRole('button', { name: '完成', exact: true }).click()
+  await expect(frame.locator('.config')).toBeVisible()
   await pick(frame.getByLabel('显示主题'), 'light')
   await frame.getByRole('button', { name: '记忆提示词', exact: true }).click()
   await expect(frame.getByLabel('批量提取', { exact: true })).toBeVisible()
   await frame
     .locator('[data-setting=prompt_extract]')
     .evaluate((row) => row.scrollIntoView({ block: 'center' }))
-  await page.screenshot({ path: resolve(folder, 'prompts.png'), animations: 'disabled' })
+  await save('prompts', await page.screenshot({ animations: 'disabled' }))
   await frame.getByRole('button', { name: '记忆采集', exact: true }).click()
   await frame.locator('[data-setting=instant_llm]').scrollIntoViewIfNeeded()
   await capture('capture')
@@ -195,7 +215,7 @@ test('screenshots with demonstration data @screenshot', async ({ page }, info) =
   await frame
     .locator('[data-setting=default_scope]')
     .evaluate((row) => row.scrollIntoView({ block: 'center' }))
-  await page.screenshot({ path: resolve(folder, 'scope.png'), animations: 'disabled' })
+  await save('scope', await page.screenshot({ animations: 'disabled' }))
   await frame.getByRole('button', { name: '维护与备份', exact: true }).click()
   await expect(frame.getByText('按用户、人格或会话清理', { exact: true })).toHaveCount(0)
   await navigate(frame, '记忆管理', '.entries')
@@ -207,7 +227,7 @@ test('screenshots with demonstration data @screenshot', async ({ page }, info) =
   await frame.getByRole('searchbox', { name: '搜索选项' }).fill('ayu')
   await expect(frame.getByRole('option').filter({ hasText: 'ayun' })).toBeVisible()
   await expect(frame.getByRole('listbox')).toHaveAttribute('aria-busy', 'false')
-  await page.screenshot({ path: resolve(folder, 'cleanup.png'), animations: 'disabled' })
+  await save('cleanup', await page.screenshot({ animations: 'disabled' }))
   await page.keyboard.press('Escape')
   await page.keyboard.press('Escape')
   await frame.getByRole('button', { name: '人格绑定', exact: true }).click()
@@ -225,6 +245,17 @@ test('screenshots with demonstration data @screenshot', async ({ page }, info) =
   await page.setViewportSize({ width: 390, height: 844 })
   await navigate(frame, '概览', '.trends')
   await capture('mobile')
+  host.rows = []
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const refresh = frame.getByRole('button', { name: '刷新页面数据' })
+  await refresh.click()
+  await expect(frame.locator('.start-copy')).toContainText('/云笺 记住')
+  await capture('welcome')
+  host.settings.values.commands_enabled = false
+  await refresh.click()
+  await expect(frame.locator('.start-copy')).toContainText('聊天命令已关闭')
+  await frame.locator('.start-links').getByRole('button', { name: '配置向导' }).click()
+  await expect(frame.locator('.guide .choices')).toBeVisible()
   expect(host.errors).toEqual([])
 })
 

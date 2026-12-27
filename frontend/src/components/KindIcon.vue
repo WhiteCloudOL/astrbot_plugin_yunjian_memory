@@ -17,9 +17,9 @@ import {
 import type { MemoryKind } from '../types'
 defineProps<{ kind: MemoryKind }>()
 const inks = {
-  preference: [Heart, 'purple'],
-  fact: [Lightbulb, 'blue'],
-  episode: [Notebook, ''],
+  preference: [Heart, ''],
+  fact: [Lightbulb, 'amber'],
+  episode: [Notebook, 'purple'],
   important: [Sparkles, 'amber'],
   profile: [IdCard, 'blue'],
   relation: [Users, 'teal'],

@@ -15,10 +15,19 @@ defineProps<{
     <template v-else-if="error">
       <WifiOff class="danger" /><strong>暂时无法读取</strong>
       <p>{{ error }}</p>
-      <button v-if="onRetry" type="button" class="btn" @click="onRetry()"><RefreshCw />重试</button>
+      <UiButton v-if="onRetry" type="button" class="btn" @click="onRetry()"><RefreshCw />重试</UiButton>
     </template>
     <template v-else>
-      <slot name="icon"><Inbox /></slot>
+      <slot name="icon"
+        ><Inbox v-if="compact" /><img
+          v-else
+          class="cat-art memory-guardian"
+          src="../assets/characters/memory-catgirl.webp"
+          width="144"
+          height="134"
+          alt=""
+          decoding="async"
+      /></slot>
       <strong>{{ title || '暂时没有记录' }}</strong>
       <p v-if="hint">{{ hint }}</p>
       <slot />

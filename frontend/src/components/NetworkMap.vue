@@ -1,21 +1,29 @@
-<script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue'
+<script lang="ts">
 import {
   BookOpen,
   Box,
   BriefcaseBusiness,
   CalendarDays,
-  Focus,
   HeartHandshake,
-  LoaderCircle,
-  LocateFixed,
   MapPin,
-  Minus,
-  Plus,
   Tag,
   UserRound,
   UsersRound,
 } from '@lucide/vue'
+export const graphIcons = {
+  person: UserRound,
+  group: UsersRound,
+  event: CalendarDays,
+  place: MapPin,
+  project: BriefcaseBusiness,
+  topic: Tag,
+  relation: HeartHandshake,
+  memory: BookOpen,
+}
+</script>
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, triggerRef, watch } from 'vue'
+import { Focus, LoaderCircle, LocateFixed, Minus, Plus } from '@lucide/vue'
 import { arrange, nodeColor, nodeLabel, type MapNode, type MapEdge } from '../network'
 import type { Graph } from '../types'
 import { compact } from '../format'
@@ -29,16 +37,6 @@ const props = defineProps<{
   witnesses: string[]
 }>()
 const emit = defineEmits<{ select: [id: string] }>()
-const icons = {
-  person: UserRound,
-  group: UsersRound,
-  event: CalendarDays,
-  place: MapPin,
-  project: BriefcaseBusiness,
-  topic: Tag,
-  relation: HeartHandshake,
-  memory: BookOpen,
-}
 const view = ref<SVGSVGElement>()
 const scene = ref<SVGGElement>()
 const width = ref(760)
@@ -154,18 +152,21 @@ const highlighted = computed(
     new Set(props.path.length ? [...props.path, ...props.witnesses] : [props.selected, ...props.neighbors]),
 )
 const focusId = computed(() => hover.value || props.selected)
+const pathStep = computed(() => new Map(props.path.map((id, index) => [id, index])))
+const witnessSet = computed(() => new Set(props.witnesses))
 const connections = computed(() =>
   layout.value.edges.map((e) => {
     const a = positions.value.get(e.source.id)!
     const b = positions.value.get(e.target.id)!
-    let active = !!((props.selected || hover.value) && [a.id, b.id].some((id) => id === focusId.value))
-    if (props.path.length)
+    let active = !!focusId.value && (a.id === focusId.value || b.id === focusId.value)
+    if (props.path.length) {
+      const from = pathStep.value.get(a.id)
+      const to = pathStep.value.get(b.id)
       active =
-        (props.path.includes(a.id) &&
-          props.path.includes(b.id) &&
-          Math.abs(props.path.indexOf(a.id) - props.path.indexOf(b.id)) === 1) ||
-        (props.witnesses.includes(a.id) && props.path.includes(b.id)) ||
-        (props.witnesses.includes(b.id) && props.path.includes(a.id))
+        (from != null && to != null && Math.abs(from - to) === 1) ||
+        (from != null && witnessSet.value.has(b.id)) ||
+        (to != null && witnessSet.value.has(a.id))
+    }
     return { a, b, active, kind: e.kind, width: Math.min(3.4, 1.25 + Math.log2(e.count || 1) * 0.6) }
   }),
 )
@@ -179,7 +180,7 @@ const labels = computed(() => {
   const placed: { x: number; y: number; half: number }[] = []
   const out: { id: string; x: number; y: number; label: string; emphasis: boolean }[] = []
   for (const n of [...screen.value].sort((a, b) => priority(b) - priority(a))) {
-    const emphasis = n.id === focusId.value || props.path.includes(n.id) || props.witnesses.includes(n.id)
+    const emphasis = n.id === focusId.value || pathStep.value.has(n.id) || witnessSet.value.has(n.id)
     if (n.x < 0 || n.x > width.value || n.y < 0 || n.y > height.value) continue
     if (!emphasis && n.r < 10) continue
     const label = compact(n.label, emphasis ? 12 : 7)
@@ -392,7 +393,7 @@ onBeforeUnmount(() => {
           <title>{{ n.label }}</title>
           <circle :r="Math.max(n.r + 5, 12)" class="target" fill="transparent" />
           <circle
-            v-if="n.id === focusId || path.includes(n.id) || witnesses.includes(n.id)"
+            v-if="n.id === focusId || pathStep.has(n.id) || witnessSet.has(n.id)"
             :r="n.r + 7"
             fill="currentColor"
             fill-opacity=".17"
@@ -402,7 +403,7 @@ onBeforeUnmount(() => {
           <circle :r="n.r" fill="currentColor" stroke="var(--surface)" stroke-width="2.4" />
           <component
             v-if="n.r > 10"
-            :is="icons[n.kind] ?? Box"
+            :is="graphIcons[n.kind] ?? Box"
             :x="-n.r * 0.53"
             :y="-n.r * 0.53"
             :size="n.r * 1.06"
@@ -425,17 +426,17 @@ onBeforeUnmount(() => {
     </svg>
     <div v-if="preparing" class="preparing row"><LoaderCircle class="spin" />正在排列节点</div>
     <div class="map-controls row tight">
-      <button class="icon-btn" type="button" aria-label="缩小" title="缩小" @click="scale(0.8)">
+      <UiButton class="icon-btn" type="button" aria-label="缩小" title="缩小" @click="scale(0.8)">
         <Minus />
-      </button>
+      </UiButton>
       <span>{{ Math.round(zoom * 100) }}%</span>
-      <button class="icon-btn" type="button" aria-label="放大" title="放大" @click="scale(1.25)">
+      <UiButton class="icon-btn" type="button" aria-label="放大" title="放大" @click="scale(1.25)">
         <Plus />
-      </button>
-      <button class="icon-btn" type="button" aria-label="适合视口" title="适合视口" @click="fit">
+      </UiButton>
+      <UiButton class="icon-btn" type="button" aria-label="适合视口" title="适合视口" @click="fit">
         <Focus />
-      </button>
-      <button
+      </UiButton>
+      <UiButton
         class="icon-btn"
         type="button"
         aria-label="聚焦选中节点"
@@ -444,7 +445,7 @@ onBeforeUnmount(() => {
         @click="focus(selected)"
       >
         <LocateFixed />
-      </button>
+      </UiButton>
     </div>
   </div>
 </template>
@@ -458,8 +459,9 @@ onBeforeUnmount(() => {
     color-mix(in srgb, var(--soft) 23%, transparent) 0.8px,
     transparent 0.8px
   );
-  background-size: 19px 19px;
-  border-radius: 16px;
+  background-size: 18px 18px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
   overflow: hidden;
 }
 .map-svg {
@@ -489,10 +491,10 @@ onBeforeUnmount(() => {
   stroke: color-mix(in srgb, var(--plot-blue) 68%, transparent);
 }
 .edges .appearance {
-  stroke: color-mix(in srgb, #198660 46%, transparent);
+  stroke: color-mix(in srgb, var(--plot-teal) 46%, transparent);
 }
 .edges .shared {
-  stroke: #198660;
+  stroke: var(--plot-teal);
   stroke-dasharray: 6 4;
 }
 .edges line.on {
@@ -513,7 +515,7 @@ onBeforeUnmount(() => {
 .node.fade {
   opacity: 0.36;
 }
-.node:focus-visible {
+.map-svg .node:focus {
   outline: none;
   opacity: 1;
 }
@@ -544,8 +546,8 @@ onBeforeUnmount(() => {
   left: 12px;
   background: var(--glass);
   padding: 5px;
-  border-radius: 13px;
-  box-shadow: var(--shadow);
+  border-radius: 999px;
+  box-shadow: var(--ui-pop);
   color: var(--muted);
   font-size: 12px;
   border: 1px solid var(--line);
@@ -557,6 +559,7 @@ onBeforeUnmount(() => {
 }
 .map-controls .icon-btn {
   border: none;
+  border-radius: 50%;
   width: 33px;
   min-height: 33px;
   background: transparent;
