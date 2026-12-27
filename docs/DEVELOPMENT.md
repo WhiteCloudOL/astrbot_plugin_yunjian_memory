@@ -72,7 +72,7 @@ uv run --no-sync python tests/integration/host_runner.py --browser
 
 ```sh
 uv run --no-sync python scripts/package.py --source
-uv run --no-sync python tests/integration/host_runner.py --browser --archive dist/astrbot_plugin_yunjian_memory-1.8.6.zip
+uv run --no-sync python tests/integration/host_runner.py --browser --archive dist/astrbot_plugin_yunjian_memory-1.8.7.zip
 ```
 
 - 默认输出运行 ZIP 和 `dist/SHA256SUMS.txt`，`--source` 额外生成完整源码包。验收时将上例中的版本号换为实际版本。
