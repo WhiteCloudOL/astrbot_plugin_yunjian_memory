@@ -265,7 +265,9 @@ class RecallEngine:
             speaker=speaker,
             other_sessions=other_sessions,
             group_id=target,
-            user_question=user_question,
+            # Tool-generated keywords can omit the person in the question.
+            # A verified member already supplies a stricter source filter.
+            user_question="" if participant else user_question or question,
             excluded=excluded,
             summaries_only=summaries_only,
             omit_echo=omit_echo,
@@ -306,6 +308,8 @@ class RecallEngine:
             "stages": {"意图识别": round((time.perf_counter() - began) * 1000, 3)},
         }
         interactive = deadline is not None
+        if interactive and (q.third_party or q.named_subject or q.intent == "无需回忆"):
+            result["skip_fallback"] = True
         if source is None:
             result["miss_reason"] = "group_unresolved"
         elif q.group_only:

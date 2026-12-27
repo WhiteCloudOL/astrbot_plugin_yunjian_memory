@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from yun.access import Access, Identity  # noqa: E402
 from yun.config import DEFAULTS  # noqa: E402
 from yun.db import Database  # noqa: E402
+from yun.prompts import context_header  # noqa: E402
 from yun.recall import (  # noqa: E402
     RecallEngine,
     check_indexes,
@@ -39,7 +40,7 @@ from yun.recall import (  # noqa: E402
 from yun.recall.cache import Cache  # noqa: E402
 from yun.recall.query import analyze  # noqa: E402
 from yun.recall.retrieve import Hit, Paths, _text_path, hydrate  # noqa: E402
-from yun.recall.selection import _FOOTER, _HEADER, Candidate, _line  # noqa: E402
+from yun.recall.selection import _FOOTER, Candidate, _line  # noqa: E402
 from yun.recall.text import terms  # noqa: E402
 from yun.recall.vectors import VectorIndex  # noqa: E402
 from yun.records import remember, source  # noqa: E402
@@ -341,7 +342,8 @@ class Runner:
             ]
         order = []
         lines = []
-        room = q.budget - count_tokens(_HEADER + _FOOTER)
+        header = context_header(CONFIG, compact=q.intent == "简短交流")
+        room = q.budget - count_tokens(header + _FOOTER)
         for doc in ids[:K]:
             item = Candidate(rows[doc], 0.0, frozenset(), (), (), None, False)
             line = _line(item, q, room)
@@ -349,7 +351,7 @@ class Runner:
                 order.append(doc)
                 lines.append(line)
                 room -= count_tokens(line)
-        return order, _HEADER + "".join(lines) + _FOOTER if lines else "", cache, False
+        return order, header + "".join(lines) + _FOOTER if lines else "", cache, False
 
 
 def latency(ms: list[float]) -> dict[str, float]:
@@ -562,8 +564,14 @@ async def run_size(size: int) -> dict[str, Any]:
             start = time.perf_counter()
             task["text_rebuilt"] = await rebuild_text(db)
             task["text_rebuild_seconds"] = round(time.perf_counter() - start, 3)
-            if task["text_rebuilt"] != 2 * size:
-                raise AssertionError(task["text_rebuilt"])
+            # Rebuild returns memory rows, including those whose terms were already current.
+            indexed = await db.read(
+                lambda c: c.execute(
+                    "SELECT count(*) FROM recall_memory_fts"
+                ).fetchone()[0]
+            )
+            if task["text_rebuilt"] != size or indexed != size:
+                raise AssertionError((task["text_rebuilt"], indexed, size))
             task["vector_rebuild"] = await index(engine, mock, rebuild=True)
             task["full_rebuild_seconds"] = round(time.perf_counter() - start, 3)
             task["before_cleanup"] = await footprint(db)

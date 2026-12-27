@@ -9,7 +9,7 @@ import secrets
 import sqlite3
 import time
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
@@ -17,10 +17,10 @@ from urllib.parse import unquote
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .access import Access
+from .access import Access, digest
 from .personas import catalog, reserved_default
 from .prompts import MEMORY_REFERENCE
-from .recall.query import analyze
+from .recall.query import _CALENDAR, analyze, date_followup
 from .recall.text import count_tokens, terms
 from .records import require_room
 from .write.dates import calendar_zone
@@ -472,6 +472,9 @@ def context(
     budget: int,
     start: float | None = None,
     end: float | None = None,
+    *,
+    recent: Sequence[str] = (),
+    excluded: frozenset[str] = frozenset(),
 ) -> str:
     """Retrieve role facts in their own context section using bounded local matching."""
     if budget < 24 or not permitted_in_chat(memory, access):
@@ -483,6 +486,15 @@ def context(
     if not binding or not binding[0]:
         return ""
     now = time.time()
+    # A date-only follow-up inherits the question, never a time window in
+    # the host's zone. Resolve the new period in each activity's local zone.
+    if recent and (follow := date_followup(query, recent)):
+        prior, period = follow
+        query = (
+            _CALENDAR.sub(period, prior, count=1)
+            if _CALENDAR.search(prior)
+            else period + prior
+        )
     # A question about yesterday's setback and today's result spans both days.
     timeline = re.sub(
         r"昨天(?!\s*[至到~—])(?=.{1,48}(?:今天|后来|现在))",
@@ -596,7 +608,7 @@ def context(
         "today",
         "yesterday",
     }
-    recent = bool(
+    browse = bool(
         re.fullmatch(
             r"(?:请问|说说|聊聊|我想知道|告诉我|看看|想看看|能说说)?"
             r"(?:今天|昨天|前天|最近|刚才|这几天|这两天|上次)?(?:你|您)(?:自己)?"
@@ -614,7 +626,7 @@ def context(
             re.I,
         )
     )
-    if not recent and not features:
+    if not browse and not features:
         return ""
     # Apply role-local calendar days before ranking. Explicit Unix bounds
     # above still apply, even when the host and role have different dates.
@@ -639,7 +651,7 @@ def context(
             intervals.append("(timezone=? AND occurred_at>=? AND occurred_at<?)")
             args.extend((name, since, local.end if local.end is not None else now + 1))
         sql += " AND (" + " OR ".join(intervals) + ")"
-    if recent:
+    if browse:
         sql = f"SELECT r.* FROM role_life r WHERE {sql} ORDER BY occurred_at DESC,receipt LIMIT 128"
     else:
         # One common bigram such as "杯子" is insufficient for a detailed
@@ -654,7 +666,8 @@ def context(
     header = (
         "【角色自身生活事实（subject=assistant，owner_kind=role，source_kind=partner_role_life）】\n"
         f"{MEMORY_REFERENCE}\n"
-        "区分准备、受阻和完成，勿据此推断谁提过建议、是否采纳、习惯或心情。"
+        "用自己的口吻说已知细节，区分准备、受阻和完成。别补写外观、去向或后续，"
+        "勿据此推断谁提过建议、是否采纳、习惯或心情。"
     )
     lines = []
     days = set()
@@ -679,6 +692,8 @@ def context(
             continue
         content = " ".join((row["title"], row["summary"], row["location"]))
         line = f"- {when.isoformat(timespec='minutes')} {row['kind']}：{content}"
+        if excluded and digest(line[2:]) in excluded:
+            continue
         # Truncating a fact can keep the intention and lose a negated outcome.
         if count_tokens("\n".join([header, *lines, line])) > budget:
             continue

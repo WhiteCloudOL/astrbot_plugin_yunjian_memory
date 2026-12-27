@@ -1,9 +1,38 @@
-"""Read-only verification of host WebChat display records, without chat bodies."""
+"""Source addresses for WebChat display records and OneBot withdrawals."""
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
 from .access import digest
+
+_QQ_ACCOUNT = re.compile(r"[1-9][0-9]{0,19}")
+
+
+def onebot_address(adapter: str, bot: str, group: str, user: str, message: str) -> str:
+    """Identify a physical OneBot message independently of a conversation switch.
+
+    Args:
+        adapter: Platform instance from the authenticated host event.
+        bot: Numeric login, optionally followed by the stored profile suffix.
+        group: Verified group number or the empty string for a friend.
+        user: Original author, never the moderator performing the recall.
+        message: Signed OneBot ID, or the parent ID for an assistant reply.
+
+    Returns:
+        An opaque index key, or an empty string for an ambiguous address.
+    """
+    login = bot.partition("@")[0]
+    if (
+        not adapter
+        or login == user
+        or not _QQ_ACCOUNT.fullmatch(login)
+        or not _QQ_ACCOUNT.fullmatch(user)
+        or (group and not _QQ_ACCOUNT.fullmatch(group))
+        or not re.fullmatch(r"-?[1-9][0-9]{0,19}", message)
+    ):
+        return ""
+    return digest("aiocqhttp", adapter, login, group, user, message)
 
 
 @dataclass(frozen=True, slots=True)

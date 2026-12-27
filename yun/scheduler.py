@@ -184,6 +184,8 @@ class Scheduler:
             )
 
             async def authorized() -> bool:
+                if who.platform_id == "aiocqhttp" and self.ledger:
+                    await self.ledger.flush()
                 if (
                     job["linked"]
                     and self.ledger
@@ -278,6 +280,8 @@ class Scheduler:
                     stats.model_status,
                 )
                 raise
+            if self.ledger and who.platform_id == "aiocqhttp":
+                await self.ledger.flush()
             if (
                 job["linked"]
                 and self.ledger

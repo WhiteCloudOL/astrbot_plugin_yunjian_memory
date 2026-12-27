@@ -770,15 +770,26 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         stage = RespondStage()
         await stage.initialize(ctx)
 
-        async def send_answer(turn, *, error=False, ordinary=False):
-            result = MessageEventResult().message("明天我陪你练最后十六小节")
+        async def send_answer(
+            turn,
+            *,
+            error=False,
+            ordinary=False,
+            text="明天我陪你练最后十六小节",
+            receipt=None,
+        ):
+            result = MessageEventResult().message(text)
             if not ordinary:
                 result.set_result_content_type(ResultContentType.LLM_RESULT)
             turn.set_result(result)
             turn.set_extra("fixture.failure", error)
             async for _ in decorate.process(turn):
                 pass
+            if receipt is not None:
+                assert turn.get_extra("yunjian.delivery.v1") is True
+                turn.set_extra("yunqi.delivery.v1", (id(turn.get_result()), receipt))
             await stage.process(turn)
+            assert turn.get_extra("yunqi.delivery.v1") is None
 
         delivered = incoming("小蓝帮我调好了琴弦")
         await chat(delivered)
@@ -834,6 +845,51 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         await send_answer(disabled)
         assert len(await read("SELECT id FROM evidence WHERE role='assistant'")) == 1
         await set_policy(capture_replies=True)
+        # A plugin-owned generation cannot consume the user's request on the
+        # same event. Tool narration and localized errors can both look like
+        # LLM_RESULT to RespondStage, even without a delivery partner.
+        plugin_event = incoming("你打算陪我练什么曲子")
+        uid = plugin_event.unified_msg_origin
+        subrequest = ProviderRequest(
+            prompt="其他插件的生成任务",
+            conversation=await conversations.get_conversation(
+                uid, await conversations.get_curr_conversation_id(uid)
+            ),
+        )
+        subrequest._plugin_id = peer_name
+        await instance.before_chat(plugin_event, subrequest)
+        assert not subrequest.extra_user_content_parts
+        assert not plugin_event.get_extra("yunjian.turn.v1")
+        final = "好呀，明天我陪你练春曲。"
+        split = "好呀，\n\n明天我陪你练春曲。"
+        for mode in ("narration", "failed", "buffer", "partial", "complete"):
+            attempt = plugin_event if mode == "buffer" else incoming("下次练什么曲子")
+            await chat(attempt)
+            attempt.set_extra("_agent_chat_model", "fixture")
+            if mode != "narration":
+                await instance.finish_chat(
+                    attempt,
+                    SimpleNamespace(
+                        run_end_reason="error" if mode == "failed" else "completed"
+                    ),
+                    SimpleNamespace(role="assistant", completion_text=final),
+                )
+            if mode in {"complete", "partial"}:
+                await send_answer(
+                    attempt, text="好呀，", receipt=split if mode == "complete" else ""
+                )
+            else:
+                await send_answer(
+                    attempt,
+                    text="我先查一下练习安排。" + final if mode == "buffer" else final,
+                )
+            answers = await read(
+                "SELECT text FROM pending_window WHERE role='assistant' AND reply_to=?",
+                attempt.message_obj.message_id,
+            )
+            expected = {"buffer": final, "complete": split}.get(mode)
+            assert answers == ([{"text": expected}] if expected else []), mode
+        print("Plugin requests, preambles, errors, buffered and segmented answers: OK")
         # Exercise the real adapter's Plain conversion without opening a socket.
         sent_at = int(time.time()) - 180
         cq = AiocqhttpAdapter.__new__(AiocqhttpAdapter)
@@ -879,6 +935,63 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
                 evt.unified_msg_origin
             ).get("timezone", "")
         print("OneBot clock binding with mismatched-envelope fallback: OK")
+        # Real OneBot notices have a new synthetic envelope ID and no text.
+        # Group moderators are not the original authors. A friend withdrawal
+        # can arrive before either plugin hook admits the delayed message.
+        notice = {
+            "post_type": "notice",
+            "notice_type": "group_recall",
+            "message_id": -48,
+            "time": int(time.time()),
+            "operator_id": 11111,
+            "user_id": 12345,
+            "self_id": 45678,
+            "group_id": 65432,
+        }
+
+        async def convert(data):
+            obj = await cq.convert_message(Event(data))
+            assert obj
+            return ObservedEvent(
+                obj.message_str,
+                obj,
+                PlatformMetadata("aiocqhttp", "test", "demo"),
+                obj.session_id,
+            )
+
+        mismatched = await convert(dict(notice))
+        mismatched.message_obj.sender.user_id = "12346"
+        await dispatch(mismatched)
+        wrong_group = await convert(dict(notice))
+        wrong_group.session_id = "65433"
+        await dispatch(wrong_group)
+        await mem.ledger.flush()
+        assert await read("SELECT id FROM evidence WHERE message_id='-48'")
+        recall = await convert(dict(notice))
+        assert recall.message_obj.message_id != "-48"
+        recall.session_id = "12345_65432"
+        await dispatch(recall)
+        await mem.ledger.flush()
+        assert not await read("SELECT id FROM evidence WHERE message_id='-48'")
+        assert await read("SELECT id FROM evidence WHERE message_id='different'")
+        direct = dict(outer, message_type="private", sub_type="friend", message_id=49)
+        direct.pop("group_id")
+        original = await convert(direct)
+        await conversations.new_conversation(
+            original.unified_msg_origin, original.get_platform_id()
+        )
+        friend_notice = dict(notice, notice_type="friend_recall", message_id=49)
+        friend_notice.pop("group_id")
+        friend_notice.pop("operator_id")
+        await dispatch(await convert(friend_notice))
+        await dispatch(original)
+        await chat(original)
+        await mem.ledger.flush()
+        assert not await read("SELECT id FROM evidence WHERE message_id='49'")
+        assert original.get_extra("yunjian.skip_fallback.v1") is True
+        assert original.get_extra("yunjian.turn.v1") is None
+        assert len(await read("SELECT key FROM erasures WHERE kind='onebot'")) == 2
+        print("OneBot group, mismatched and out-of-order friend withdrawals: OK")
         question = incoming("能帮我看看相册打不开的原因吗", group="A", user="visitor")
         reply = incoming("看了日志，建议先检查网关", group="A", user="helper")
         reply.message_obj.message.insert(
@@ -941,6 +1054,14 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert not await instance.search_memory(
             impression, "合作闯关", current_speaker=True
         )
+        followup = incoming("你对他的印象呢？", user="22222", **room)
+        assert any(
+            "喜欢合作闯关" in p.text
+            for p in (await chat(followup)).extra_user_content_parts
+        )
+        unrelated = incoming("那他的生日是几号？", user="22222", **room)
+        assert not (await chat(unrelated)).extra_user_content_parts
+        assert unrelated.get_extra("yunjian.skip_fallback.v1") is True
         redirected = incoming("查一下他的记忆", user="22222", **room)
         redirected.message_obj.message.insert(
             0, Reply(id="66", sender_id="44444", chain=[Plain("大家好")])
@@ -952,7 +1073,7 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         self_question = incoming("你还记得我吗", user="22222", **room)
         self_question.message_obj.message.insert(0, At(qq="11111"))
         assert not (await chat(self_question)).extra_user_content_parts
-        for body in ("别查记忆了", "群主是谁"):
+        for body in ("别查记忆了", "请 不要再 访问云笺", "群主是谁"):
             repeat = incoming("你对这位的印象如何", user="22222", **room)
             repeat.message_obj.message.append(At(qq="11111"))
             assert (await chat(repeat)).extra_user_content_parts
@@ -960,6 +1081,12 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
             assert not (await chat(decline)).extra_user_content_parts
             assert decline.get_extra("yunjian.skip_fallback.v1") is True
             assert not await instance.search_memory(decline, "合作闯关")
+        unresolved = incoming("你对他还有印象吗？", user="22222", **room)
+        assert not (await chat(unresolved)).extra_user_content_parts
+        assert not await instance.search_memory(unresolved, "合作闯关")
+        named = incoming("你还记得小林喜欢喝什么吗？", user="22222", **room)
+        assert not (await chat(named)).extra_user_content_parts
+        assert named.get_extra("yunjian.skip_fallback.v1") is True
         ambiguous = incoming("分别说说他们的印象", user="22222", **room)
         ambiguous.message_obj.message.extend([At(qq="11111"), At(qq="44444")])
         assert not (await chat(ambiguous)).extra_user_content_parts

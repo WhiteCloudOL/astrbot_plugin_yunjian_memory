@@ -73,6 +73,10 @@ def prune_retained_data(conn: sqlite3.Connection, now: float, config: Config) ->
         "DELETE FROM turn_links WHERE NOT EXISTS(SELECT 1 FROM evidence e WHERE e.uid=turn_links.uid) "
         "AND NOT EXISTS(SELECT 1 FROM memory_sources s WHERE s.uid=turn_links.uid)"
     )
+    conn.execute(
+        "DELETE FROM onebot_links WHERE NOT EXISTS(SELECT 1 FROM evidence e WHERE e.uid=onebot_links.uid) "
+        "AND NOT EXISTS(SELECT 1 FROM memory_sources s WHERE s.uid=onebot_links.uid)"
+    )
     stats_cutoff = now - config["usage_days"] * _DAY
     if (
         conn.execute(

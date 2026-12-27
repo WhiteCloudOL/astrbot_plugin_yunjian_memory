@@ -623,11 +623,21 @@ async def test_named_subjects_cannot_be_answered_by_the_wrong_person_or_object(d
     for question in (
         "我喜欢喝红茶吗？",
         "小林的生日是哪天？",
+        "你平时最喜欢喝什么？",
+        "你的生日是哪天？",
         "我有没有参加过北山越野赛？",
         "我的灯塔项目什么时候发布？",
         "嗯嗯，收到啦",
     ):
         assert not (await engine.search(OWN, question, mode="deep", now=NOW))["text"]
+    for question in ("你最近有些什么小习惯？", "你喜欢什么颜色？"):
+        result = await engine.search(OWN, question, mode="deep", now=NOW)
+        assert result["intent"] == "无需回忆" and not result["selected"]
+    for question in ("你还记得小林喜欢喝什么吗？", "你喜欢喝什么？"):
+        summary = await engine.search(
+            OWN, "喜欢喝什么", question=question, explicit=True, now=NOW
+        )
+        assert not summary["selected"]
     affirmative = await engine.search(OWN, "我最喜欢喝什么？", mode="deep", now=NOW)
     assert "椰汁" in affirmative["text"]
     assert not review.prompts

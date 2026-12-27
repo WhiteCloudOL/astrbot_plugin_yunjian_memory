@@ -131,6 +131,15 @@ _BOT_IDENTITY = re.compile(
     r"你?(?:自己|现在|目前|如今|新的){0,2}(?:叫(?:什么|啥)(?:名字)?|"
     r"(?:的)?(?:名字|姓名|昵称)(?:是(?:什么|啥))?|是谁)(?:来着|吗|呢|呀|啊)?"
 )
+_BOT_PROFILE = re.compile(
+    r"(?:那|那么|请问|告诉我|我想知道|我想问问)?(?:你|您)"
+    r"(?:本人|自己|的|平时|平常|通常|最近|这两天|现在|比较|更|最){0,4}"
+    r"(?:(?:喜欢|偏好|爱喝|爱吃|爱好|口味|职业|生日|家乡|住在|常用|习惯|兴趣)"
+    r"[^我咱]{0,22}(?:什么|几[月号]|哪[种天里个款儿些]|啥|吗|呢)"
+    r"(?:几号|颜色|口味|饮料|茶|音乐|电影|食物|运动|动物|书|游戏|工作|季节|风格)?"
+    r"|(?:有|养成|添|多|改变)(?:了|些|什么|哪些|啥|一个|新的?|小){1,5}(?:习惯|爱好|兴趣|偏好))"
+    r"(?:呀|啊|呢|吗|来着)?"
+)
 _RELATION = re.compile(
     r"关系|家人|亲戚|搭档|伙伴|同事|同学|(?<!小)朋友|兄弟|姐妹|爸|妈|老婆|老公|"
     r"女友|男友|对象|队友|导师|是谁(?!帮|替|给|负责|带|做|在|提|把)|认识|friend|partner|family"
@@ -615,11 +624,14 @@ def analyze(
     """
     original = clean(text)[:768]
     compact = re.sub(r"[\W_]+", "", normalize(original))
+    literal = normalize(clean(user_question)[:768]) if user_question else ""
     skip = (
         not compact
         or compact in _SMALL
         or casual(compact)
         or bool(_BOT_IDENTITY.fullmatch(compact))
+        or bool(_BOT_PROFILE.fullmatch(compact))
+        or bool(literal and _BOT_PROFILE.fullmatch(re.sub(r"[\W_]+", "", literal)))
         or bool(_ACK.fullmatch(compact))
         or bool(re.fullmatch(r"[好嗯啊哦哎哈嘿呵哇嚯诶啦噢呃唔呀哒]+|[6]+", compact))
     )
@@ -738,7 +750,7 @@ def analyze(
         or re.search(r"[?？][^?？]*\w[^?？]*[?？]", original)
     )
     personal = explicit or history or bool(_PERSONAL.search(value))
-    third_party = bool(_THIRD.search(value))
+    third_party = bool(_THIRD.search(value) or (literal and _THIRD.search(literal)))
     named_subject = ""
     # A request such as "tell me about Lin" does not make the caller its subject.
     first_person = any(
@@ -753,7 +765,10 @@ def analyze(
     if (
         not browse
         and not own_reply
-        and (named := _NAMED_SUBJECT.search(_QUESTION_LEAD.sub("", untimed)))
+        and (
+            named := _NAMED_SUBJECT.search(_QUESTION_LEAD.sub("", literal))
+            or _NAMED_SUBJECT.search(_QUESTION_LEAD.sub("", untimed))
+        )
     ):
         candidate = named[1]
         if (

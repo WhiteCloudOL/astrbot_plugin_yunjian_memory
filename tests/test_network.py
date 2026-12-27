@@ -290,6 +290,72 @@ async def test_edit_preserves_source_membership_but_not_withdrawn_versions(db, l
     await db.write(edit)
 
 
+async def test_manual_event_at_unix_epoch_remains_searchable_by_date(db):
+    def verify(c):
+        item = forms.Save(
+            identity=forms.Origin(
+                **{k: getattr(FIRST, k) for k in forms.Origin.model_fields}
+            ),
+            text="第一次整理旧照片",
+            event_at=0,
+        )
+        row = library.save(c, ADMIN, item, DEFAULTS)["memory"]
+        assert row["event_at"] == 0
+        result = library.listing(
+            c, ADMIN, forms.Filters(start=0, end=1), DEFAULTS, fts=False
+        )
+        assert [entry["id"] for entry in result["items"]] == [row["id"]]
+
+    await db.write(verify)
+
+
+async def test_edit_after_merge_keeps_all_entities_unless_explicitly_replaced(db):
+    def verify(c):
+        identity = forms.Origin(
+            **{k: getattr(FIRST, k) for k in forms.Origin.model_fields}
+        )
+        ids = []
+        for project in ("相机", "画册"):
+            item = forms.Save(
+                identity=identity,
+                kind="episode",
+                text=f"讨论{project}项目的安排",
+                entities=[
+                    forms.Entity(
+                        kind="topic", name=f"{project}步骤{i}", relation="包含"
+                    )
+                    for i in range(13)
+                ],
+            )
+            ids.append(library.save(c, ADMIN, item, DEFAULTS)["memory"]["id"])
+        batch = forms.Batch(
+            action="merge", ids=ids, text="整理了两个项目的安排", confirm=True
+        )
+        library.batch(c, ADMIN, batch, DEFAULTS)
+        mid = c.execute("SELECT id FROM memories WHERE state='active'").fetchone()[0]
+        merged = library.detail(c, ADMIN, mid, DEFAULTS)
+        assert len(merged["entities"]) >= 26
+        update = forms.Save(
+            id=mid,
+            revision=merged["memory"]["revision"],
+            identity=identity,
+            kind="episode",
+            text="两个项目都已安排妥当",
+        )
+        edited = library.save(c, ADMIN, update, DEFAULTS)["memory"]
+        assert (
+            library.detail(c, ADMIN, edited["id"], DEFAULTS)["entities"]
+            == merged["entities"]
+        )
+        clear = update.model_copy(
+            update={"id": edited["id"], "revision": edited["revision"], "entities": []}
+        )
+        cleared = library.save(c, ADMIN, clear, DEFAULTS)["memory"]
+        assert library.detail(c, ADMIN, cleared["id"], DEFAULTS)["entities"] == []
+
+    await db.write(verify)
+
+
 async def test_reply_recipient_is_not_a_speaker_in_the_selected_event(db):
     def verify(c):
         cfg = {**DEFAULTS, "capture_replies": True}

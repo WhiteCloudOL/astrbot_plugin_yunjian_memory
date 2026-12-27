@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from yun import role_life
-from yun.access import Access, Identity
+from yun.access import Access, Identity, digest
 from yun.backup import Backups
 from yun.config import DEFAULTS
 from yun.db import Database
@@ -124,10 +124,12 @@ async def timeline(db, monkeypatch):
         )
         await db.write(lambda c: role_life.write(c, mem, CALLER, role, fact, owner))
 
-    async def recall(query, *, who=WHO, budget=1800, start=None):
+    async def recall(query, *, who=WHO, budget=1800, start=None, **options):
         access = Access(who, mem.config, zone="UTC")
         return await db.read(
-            lambda c: role_life.context(c, mem, access, query, budget, start=start)
+            lambda c: role_life.context(
+                c, mem, access, query, budget, start=start, **options
+            )
         )
 
     return record, recall, now
@@ -173,6 +175,11 @@ async def test_role_habit_queries_sample_only_distinct_recent_local_activity_day
     assert "顺手" in today and "昨天" not in today
     yesterday = await recall("你昨天泡乌龙茶了吗？")
     assert "昨天" in yesterday and "顺手" not in yesterday
+    assert await recall("那昨天呢？", recent=["你今天泡乌龙茶了吗？"]) == yesterday
+    assert not await recall("那昨天呢？", recent=["我今天泡乌龙茶了吗？"])
+    seen = frozenset(digest(line) for line in today.split("\n- ")[1:])
+    continued = await recall("你泡乌龙茶了吗？", excluded=seen)
+    assert "昨天" in continued and "顺手" not in continued
     assert not await recall("你这两周经常做什么？")
     assert not await recall("你最近的作息怎么样？")
 

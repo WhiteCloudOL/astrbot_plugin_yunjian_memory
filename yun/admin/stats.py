@@ -224,12 +224,15 @@ def overview(
         if r["day"] in days:
             days[r["day"]]["new"] = r["n"]
     for r in conn.execute(
-        "SELECT date(at,'unixepoch','localtime') day,count(*) recalls,sum(hits) hits,sum(injected) tokens "
+        "SELECT date(at,'unixepoch','localtime') day,count(*) recalls,sum(hits) hits,"
+        "sum(injected) tokens,avg(elapsed_ms) latency_ms "
         "FROM usage WHERE task='recall' AND at>=? GROUP BY day",
         (start.timestamp(),),
     ):
         if r["day"] in days:
-            days[r["day"]].update({k: r[k] for k in ("recalls", "hits", "tokens")})
+            days[r["day"]].update(
+                {k: r[k] for k in ("recalls", "hits", "tokens", "latency_ms")}
+            )
     hist = dict(
         conn.execute(
             f"SELECT state,count(*) FROM memories m WHERE {clause} GROUP BY state",
@@ -290,6 +293,7 @@ def overview(
         # The authenticated overview may label the open windows in the
         # same read snapshot. Do not send identifiers to diagnostics.
         "default_scope": config["default_scope"],
+        "commands_enabled": config["commands_enabled"],
         "max_tokens": config["max_tokens"],
         "retrieval_mode": config["mode"],
         "rerank_enabled": bool(config["rerank"] and config["rerank_provider"]),

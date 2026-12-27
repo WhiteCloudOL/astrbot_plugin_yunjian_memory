@@ -11,7 +11,7 @@ from urllib.parse import unquote
 
 from . import topics
 from .access import Access, Identity, digest, participant_sql, visibility
-from .origin import HostTurn
+from .origin import HostTurn, onebot_address
 from .recall.schema import index_memory
 from .write import (
     KINDS,
@@ -100,6 +100,22 @@ def source(
     uid = digest(
         thread, link.key if link else message_id, "user" if role == "manual" else role
     )
+    address = ""
+    if who.platform_id == "aiocqhttp":
+        address = onebot_address(
+            who.adapter_id,
+            who.bot_id,
+            who.group_id,
+            who.user_id,
+            reply_to if role == "assistant" else message_id,
+        )
+        if (
+            address
+            and conn.execute(
+                "SELECT 1 FROM erasures WHERE kind='onebot' AND key=?", (address,)
+            ).fetchone()
+        ):
+            return None
     if conn.execute(
         "SELECT 1 FROM evidence WHERE uid=? UNION ALL "
         "SELECT 1 FROM erasures WHERE kind='evidence' AND key=? UNION ALL "
@@ -135,6 +151,8 @@ def source(
             "INSERT INTO turn_links VALUES (?,?,?)",
             (uid, link.history_id, link.origin_hash),
         )
+    if address:
+        conn.execute("INSERT OR REPLACE INTO onebot_links VALUES (?,?)", (uid, address))
     if role == "assistant":
         return Message(
             ref,
@@ -811,6 +829,10 @@ def discard_fragments(
     conn.execute(
         "DELETE FROM turn_links WHERE uid IN (SELECT uid FROM evidence WHERE id IN fragments) "
         "AND NOT EXISTS (SELECT 1 FROM memory_sources s WHERE s.uid=turn_links.uid)"
+    )
+    conn.execute(
+        "DELETE FROM onebot_links WHERE uid IN (SELECT uid FROM evidence WHERE id IN fragments) "
+        "AND NOT EXISTS (SELECT 1 FROM memory_sources s WHERE s.uid=onebot_links.uid)"
     )
     removed = conn.execute("DELETE FROM evidence WHERE id IN fragments").rowcount
     conn.execute("DELETE FROM fragments")

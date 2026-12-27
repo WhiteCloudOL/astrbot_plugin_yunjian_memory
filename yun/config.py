@@ -40,6 +40,32 @@ for _key, _group in [
 
 DEFAULTS = {k: v["default"] for k, v in FIELDS.items()}
 
+# AstrBot persists schema defaults alongside custom settings. Only these
+# literal shipped values may follow the new defaults on a native upgrade.
+_PREVIOUS_PROMPTS = {
+    "prompt_extract": (
+        "按时间通读全窗，覆盖不同话题、事件和个人事实。用自己的话写成独立可读的回忆，交代人物、事实和当前进展。同一件事合写，独立事情分开。保留关键时间和否定，区分本人自述与转述。长期偏好记录平时的习惯",
+        "通读全窗，用自己的话写成独立可读的回忆，交代人物、事实和当前进展。一件事合写，独立事实分开。保留关键时间和否定，区分本人自述与转述。长期偏好只写平时的习惯，略过一次性例外",
+    ),
+    "prompt_summary": (
+        "以事件为单位概括人物、话题、行动、互动和结果。多个话题分别整理，同一话题的后续回应合并。求助记谁帮谁处理什么问题，保留关键背景、结论或反馈，略去冗长细节。进展写到最后一次确认，计划写实际打算",
+        "同一件事用一句话串起人物、行动与结果。求助记谁帮谁处理什么问题，略去日志、技术结论与操作步骤。进展写到最后一次确认，计划只写打算做什么",
+    ),
+    "prompt_verify": (
+        "按问题中的人物、时间和进展选记忆。个人资料以本人自述为准，转述只作线索。比较时保留变化，区分计划与完成、建议与采纳",
+    ),
+    "prompt_inject": ("分清人物和时间，转述注明来源，计划按进展引用",),
+    "prompt_search": (
+        "按话题或日期查记忆。问本人在某群说了什么，用 current_speaker=true 和已知的 group_id，query 留空。有具体话题时只填话题。只查其他会话用 other_sessions=true，续查用 exclude_seen=true",
+    ),
+    "prompt_remember": (
+        "仅在对方本轮明确要求记住时，原样保存请求中的正文。保留否定和条件，别把我的话、推测或他人的经历当作对方的资料。已处理的请求不要再写一次",
+    ),
+    "prompt_update": (
+        "仅在对方明确要求把「旧内容」改成「新内容」时，先检索本人的旧记录，核对记忆正文与本轮编号后按明确指定的新内容修订。对象不清先询问，不改写自身回复、转述或共同对话",
+    ),
+}
+
 # Presets are edits to the ordinary fields, never a hidden policy override.
 _TUNING_KEYS = (
     "mode",
@@ -200,7 +226,10 @@ def _validate_field(key: str, value: Any) -> Any:
                 r"[\x00-\x08\x0b-\x1f\x7f\ud800-\udfff]", value
             ):
                 raise ValueError(error)
-            value = value.strip() or spec["default"]
+            # Trimming a customized value to the exact legacy literal would
+            # make the next startup silently replace it.
+            if value.strip() not in _PREVIOUS_PROMPTS.get(key, ()):
+                value = value.strip() or spec["default"]
         case "string":
             if (
                 not isinstance(value, str)
@@ -278,6 +307,9 @@ def repair_native(values: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]
     access_unresolved = False
     integration_unresolved = False
     for key, value in flat.items():
+        if isinstance(value, str) and value in _PREVIOUS_PROMPTS.get(key, ()):
+            repaired.add(key)
+            continue
         try:
             normalized = _validate_field(key, value)
             if normalized != value:

@@ -1,4 +1,4 @@
-"""Independent policy, bounded leases and WebChat source withdrawal."""
+"""Independent policy, bounded leases and platform source withdrawal."""
 
 import json
 import time
@@ -13,11 +13,12 @@ from yun.access import Access, Identity
 from yun.admin.stats import jobs
 from yun.backup import Backups
 from yun.config import DEFAULTS, PRESETS, nested, repair_native, validate
-from yun.ledger import revoke
+from yun.ledger import Ledger, revoke
 from yun.maintenance import prune_retained_data
-from yun.origin import HostTurn
+from yun.origin import HostTurn, onebot_address
 from yun.recall.schema import check_indexes
 from yun.records import remember, source
+from yun.schema import install_windows
 from yun.service import Memory
 from yun.write import Draft, Message, extract, local_extract
 from yun.write.extract import ReviewUnavailable
@@ -119,6 +120,31 @@ def test_native_config_repairs_preserve_valid_fields_and_exact_capture_targets()
     assert repair_native(nested(repaired)) == (repaired, [])
     with pytest.raises(ValueError):
         validate({**repaired, "capture_sessions": ["同名"]})
+
+
+def test_legacy_prompts_upgrade_only_exact_native_defaults_once():
+    old = "分清人物和时间，转述注明来源，计划按进展引用"
+    native = nested(DEFAULTS)
+    native["prompts"]["prompt_inject"] = old
+    native["prompts"]["prompt_summary"] = "仅保留约定和明确反馈"
+    upgraded, changes = repair_native(native)
+    assert changes == ["prompt_inject"]
+    assert upgraded["prompt_inject"] == DEFAULTS["prompt_inject"] != old
+    assert upgraded["prompt_summary"] == native["prompts"]["prompt_summary"]
+    assert repair_native(nested(upgraded)) == (upgraded, [])
+    # Hosts upgrading directly from v1.8.1 still carry the earlier window prompts.
+    earlier = "通读全窗，用自己的话写成独立可读的回忆，交代人物、事实和当前进展。一件事合写，独立事实分开。保留关键时间和否定，区分本人自述与转述。长期偏好只写平时的习惯，略过一次性例外"
+    native["prompts"]["prompt_extract"] = earlier
+    upgraded, changes = repair_native(native)
+    assert set(changes) == {"prompt_extract", "prompt_inject"}
+    assert upgraded["prompt_extract"] == DEFAULTS["prompt_extract"] != earlier
+    native["prompts"]["prompt_extract"] = earlier + " "
+    for custom in (old + "。", " " + old, "仅作参考 " + old):
+        native["prompts"]["prompt_inject"] = custom
+        saved, changes = repair_native(native)
+        assert not changes and saved["prompt_inject"] == custom
+        assert saved["prompt_extract"] == earlier + " "
+        assert repair_native(nested(saved)) == (saved, [])
 
 
 def test_native_repair_does_not_turn_invalid_restrictions_into_unrestricted_access():
@@ -543,6 +569,102 @@ async def test_pending_inflight_withdrawal_cancels_lease_and_requeues_only_other
         assert queue.commit_batch(c, lease, _reviewed(lease["messages"]), config) == 1
 
     await db.write(exercise)
+
+
+async def test_onebot_withdrawal_revokes_only_the_addressed_turn_and_lease(db):
+    who = Identity(
+        "aiocqhttp", "p", "123@host", "role", "301", "401", "c", "p:GroupMessage:401"
+    )
+    peer = replace(who, user_id="302")
+    config = {
+        **DEFAULTS,
+        "batch_messages": 4,
+        "image_captions": True,
+        "capture_replies": True,
+    }
+    ledger = Ledger(None, db, lambda: None)
+
+    def begin(c):
+        assert queue.capture(c, who, "-7", "我喜欢喝绿茶", NOW, config)
+        assert queue.capture(c, who, "-7", "茶杯放在书桌上", NOW, config, role="image")
+        assert queue.capture(
+            c,
+            who,
+            "reply:test",
+            "给你泡一杯绿茶",
+            NOW,
+            config,
+            role="assistant",
+            reply_to="-7",
+        )
+        assert queue.capture(c, peer, "-7", "我喜欢吃苹果", NOW, config, reply_to="-7")
+        return queue.claim(c, extraction=True, now=NOW + 1, config=config)
+
+    lease = await db.write(begin)
+    assert len(lease["messages"]) == 4
+    assert await db.read(lambda c: queue.dispatchable(c, lease, config))
+    address = onebot_address("p", "123", "401", "301", "-7")
+    ledger.withdraw(address)
+    ledger.withdraw(address)
+    await ledger.flush()
+
+    def check(c):
+        assert not queue.dispatchable(c, lease, config)
+        assert queue.commit_batch(c, lease, _reviewed(lease["messages"]), config) == 0
+        assert [
+            tuple(row) for row in c.execute("SELECT user_id,job_id FROM evidence")
+        ] == [("302", None)]
+        for other in [
+            replace(who, adapter_id="other"),
+            replace(who, bot_id="124@host"),
+            replace(who, group_id="402"),
+            replace(who, group_id=""),
+        ]:
+            assert source(c, other, "-7", "我喜欢吃苹果", NOW)
+        assert not source(
+            c, replace(who, conversation_id="new"), "-7", "我喜欢喝绿茶", NOW
+        )
+        assert source(c, who, "7", "我喜欢吃苹果", NOW)
+        assert (
+            c.execute("SELECT count(*) FROM erasures WHERE kind='onebot'").fetchone()[0]
+            == 1
+        )
+        queue.tick(c, config, NOW + config["idle_seconds"] + 1)
+        fresh = queue.claim(
+            c, extraction=True, now=NOW + config["idle_seconds"] + 1, config=config
+        )
+        assert [m.text for m in fresh["messages"]] == ["我喜欢吃苹果"]
+
+    await db.write(check)
+
+
+async def test_onebot_legacy_evidence_recall_after_expiry_and_restore(db):
+    who = Identity(
+        "aiocqhttp", "p", "123@host", "role", "301", "", "c", "p:FriendMessage:301"
+    )
+    config = {**DEFAULTS, "evidence_days": 1}
+
+    def setup(c):
+        item = source(c, who, "8", "我喜欢喝果汁", NOW, processed=True)
+        [draft] = local_extract([item])
+        remember(c, who, draft, config, source_kind="auto")
+        c.execute("DROP TABLE onebot_links")
+
+    await db.write(setup)
+    backups = Backups(db, config)
+    backup = await backups.create()
+    await db.write(install_windows)
+    await db.write(install_windows)
+    await db.write(lambda c: prune_retained_data(c, NOW + 86405, config))
+    assert not await db.read(lambda c: c.execute("SELECT 1 FROM evidence").fetchone())
+    assert await db.read(lambda c: c.execute("SELECT 1 FROM memories").fetchone())
+    ledger = Ledger(None, db, lambda: None)
+    ledger.withdraw(onebot_address("p", "123", "", "301", "8"))
+    await ledger.flush()
+    assert not await db.read(lambda c: c.execute("SELECT 1 FROM memories").fetchone())
+    await backups.restore(backup)
+    assert not await db.read(lambda c: c.execute("SELECT 1 FROM memories").fetchone())
+    assert not any((await check_indexes(db)).values())
 
 
 async def test_committed_withdrawal_preserves_independent_support_after_raw_expiry_and_restore(

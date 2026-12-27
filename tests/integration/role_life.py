@@ -105,6 +105,11 @@ async def check_role_life(instance, caller, peer_name, incoming, set_policy, pos
         "owner_kind=role" in result.get("text", "") and "银色书签" in result["text"]
     ), result
     assert all("银色书签" not in r["text"] for r in result["selected"])
+    assert not (
+        await mem.recall(
+            await mem.access(who), "银色书签", explicit=True, other_sessions=True
+        )
+    ).get("role_context")
     group = await resolve(mem, incoming("你做的书签怎么样", group="A"))
     assert not (
         await mem.recall(await mem.access(group), "银色书签", explicit=True)

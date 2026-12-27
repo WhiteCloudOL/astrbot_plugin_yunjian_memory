@@ -251,6 +251,11 @@ def save(
         if not clean(node.name) or (node.relation and not clean(node.relation)):
             raise ValueError("实体名称或关系包含不支持的内容")
         tags.append((node.name.strip(), node.kind, node.relation.strip()))
+    # An edit with no entity field keeps the current graph, including merged
+    # records that exceed the per-request limit. An explicit empty list clears it.
+    entities = tuple(tags)
+    if old is None and "entities" not in item.model_fields_set:
+        entities = base.entities
     draft = replace(
         base,
         text=item.text,
@@ -262,7 +267,7 @@ def save(
         importance=item.importance,
         pinned=item.pinned,
         confidence=1.0,
-        event_at=item.event_at or now,
+        event_at=item.event_at if item.event_at is not None else now,
         plan_status=(item.plan_status or "unknown")
         if item.kind == "plan"
         else (
@@ -270,7 +275,7 @@ def save(
             if item.kind in {"episode", "summary"} and subject == "interaction"
             else ""
         ),
-        entities=tuple(tags) if "entities" in item.model_fields_set else base.entities,
+        entities=entities,
     )
     mid = remember(
         conn,
@@ -283,6 +288,11 @@ def save(
         counts=counts,
         source_kind="import" if importing else "admin",
     )
+    if old is not None and "entities" not in item.model_fields_set:
+        conn.execute(
+            "INSERT OR IGNORE INTO entities SELECT ?,name,kind,relation FROM entities WHERE memory_id=?",
+            (mid, old["id"]),
+        )
     return {"memory": present(checked(conn, access, mid), config)}
 
 
@@ -374,11 +384,11 @@ def _merge(
             "INSERT OR IGNORE INTO memory_sources SELECT ?,uid FROM memory_sources WHERE memory_id=?",
             (new, record["id"]),
         )
-        conn.execute(
-            "INSERT OR IGNORE INTO entities SELECT ?,name,kind,relation FROM entities WHERE memory_id=?",
-            (new, record["id"]),
-        )
         if record["id"] != first["id"]:
+            conn.execute(
+                "INSERT OR IGNORE INTO entities SELECT ?,name,kind,relation FROM entities WHERE memory_id=?",
+                (new, record["id"]),
+            )
             conn.execute(
                 "UPDATE memories SET family=? WHERE family=?",
                 (first["family"], record["family"]),

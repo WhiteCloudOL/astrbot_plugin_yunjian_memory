@@ -199,6 +199,7 @@ async def _invoke(
             group_id=group_id,
             participant=turn.participant or "",
             question=literal,
+            excluded_role=frozenset(turn.role_seen) if exclude_seen else frozenset(),
             start=since,
             end=before,
             excluded=excluded,
@@ -207,10 +208,9 @@ async def _invoke(
         references = config["tool_update"]
         for row in matched.get("selected", [])[:3]:
             prefix = f"[{row['id']}] " if references else ""
-            fragment = truncate_tokens(row["rendered"], 150)
-            if fragment != row["rendered"]:
-                fragment += "…"
-            line = prefix + fragment
+            # The engine already budgeted whole, attribution-bound lines.
+            # A second prefix cut can strip a negation or a corrected outcome.
+            line = prefix + row["rendered"]
             if count_tokens("\n".join([*lines, line])) <= remaining:
                 lines.append(line)
                 seen.add(row["id"])
@@ -219,6 +219,7 @@ async def _invoke(
         if role := matched.get("role_context"):
             if count_tokens("\n".join([*lines, role])) <= remaining:
                 lines.append(role)
+                turn.role_seen.update(digest(line) for line in role.split("\n- ")[1:])
         result = "\n".join(lines) if len(lines) > 1 else "暂无可靠记忆"
         if matched.get("miss_reason") == "group_unresolved":
             result = "无法唯一确定来源群，请核实群号后用 group_id 查询"
@@ -264,6 +265,7 @@ async def _invoke(
                 at=label.at,
                 link=await web.bind(memory.context) if web else None,
             )
+            turn.remembered = True
             result = "已修订"
 
     if (

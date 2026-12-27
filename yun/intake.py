@@ -22,7 +22,8 @@ from .access import (
 from .access import (
     require_host_access as require_host_access,
 )
-from .origin import WebOrigin
+from .ledger import UnavailableTurn
+from .origin import WebOrigin, onebot_address
 from .personas import WEB_DEFAULT, catalog
 from .service import Memory
 from .write import clean, collectible
@@ -412,10 +413,48 @@ class Intake:
         while not self.pending.empty():
             self.pending.get_nowait()
             self.pending.task_done()
+        try:
+            await self.memory.ledger.flush()
+        except UnavailableTurn:
+            # The writer has already logged the failure. Finish host teardown.
+            pass
 
     def observe(self, event: Any, cfg: Any) -> None:
         """Snapshot a qualifying event without matching a host routing filter."""
         mem = self.memory
+        raw = getattr(event.message_obj, "raw_message", None)
+        if (
+            event.get_platform_name() == "aiocqhttp"
+            and isinstance(raw, Mapping)
+            and raw.get("post_type") == "notice"
+        ):
+            # AstrBot assigns a fresh ID to the empty notice. Only its raw outer
+            # envelope carries the original ID, including valid negative IDs.
+            group = str(event.get_group_id() or "")
+            user = str(event.get_sender_id() or "")
+            bot = str(event.get_self_id() or "")
+            adapter = str(event.get_platform_id() or "")
+            kind = "GroupMessage" if group else "FriendMessage"
+            session = event.get_session_id()
+            if (
+                raw.get("notice_type") == ("group_recall" if group else "friend_recall")
+                and str(raw.get("group_id") or "") == group
+                and str(raw.get("self_id")) == bot
+                and str(raw.get("user_id")) == user
+                and bot.isascii()
+                and bot.isdecimal()
+                and event.get_message_type().value == kind
+                and session in ((group, f"{user}_{group}") if group else (user,))
+                and str(event.unified_msg_origin) == f"{adapter}:{kind}:{session}"
+                and not event.get_messages()
+                and not event.get_message_str()
+            ):
+                address = onebot_address(
+                    adapter, bot, group, user, str(raw.get("message_id"))
+                )
+                if address:
+                    mem.ledger.withdraw(address)
+            return
         # Confirmations require a new, plain private message actually seen
         # during dispatch. Keep a receipt, never retain the event or its text.
         if (

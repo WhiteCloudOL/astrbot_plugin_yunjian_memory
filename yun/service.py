@@ -640,6 +640,7 @@ class Memory:
         end: float | None = None,
         excluded: tuple[int, ...] = (),
         participant: str = "",
+        excluded_role: frozenset[str] = frozenset(),
     ) -> Row:
         """Search once and record only confirmed active recall as reinforcement."""
         if not access.valid:
@@ -657,7 +658,11 @@ class Memory:
             if budget is None
             else min(budget, self.config["max_tokens"])
         )
-        if not speaker and not group_id and role_life.permitted_in_chat(self, access):
+        if (
+            not (speaker or group_id or other_sessions or participant)
+            and allowance >= 72
+            and role_life.permitted_in_chat(self, access)
+        ):
             from .recall.text import count_tokens
 
             role_context = await self.db.read(
@@ -671,6 +676,8 @@ class Memory:
                     allowance // 3,
                     start,
                     end,
+                    recent=recent,
+                    excluded=excluded_role,
                 )
             )
             if self.db.version != role_version or not access.valid:

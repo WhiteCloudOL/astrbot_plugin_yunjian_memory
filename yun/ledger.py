@@ -1,9 +1,13 @@
-"""Reconcile only exact WebChat history links and revoke evidence transactionally."""
+"""Reconcile exact WebChat and OneBot sources and revoke evidence transactionally."""
 
+import asyncio
 import sqlite3
 import time
 from collections.abc import Callable, Iterable
+from itertools import islice
 from typing import Any
+
+from astrbot.api import logger
 
 from .db import Database
 from .origin import HostTurn, history_status
@@ -19,7 +23,7 @@ def revoke(conn: sqlite3.Connection, sources: Iterable[str]) -> int:
 
     Args:
         conn: Writer in an active transaction.
-        sources: Digests of confirmed withdrawn user display rows.
+        sources: Evidence UIDs of confirmed withdrawn messages.
 
     Returns:
         Number of claims removed. Other versions are never reactivated.
@@ -52,6 +56,7 @@ def revoke(conn: sqlite3.Connection, sources: Iterable[str]) -> int:
     )
     conn.execute("DELETE FROM memory_sources WHERE uid IN withdrawn")
     conn.execute("DELETE FROM turn_links WHERE uid IN withdrawn")
+    conn.execute("DELETE FROM onebot_links WHERE uid IN withdrawn")
     conn.execute("DELETE FROM withdrawn")
     return erase_staged(conn)
 
@@ -65,6 +70,88 @@ class Ledger:
         self.context, self.db, self.invalidate = context, db, invalidate
         self.enabled = False
         self.cursor = 0
+        self._pending: dict[str, None] = {}
+        self._writer: asyncio.Task[None] | None = None
+
+    def withdraw(self, address: str) -> None:
+        """Schedule one verified notice independently of the bounded capture queue.
+
+        Args:
+            address: Opaque, adapter-verified OneBot source key.
+        """
+        self._pending[address] = None
+        if not self._writer or self._writer.done():
+            self._writer = asyncio.create_task(self._drain(), name="yun-withdrawals")
+
+    async def _drain(self) -> None:
+        while self._pending:
+            batch = tuple(islice(self._pending, 128))
+
+            def apply(conn: sqlite3.Connection, keys=batch) -> bool:
+                # The notice can win the race against the original message, even
+                # before its persona or selected conversation has been resolved.
+                now = time.time()
+                conn.executemany(
+                    "INSERT OR IGNORE INTO erasures VALUES('onebot',?,?)",
+                    ((key, now) for key in keys),
+                )
+                sources = [
+                    row[0]
+                    for row in conn.execute(
+                        f"SELECT uid FROM onebot_links WHERE address IN ({','.join('?' for _ in keys)})",
+                        keys,
+                    )
+                ]
+                if sources:
+                    revoke(conn, sources)
+                return bool(sources)
+
+            for attempt in range(3):
+                try:
+                    if await self.db.write(apply, changed=False):
+                        self.invalidate()
+                    break
+                except Exception as exc:
+                    if attempt == 2:
+                        logger.error(
+                            "YunJian withdrawal failed (%s)", type(exc).__name__
+                        )
+                        return
+                    await asyncio.sleep(0.1 * (attempt + 1))
+            for key in batch:
+                self._pending.pop(key, None)
+
+    async def flush(self) -> None:
+        """Drain notices before dispatch or shutdown, preserving the writer on timeout."""
+        while self._pending:
+            if not self._writer or self._writer.done():
+                self._writer = asyncio.create_task(
+                    self._drain(), name="yun-withdrawals"
+                )
+            writer = self._writer
+            await asyncio.shield(writer)
+            if self._pending and self._writer is writer:
+                raise UnavailableTurn
+
+    async def withdrawn(self, address: str) -> bool:
+        """Block delayed OneBot requests before they can seed a new context.
+
+        Args:
+            address: Opaque, adapter-verified source key.
+
+        Returns:
+            Whether a matching notice was received or already committed.
+        """
+        if not address:
+            return False
+        if address in self._pending:
+            return True
+        marked = await self.db.read(
+            lambda c: c.execute(
+                "SELECT 1 FROM erasures WHERE kind='onebot' AND key=?", (address,)
+            ).fetchone()
+        )
+        return bool(marked) or address in self._pending
 
     async def load(self) -> None:
         """Initialize the fast path without querying the host at startup."""
@@ -98,6 +185,8 @@ class Ledger:
         Returns:
             True when all projected host rows remain independently active.
         """
+        if self._pending:
+            await self.flush()
         if not self.enabled:
             return True
 

@@ -103,6 +103,11 @@ class YunJianMemory(Star, PluginAPI):
     @filter.on_llm_request(priority=50)
     async def before_chat(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """按需检索，仅为本轮添加临时证据"""
+        # A plugin can issue its own request on the same incoming event.
+        # Do not consume the user's turn or copy memories into that request.
+        if getattr(req, "_plugin_id", None) or event.get_extra("yunjian.request.v1"):
+            return
+        event.set_extra("yunjian.request.v1", True)
         try:
             budget = self.memory.config["chat_recall_ms"] / 1000
             deadline = time.perf_counter() + budget
@@ -114,6 +119,17 @@ class YunJianMemory(Star, PluginAPI):
             self.memory.activity.mark("filtered")
         except Exception as exc:
             self.memory.provider.warn("request", exc)
+        finally:
+            event.set_extra("yunjian.request.v1", None)
+
+    @filter.on_agent_done(priority=-100)
+    async def finish_chat(
+        self, event: AstrMessageEvent, run_context: Any, response: Any
+    ) -> None:
+        """只标记本轮助手的最终文本，等待宿主确认发送"""
+        turn = event.get_extra(chat.TURN)
+        if isinstance(turn, chat.Turn) and turn.reply_owner:
+            turn.mark_answer(run_context, response)
 
     if _NEEDS_DELIVERY_CHECK:
 
@@ -130,10 +146,13 @@ class YunJianMemory(Star, PluginAPI):
                     else None
                 )
 
-    @filter.after_message_sent(priority=100)
+    @filter.after_message_sent(priority=10)
     async def after_sent(self, event: AstrMessageEvent) -> None:
         """仅在宿主确认发送后采集本轮自身回复"""
         try:
+            receipt = event.get_extra("yunqi.delivery.v1")
+            if receipt is not None:
+                event.set_extra("yunqi.delivery.v1", None)
             if _NEEDS_DELIVERY_CHECK:
                 turn = event.get_extra(chat.TURN)
                 if not isinstance(turn, chat.Turn):
@@ -144,7 +163,7 @@ class YunJianMemory(Star, PluginAPI):
                     or getattr(event, "_has_send_oper", None) is not True
                 ):
                     return
-            await chat.sent(self.memory, event)
+            await chat.sent(self.memory, event, receipt=receipt)
         except ValueError:
             self.memory.activity.mark("filtered")
         except Exception as exc:

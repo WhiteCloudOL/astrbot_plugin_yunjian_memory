@@ -36,11 +36,17 @@ AT = int(time.time()) // 86400 * 86400 - 43200
 CFG = {**DEFAULTS, "batch_messages": 4, "mode": "keyword"}
 
 
-async def test_group_questions_and_reports_cannot_replace_personal_preferences():
+@pytest.mark.parametrize("group", ["g", ""])
+async def test_questions_and_reports_cannot_replace_personal_preferences(group):
+    speaker = replace(ASK, group_id=group)
     rows = [
-        Message(1, "他喜欢喝乌龙茶", AT, identity=ASK),
-        Message(2, "你喜欢喝拿铁吗？", AT + 1, identity=HELP),
-        Message(3, "我喜欢喝红茶，你喝什么？", AT + 2, identity=OTHER),
+        Message(1, "他喜欢喝乌龙茶", AT, identity=speaker),
+        Message(2, "你喜欢喝拿铁吗？", AT + 1, identity=HELP if group else speaker),
+        Message(
+            3, "我喜欢喝红茶，你喝什么？", AT + 2, identity=OTHER if group else speaker
+        ),
+        Message(4, "朋友说：我喜欢喝绿茶", AT + 3, identity=speaker),
+        Message(5, "你平时喜欢喝果汁", AT + 4, identity=speaker),
     ]
 
     async def model(_):
@@ -53,8 +59,11 @@ async def test_group_questions_and_reports_cannot_replace_personal_preferences()
                         "kind": "preference",
                         "attribute": "preference.drink",
                         "value": drink,
+                        **({"quote": "我喜欢喝绿茶"} if n == 4 else {}),
                     }
-                    for n, drink in enumerate(("乌龙茶", "拿铁", "红茶"), 1)
+                    for n, drink in enumerate(
+                        ("乌龙茶", "拿铁", "红茶", "绿茶", "果汁"), 1
+                    )
                 ]
             }
         )
@@ -1383,6 +1392,10 @@ async def test_reported_subject_is_a_label_never_an_account_or_preference(db):
     [unmatched] = await extract(job["messages"], CFG, model)
     assert unmatched.subject == "reported" and not unmatched.subject_name
     assert unmatched.evidence_ids == draft.evidence_ids
+    item.update(target="小周", note=f"据@{{{ASK.user_id}}}说，小周不吃辣")
+    [attributed] = await extract(job["messages"], CFG, model)
+    assert attributed.text == "据小林说，小周不吃辣"
+    assert attributed.subject == "reported" and attributed.subject_name == "小周"
 
 
 async def test_event_optional_hint_and_repeated_evidence_do_not_fail_the_window():

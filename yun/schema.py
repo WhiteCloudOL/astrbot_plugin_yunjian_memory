@@ -2,6 +2,8 @@
 
 import sqlite3
 
+from .origin import onebot_address
+
 VERSION = 10
 ORIGIN = """
     platform_id TEXT NOT NULL, adapter_id TEXT NOT NULL, bot_id TEXT NOT NULL,
@@ -153,6 +155,28 @@ CREATE INDEX evidence_persona ON evidence(persona_id, processed);
 
 def install_windows(conn: sqlite3.Connection) -> None:
     """Keep transient speaker hints separate from durable, ID-only dependencies."""
+    # Preserve only opaque dependencies after the raw evidence retention period.
+    # This also runs against old snapshots before the live deletion barrier.
+    if not conn.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type='table' AND name='onebot_links'"
+    ).fetchone():
+        conn.execute(
+            "CREATE TABLE onebot_links(uid TEXT PRIMARY KEY,address TEXT NOT NULL) WITHOUT ROWID"
+        )
+        rows = conn.execute(
+            "SELECT uid,adapter_id,bot_id,group_id,user_id,"
+            "CASE role WHEN 'assistant' THEN reply_to ELSE message_id END "
+            "FROM evidence WHERE platform_id='aiocqhttp'"
+        )
+        conn.executemany(
+            "INSERT INTO onebot_links VALUES(?,?)",
+            (
+                (uid, address)
+                for uid, *parts in rows
+                if (address := onebot_address(*parts))
+            ),
+        )
+        conn.execute("CREATE INDEX onebot_source ON onebot_links(address)")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS job_review("
         "job_id INTEGER NOT NULL REFERENCES job_reports(job_id) ON DELETE CASCADE,"

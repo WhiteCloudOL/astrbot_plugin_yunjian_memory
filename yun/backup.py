@@ -205,7 +205,9 @@ class Backups:
                 turn_keys = [
                     row[0]
                     for row in db.execute(
-                        "SELECT key FROM main.erasures WHERE kind='turn'"
+                        "SELECT key FROM main.erasures WHERE kind='turn' UNION "
+                        "SELECT l.uid FROM main.onebot_links l JOIN main.erasures e "
+                        "ON e.kind='onebot' AND e.key=l.address"
                     )
                 ]
                 if turn_keys:

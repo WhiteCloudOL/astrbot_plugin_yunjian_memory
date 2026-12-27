@@ -12,6 +12,7 @@ from astrbot.api.message_components import At, Forward, Image, Node, Nodes, Plai
 
 from .access import Identity, digest
 from .intake import COMMANDS, Arrival
+from .origin import onebot_address
 from .prompts import TOOL_PROMPTS, guidance
 from .service import Memory
 from .write import clean, collectible
@@ -40,21 +41,29 @@ _IMPRESSION_FOLLOWUP = re.compile(
     r"(?:他|她|对方|那位)?的?记忆|(?:别|不要|不用)用?(?:他|她|对方)?的?头像"
     r"|用(?:你|聊天)?的?印象)(?:吧|吗|呀|呢|啊|了)?"
 )
+_MEMBER_FACT = re.compile(
+    r"(?:那|那么)?(?:你还记得|还记得|你知道|知道|记得)?"
+    r"(?:他|她|对方|这位|那位)?的?"
+    r"(?P<topic>(?:平时|通常|最|比较|一般)?(?:喜欢|爱喝|爱吃|常喝|常吃|偏好|口味|"
+    r"爱好|生日|职业|住在|常用).{0,16}(?:什么|哪[天里个儿种款]|几[月号]|哪些|啥|呢|吗)"
+    r"(?:来着|呀|啊|呢|吗|几号)?)"
+)
+_OTHER_PERSON = re.compile(r"(?<!其)[他她]|这位|那位|对方|这人|群友")
 _GROUP_ROLE = re.compile(r"群主|群管理员")
 _DECLINE = re.compile(
-    r"(?:别|不用|不要|不许|不必|无需|禁止|请勿|停止)(?:再|去|继续|帮我|给我|主动|自动){0,4}"
-    r"(?:查|翻|搜|调|读取|使用|用|参考|提取|检索|回忆).{0,12}(?:记忆|记录|历史|往事|以前|过去)"
+    r"(?:别|不用|不要|不许|不必|无需|禁止|请勿|停止)(?:再|去|继续|帮我|给我|主动|自动|尝试){0,4}"
+    r"(?:查|翻|搜|调|读|访问|使用|用|参考|提取|检索|回忆).{0,12}(?:记忆|记录|历史|往事|以前|过去|云笺)"
 )
 
 
 def _group_target(
-    memory: Memory, who: Identity, arrival: Arrival, messages: list[Any]
+    memory: Memory, who: Identity, arrival: Arrival, messages: list[Any], compact: str
 ) -> str | None:
     """Return a verified member, an ordinary query ('') or a blocked lookup (None)."""
-    compact = re.sub(r"[\W_]+", "", arrival.text)
     focus = memory.person_focus
     impression = bool(_IMPRESSION.search(compact))
     followup = bool(_IMPRESSION_FOLLOWUP.fullmatch(compact))
+    personal = _MEMBER_FACT.fullmatch(compact)
     if (
         _GROUP_REPAIR.fullmatch(compact)
         or (arrival.reply and not compact)
@@ -65,7 +74,7 @@ def _group_target(
     ):
         focus.put(who.thread, "")
         return None
-    if impression or followup:
+    if impression or followup or personal:
         targets = {
             str(part.qq if isinstance(part, At) else part.sender_id)
             for part in messages
@@ -79,10 +88,13 @@ def _group_target(
                 return None
             focus.put(who.thread, target)
             return target
-        if not targets and followup:
-            if previous := focus.get(who.thread):
+        if not targets and (followup or _OTHER_PERSON.search(compact)):
+            if (previous := focus.get(who.thread)) and (
+                followup or "群友" not in compact
+            ):
                 return previous
-            if re.search(r"他|她|对方|那位", compact):
+            if _OTHER_PERSON.search(compact):
+                focus.put(who.thread, "")
                 return None
     focus.put(who.thread, "")
     return ""
@@ -100,8 +112,10 @@ class Turn:
     reply_owner: Identity | None = None
     reply_to: str = ""
     delivery_candidate: int | None = None
+    final_answer: tuple[int, str] | None = None
     used: int = 0
     tool_tokens: int = 0
+    role_seen: set[str] = field(default_factory=set)
     calls: int = 0
     remembered: bool = False
     queries: set[str] = field(default_factory=set)
@@ -109,6 +123,30 @@ class Turn:
     seen: set[int] = field(default_factory=set)
     elapsed: float = 0.0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def mark_answer(self, run_context: Any, response: Any) -> None:
+        """Bind the final reply without keeping response text on the event.
+
+        Args:
+            run_context: Host execution state at the final agent hook.
+            response: Final model output, possibly absent on failure.
+        """
+        self.final_answer = (0, "")
+        if (
+            getattr(run_context, "run_end_reason", "") in ("cancelled", "error")
+            or getattr(response, "role", "") != "assistant"
+            or getattr(response, "tools_call_name", None)
+            or getattr(response, "is_chunk", False)
+        ):
+            return
+        chain = getattr(response, "result_chain", None)
+        body = (
+            "".join(part.text for part in chain.chain if isinstance(part, Plain))
+            if chain
+            else getattr(response, "completion_text", "")
+        )
+        if isinstance(body, str) and 0 < len(body) <= 32768 and body.strip():
+            self.final_answer = (len(body.strip()), digest(body.strip()))
 
 
 async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> None:
@@ -129,6 +167,20 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
                 local.description = guidance(config, TOOL_PROMPTS[name])
                 req.func_tool.add_tool(local)
     arrival = Arrival.read(memory, event)
+    if arrival.platform == "aiocqhttp" and await memory.ledger.withdrawn(
+        onebot_address(
+            arrival.adapter,
+            arrival.bot,
+            arrival.group,
+            arrival.user,
+            arrival.source.key,
+        )
+    ):
+        event.set_extra("yunjian.skip_fallback.v1", True)
+        if req.func_tool is not None:
+            for name in TOOLS:
+                req.func_tool.remove_tool(name)
+        return
     who = await arrival.identify(memory, req)
     access = await memory.access(who)
     if not access.valid:
@@ -155,11 +207,12 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
     caption = ""
     parts = req.extra_user_content_parts
     messages = event.get_messages()
-    if _DECLINE.search(text):
+    compact = re.sub(r"[\W_]+", "", text)
+    if _DECLINE.search(compact):
         turn.participant = None
         memory.person_focus.put(who.thread, "")
     elif arrival.platform == "aiocqhttp" and who.group_id:
-        turn.participant = _group_target(memory, who, arrival, messages)
+        turn.participant = _group_target(memory, who, arrival, messages, compact)
     if turn.participant != "":
         # Optional signal for context plugins. Never export the target or text.
         event.set_extra("yunjian.skip_fallback.v1", True)
@@ -202,6 +255,7 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
             and access.valid
         ):
             turn.reply_owner, turn.reply_to = who, key
+            event.set_extra("yunjian.delivery.v1", True)
     except ValueError:
         memory.activity.mark("filtered")
     except Exception as exc:
@@ -216,7 +270,7 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
         memory.activity.debug("recall skipped reason=context_only")
         return
     recent = memory.recent.get(who.thread, ())
-    if len(text) <= 768 and (collectible(text) or len(text) >= 6):
+    if not participant and len(text) <= 768 and collectible(text):
         memory.recent.put(who.thread, (*recent[-2:], text[:240]))
     verifying = re.search(
         r"比较|对比|原文|核实|求证|对不对|是不是|以前.{0,8}现在|现在.{0,8}以前", text
@@ -232,9 +286,12 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
             "write_only" if config["max_tokens"] else "disabled",
         )
         return
+    # Keep targeted topic questions narrow. A generic impression can browse
+    # the member's public contributions without adding descriptive keywords.
+    topic = _MEMBER_FACT.fullmatch(compact) if participant else None
     result = await memory.recall(
         access,
-        "" if participant else text,
+        topic["topic"] if topic else "" if participant else text,
         recent=() if participant else recent,
         provider=provider,
         turn=turn.key,
@@ -245,14 +302,18 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
     if not access.valid or time.perf_counter() >= deadline:
         memory.activity.debug("recall skipped reason=invalidated")
         return
+    if result.get("skip_fallback"):
+        event.set_extra("yunjian.skip_fallback.v1", True)
     if result.get("text") and result["tokens"] <= config["max_tokens"]:
         parts.append(TextPart(text=result["text"]).mark_as_temp())
         turn.used = result["tokens"]
+        if role := result.get("role_context"):
+            turn.role_seen.update(digest(line) for line in role.split("\n- ")[1:])
         turn.seen.update(item["id"] for item in result["selected"])
     memory.activity.recall("chat", result, injected=turn.used)
 
 
-async def sent(memory: Memory, event: Any) -> None:
+async def sent(memory: Memory, event: Any, *, receipt: Any = None) -> None:
     """Collect a delivered text answer bound to a previously admitted request.
 
     The host's post-send hook acknowledges at least one segment. A partial
@@ -271,7 +332,16 @@ async def sent(memory: Memory, event: Any) -> None:
         or not result
         or not result.is_llm_result()
         or getattr(result, "type", None)
-        in {"reasoning", "tool_call", "agent_stats", "break", "audio_chunk"}
+        in {
+            "reasoning",
+            "tool_call",
+            "tool_call_result",
+            "tool_direct_result",
+            "agent_stats",
+            "chatui_error",
+            "break",
+            "audio_chunk",
+        }
     ):
         return
     body = [part for part in result.chain if not isinstance(part, (At, Reply))]
@@ -285,7 +355,33 @@ async def sent(memory: Memory, event: Any) -> None:
         and cfg.get("platform_settings", {}).get("segmented_reply", {}).get("enable")
     ):
         return
+    # Native 4.30 turns mark *every* completed message as an LLM result,
+    # including tool preambles and localized errors. Only the final response
+    # has a matching agent completion. Legacy direct sends lack TurnPrepared.
+    if turn.final_answer == (0, "") or (
+        turn.final_answer is None and event.get_extra("_agent_chat_model") is not None
+    ):
+        return
     raw = "".join(part.text for part in body)
+    if receipt is not None:
+        # Yunqi hands the first unit to the native responder, then sends the
+        # rest before this hook. An empty receipt means incomplete delivery.
+        if (
+            not isinstance(receipt, tuple)
+            or len(receipt) != 2
+            or receipt[0] != id(result)
+            or not isinstance(receipt[1], str)
+            or not receipt[1]
+        ):
+            return
+        raw = receipt[1]
+    elif turn.final_answer is not None:
+        # The host may prepend a configured prefix or buffer tool narration
+        # in the same chain. Only the verified answer belongs in memory.
+        length, signature = turn.final_answer
+        raw = raw.rstrip()[-length:]
+        if digest(raw) != signature:
+            return
     reasoning = event.get_extra("_llm_reasoning_content")
     if isinstance(reasoning, str) and reasoning.strip() and reasoning in raw:
         return
@@ -314,6 +410,8 @@ async def sent(memory: Memory, event: Any) -> None:
     access = await memory.access(who)
     if turn.epoch != memory.epoch or not access.valid:
         return
+    event.set_extra("yunjian.delivery.v1", None)
+    turn.reply_owner = None
     # The adapter does not expose a universal outgoing message ID. Use the
     # authenticated parent message plus role, never a digest of answer text.
     await memory.capture(

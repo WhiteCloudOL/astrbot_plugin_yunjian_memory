@@ -1128,11 +1128,24 @@ def _parse(
             stats.rejected[rank] = "source"
             continue
         msg = evidence[n]
-        if kind in _SLOTS and msg.identity and msg.identity.group_id:
-            # A model may present a question or a reported preference as
-            # the author's own. Preserve an independent asserted clause.
+        if kind in _SLOTS and msg.role == "user":
+            # A narrowed quote can hide "she said:" or "if" in the
+            # preceding clause. Check that lead-in even in private chats.
             span = msg.text[a:b]
-            if msg.text[b : b + 1] in ("?", "？") or not statement_text(span):
+            before = msg.text[max(0, a - 72) : a]
+            if (
+                msg.text[b : b + 1] in ("?", "？")
+                or not statement_text(span)
+                or re.search(
+                    r'(?:说|表示|告诉我|转述|假如|假设|假装|如果|例如|比如)[：:，,\s“「"]+$',
+                    before,
+                )
+                or re.match(
+                    r"^(?:你们?|您|他|她|对方|这位|那位)(?:的|平时|通常|最|还|也|很|比较){0,4}"
+                    r"(?:喜欢|爱喝|爱吃|住在|职业|生日|家乡|名字|偏好|口味|爱好)",
+                    span,
+                )
+            ):
                 stats.rejected[rank] = "identity"
                 continue
         try:
@@ -1459,7 +1472,16 @@ def _render_authors(drafts: list[Draft], evidence: dict[int, Message]) -> list[D
                 rendered = author + rendered[len(author) + 2 :].removeprefix("自己")
         elif draft.subject == "interaction" and author and rendered.startswith(author):
             target = author
-        elif draft.subject == "reported" and author and not rendered.startswith(author):
+        elif (
+            draft.subject == "reported"
+            and author
+            and not rendered.startswith(author)
+            # A verified actor may already introduce the source of a report.
+            and not (
+                spans
+                and rendered.startswith(("据" + author, "听" + author, "根据" + author))
+            )
+        ):
             rendered = author + "提到" + rendered
         if (
             len(rendered) > 2000
