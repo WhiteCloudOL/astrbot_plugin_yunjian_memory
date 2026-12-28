@@ -79,6 +79,9 @@ class FeatureMock:
     def rerank_fingerprint(self) -> str:
         return "synthetic-overlap-v1"
 
+    def deep_fingerprint(self) -> str:
+        return ""
+
     async def embed(self, texts, *, query, persona_id, lab=False):
         self.calls["embedding"] += 1
         output = []

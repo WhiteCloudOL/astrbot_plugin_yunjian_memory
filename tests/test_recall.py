@@ -43,6 +43,7 @@ class Review:
     """A deterministic provider for review, timeout and cancellation boundaries."""
 
     def __init__(self):
+        self.verifier = "verify"
         self.scores = None
         self.answer = '{"keep":[0]}'
         self.reranks = []
@@ -56,6 +57,9 @@ class Review:
 
     def rerank_fingerprint(self):
         return "review"
+
+    def deep_fingerprint(self):
+        return self.verifier
 
     async def rerank(self, query, documents, *, persona_id, lab):
         self.reranks.append((tuple(documents), lab))
@@ -418,6 +422,37 @@ async def test_custom_review_and_context_keep_prompts_separate_and_budgeted(db):
         OWN, question, mode="keyword", now=NOW, max_tokens=130
     )
     assert not limited["selected"] and not limited["text"]
+
+
+async def test_verification_reuses_only_identical_live_evidence_and_model(db):
+    reviewer = Review()
+    settings = {**DEFAULTS, "deep_llm": True}
+    engine = RecallEngine(db, reviewer, settings)
+    await db.write(lambda c: save(c, "a", "石桥照片使用了青色滤镜。"))
+    await db.write(lambda c: save(c, "b", "石桥照片使用了红色滤镜。"))
+
+    async def search(**options):
+        return await engine.search(
+            OWN, "详细说说我的石桥照片用了哪些滤镜？", mode="deep", now=NOW, **options
+        )
+
+    first, second = await asyncio.gather(search(), search())
+    assert first["text"] == second["text"] and first["selected"]
+    assert len(reviewer.prompts) == 1
+    assert (await search())["cache"]["模型校验"]
+    assert not (await search(lab=True))["cache"]["模型校验"]
+    settings["prompt_verify"] = "只选已确认的内容"
+    assert not (await search())["cache"]["模型校验"]
+    reviewer.verifier = "another"
+    reviewer.answer = '{"keep":[]}'
+    assert not (await search())["text"]
+    assert (await search())["cache"]["模型校验"]
+    assert len(reviewer.prompts) == 4
+    await db.write(lambda c: erase(c, [first["selected"][0]["id"]]))
+    reviewer.answer = '{"keep":[0]}'
+    refreshed = await search()
+    assert len(reviewer.prompts) == 5 and refreshed["text"] != first["text"]
+    assert refreshed["selected"][0]["id"] != first["selected"][0]["id"]
 
 
 async def test_literal_names_disambiguate_and_closed_plans_stay_closed(db):

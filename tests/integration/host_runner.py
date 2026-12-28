@@ -435,8 +435,8 @@ async def check(
             and e["level"] == "DEBUG"
             and e["body"].startswith("YunJian model ")
         ]
-        assert sum("model started" in line for line in calls) == 6
-        assert sum("outcome=ok" in line for line in calls) == 5
+        assert sum("model started" in line for line in calls) == 7
+        assert sum("outcome=ok" in line for line in calls) == 6
         assert sum("outcome=truncated" in line for line in calls) == 1
         assert "task=extract reason=quota" in calls[-1]
         LogManager.set_plugin_log_level(NAME, None)

@@ -73,6 +73,7 @@ _SLOTS = {
         "profile.birthday",
     },
 }
+_SLOT_KINDS = {attr: kind for kind, attrs in _SLOTS.items() for attr in attrs}
 _NODE_TYPES = {"person", "event", "place", "project", "topic"}
 _EXPERIENCES = {"working", "status", "emotion", "episode", "important"}
 _BOUNDARY = "，,。！!；;？?、.：: \n\t　"
@@ -238,6 +239,10 @@ def _candidate(item: dict[str, Any] | str) -> dict:
     if (
         "kind" in row
         and row.get("kind") not in KINDS
+        and (
+            row.get("kind") not in _SLOT_KINDS
+            or not ({"attribute", "value"} & row.keys())
+        )
         and isinstance(row.get("note"), (str, list))
     ):
         row["kind"] = ""
@@ -652,7 +657,18 @@ def _proposal(message: Message, item: dict, text: str) -> Draft:
             attribute = "preference.like"
         if attribute not in _SLOTS[kind] or not value.strip():
             raise UnboundCandidate("Invalid fact attribute")
-        if untyped:
+        alias = (
+            re.search(r"笔名|艺名|网文署名", text)
+            if attribute in {"profile.name", "profile.address"}
+            else None
+        )
+        if alias:
+            # A professional alias must never supersede a real name or form of address.
+            note = item.get("note")
+            if not isinstance(note, str) or alias[0] not in note or value not in text:
+                raise UnboundCandidate("Missing name qualifier", "identity")
+            kind, attribute, value = "fact", "", ""
+        elif untyped:
             # A nonstandard slot can still describe a genuine fact. It must
             # never overwrite a preference or infer a like from a restriction.
             kind, attribute, value = "fact", "", ""
@@ -928,6 +944,24 @@ def _parse(
         n = item.get("evidence")
         kind = item.get("kind")
         refs = n if isinstance(n, list) else [n]
+        dotted = kind in _SLOT_KINDS
+        if dotted:
+            # Some adapters repeat the exact attribute in kind. Only a single
+            # explicit user source can support this normalization.
+            if (
+                item.get("attribute") not in (kind, kind.partition(".")[2])
+                or not references(refs, 1)
+                or not refs
+                or evidence[refs[0]].role != "user"
+                or not isinstance(item.get("value"), str)
+                or not item["value"].strip()
+                or not isinstance(item.get("note"), str)
+                or item["value"] not in item["note"]
+            ):
+                stats.reject(rank, "identity")
+                continue
+            item["attribute"] = kind
+            kind = item["kind"] = _SLOT_KINDS[kind]
         scene = rank < data["event_count"]
         if scene and isinstance(n, list) and all(type(ref) is int for ref in n):
             # Repeated source numbers carry no additional authority.
@@ -1133,8 +1167,32 @@ def _parse(
             # preceding clause. Check that lead-in even in private chats.
             span = msg.text[a:b]
             before = msg.text[max(0, a - 72) : a]
+            # profile.address is a form of address, never a street address.
+            # Reject only the proposed personal slot; an independently
+            # grounded event can still describe the move or meeting point.
+            attr = item.get("attribute")
+            if (
+                attr == "profile.address"
+                and not re.search(
+                    r"叫我|喊我|唤我|称我|称呼|昵称|小名|外号|网名|笔名|艺名|"
+                    r"管我叫|直接叫|就叫|改叫|叫.{1,24}就(?:好|行|可以)|"
+                    r"\b(?:call me|nickname|address me|go by)\b|呼んで|あだ名",
+                    span,
+                    re.I,
+                )
+            ) or (
+                attr in ("profile.address", "profile.city", "profile.name")
+                and re.search(
+                    r"(?:店|商场|餐厅|咖啡馆|工作室|教室|公司|活动地点|集合地点)"
+                    r".{0,8}(?:搬到|搬去|搬迁|迁至|移到|地址|位于|开在|改在)",
+                    span,
+                )
+            ):
+                stats.rejected[rank] = "identity"
+                continue
             if (
                 msg.text[b : b + 1] in ("?", "？")
+                or (dotted and item["value"] not in span)
                 or not statement_text(span)
                 or re.search(
                     r'(?:说|表示|告诉我|转述|假如|假设|假装|如果|例如|比如)[：:，,\s“「"]+$',

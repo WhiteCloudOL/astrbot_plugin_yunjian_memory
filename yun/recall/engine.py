@@ -57,11 +57,12 @@ class RecallEngine:
         self._local = Cache(size, ttl)
         self._relations = Cache(size, ttl)
         self._scores = Cache(size, ttl)
+        self._verified = Cache(size, ttl)
 
     def clear(self) -> None:
         """Invalidate all cached work and revoke in-flight read generations."""
         self._index.clear()
-        for cache in (self._local, self._relations, self._scores):
+        for cache in (self._local, self._relations, self._scores, self._verified):
             cache.clear()
 
     def _release(self, task: asyncio.Task[Any]) -> None:
@@ -83,6 +84,7 @@ class RecallEngine:
             self._local,
             self._relations,
             self._scores,
+            self._verified,
             self._index.queries,
             self._index.results,
             self._index.documents,
@@ -609,7 +611,7 @@ class RecallEngine:
         ):
             try:
                 reviewed = await model_call(
-                    lambda: self._verify(access, q, available[:8], lab)
+                    lambda: self._verify(access, q, available[:8], lab, cache)
                 )
             except TimeoutError:
                 result["online_timeout"] = True
@@ -783,7 +785,12 @@ class RecallEngine:
         }
 
     async def _verify(
-        self, access: Access, q: Query, candidates: Sequence[Candidate], lab: bool
+        self,
+        access: Access,
+        q: Query,
+        candidates: Sequence[Candidate],
+        lab: bool,
+        cache: dict[str, bool],
     ) -> set[int]:
         # The verifier may only remove proposed rows. Generated prose is never used.
         evidence = [
@@ -816,20 +823,37 @@ class RecallEngine:
         prompt = verification_prompt(self.config, q.text, evidence)
         if count_tokens(prompt) > 9200:
             raise ValueError("Verification budget exceeded")
-        answer = await self.provider.deep(
-            prompt, persona_id=access.identity.persona_id, lab=lab
+        model = self.provider.deep_fingerprint()
+        if not model:
+            raise RuntimeError("No verification model")
+        key = digest(
+            access.key,
+            self.db.version,
+            model,
+            lab,
+            prompt,
+            [(c.row["uid"], c.row["revision"]) for c in candidates],
         )
-        if count_tokens(answer) > 512:
-            raise ValueError("Oversized verification result")
-        value = json.loads(answer)
-        if (
-            not isinstance(value, dict)
-            or set(value) != {"keep"}
-            or not isinstance(value["keep"], list)
-            or not all(
-                type(i) is int and 0 <= i < len(candidates) for i in value["keep"]
+
+        async def verify() -> tuple[int, ...]:
+            answer = await self.provider.deep(
+                prompt, persona_id=access.identity.persona_id, lab=lab
             )
-            or len(set(value["keep"])) != len(value["keep"])
-        ):
-            raise ValueError("Invalid verification result")
-        return {candidates[i].doc for i in value["keep"]}
+            if count_tokens(answer) > 512:
+                raise ValueError("Oversized verification result")
+            value = json.loads(answer)
+            if (
+                not isinstance(value, dict)
+                or set(value) != {"keep"}
+                or not isinstance(value["keep"], list)
+                or not all(
+                    type(i) is int and 0 <= i < len(candidates) for i in value["keep"]
+                )
+                or len(set(value["keep"])) != len(value["keep"])
+            ):
+                raise ValueError("Invalid verification result")
+            return tuple(value["keep"])
+
+        # Cache only positions, never claims. The final read revalidates live rows.
+        kept = await self._verified.resolve(key, verify, cache, "模型校验")
+        return {candidates[i].doc for i in kept}

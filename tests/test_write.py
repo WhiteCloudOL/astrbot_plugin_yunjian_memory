@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import pytest
 
 from yun.config import DEFAULTS
+from yun.prompts import extraction_parts, extraction_prompt
 from yun.write import (
     Draft,
     ExtractionStats,
@@ -1215,10 +1216,53 @@ async def test_low_confidence_proposals_never_trigger_retries_or_bypass_schema()
         await extract([msg], {}, review)
 
 
+def test_shared_contract_and_compact_windows_preserve_exact_source_metadata():
+    marker = "\n【本窗说明与示例】\n"
+    config = {**DEFAULTS, "prompt_extract": f"保留来源{marker}保留完整时间"}
+    rows = [
+        {
+            "role": "user",
+            "sender_id": str(i),
+            "group_id": "room",
+            "date": f"2026-12-18T23:59:5{i}+08:00",
+            "weekday": "星期五",
+            "n": i,
+            "text": f"原文{marker}后续{i}",
+        }
+        for i in range(1, 5)
+    ]
+    rows[0].update(to="2", date_source="接收时间，保留相对日期")
+    rows[-1].update(reply_to=1)
+    full = extraction_prompt(config, rows, onebot_group=True)
+    system, user = extraction_parts(full)
+    assert config["prompt_extract"] in system and "原文" not in system
+    assert len(system) + len(user) < len(full)
+    _, common, window = user.rsplit("\n", 2)
+    meta = json.loads(common)
+    restored = json.loads(window)
+    for row in restored:
+        row.update(
+            group_id=meta["group_id"],
+            weekday=meta["weekday"],
+            date=meta["day"] + "T" + row["date"] + meta["offset"],
+        )
+    assert restored == rows
+
+    private = [dict(r, sender_id="1", group_id="") for r in rows]
+    assert extraction_parts(extraction_prompt(config, private))[0] == system
+    for change in (
+        {"date": "2026-12-19T00:00:00+08:00", "weekday": "星期六"},
+        {"date": "2026-12-18T23:59:54+07:00"},
+        {"group_id": "different"},
+    ):
+        mixed = [*rows[:-1], {**rows[-1], **change}]
+        _, user = extraction_parts(extraction_prompt(config, mixed))
+        assert json.loads(user.splitlines()[-1]) == mixed
+
+
 async def test_prompt_examples_are_valid_evidence_bound_outputs():
     """Every worked example should pass the exact same checks as a live window."""
     from yun.access import Identity
-    from yun.prompts import extraction_prompt
 
     checked = set()
     for roles in (
@@ -1269,6 +1313,93 @@ async def test_prompt_examples_are_valid_evidence_bound_outputs():
                 assert drafts[0].evidence_ids == tuple(facts[0]["evidence"])
             checked.update(d.kind for d in drafts)
     assert {"summary", "preference", "episode"} <= checked
+
+
+async def test_repeated_slot_kind_needs_exact_source_and_cannot_replace_name_with_alias():
+    messages = [
+        Message(24, "我叫青竹。", AT),
+        Message(25, "我的新笔名是秋梨。", AT + 1),
+        Message(26, "她说我叫秋月。", AT + 2),
+    ]
+    base = {"kind": "profile.name", "attribute": "profile.name"}
+    entries = [
+        dict(base, value="青竹", note="姓名是青竹", evidence=[1]),
+        dict(base, value="秋梨", note="新笔名是秋梨", evidence=[2]),
+        dict(base, value="秋月", note="姓名是秋月", evidence=[3]),
+        dict(base, value="青叶", note="名字改为青叶", evidence=[1]),
+        dict(
+            base, value="青竹", note="原籍青竹", attribute="profile.city", evidence=[1]
+        ),
+        dict(base, value="青竹", note="名字青竹", evidence=[1, 2]),
+    ]
+
+    async def decide(_):
+        return json.dumps({"facts": entries})
+
+    name, alias = await extract(messages, DEFAULTS, decide)
+    assert (name.kind, name.attribute, name.value) == (
+        "profile",
+        "profile.name",
+        "青竹",
+    )
+    assert (alias.kind, alias.attribute, alias.text) == ("fact", "", "新笔名是秋梨")
+
+
+async def test_dotted_kind_accepts_matching_suffix_without_inventing_missing_values():
+    rows = [Message(27, "我最喜欢桂花糕，室友爱吃草莓蛋糕。", AT)]
+
+    async def model(_):
+        item = {"kind": "preference.food", "evidence": [1]}
+        return json.dumps(
+            {
+                "facts": [
+                    dict(item, attribute="food", value="桂花糕", note="最喜欢桂花糕"),
+                    dict(item, note="提到室友爱吃草莓蛋糕"),
+                    dict(item, attribute="drink", value="桂花糕", note="最喜欢桂花糕"),
+                ]
+            }
+        )
+
+    preference, report = await extract(rows, DEFAULTS, model)
+    assert (preference.attribute, preference.value) == ("preference.food", "桂花糕")
+    assert report.kind == "episode" and not report.attribute and "室友" in report.text
+
+
+async def test_store_move_is_an_event_and_cannot_replace_a_form_of_address():
+    rows = [
+        Message(29, "原来那家店搬去白鹭街十号啦，我刚路过看到招牌。", AT),
+        Message(30, "以后叫我小禾吧。", AT + 1),
+    ]
+
+    async def model(_):
+        return json.dumps(
+            {
+                "events": [{"scene": "那家店搬去白鹭街十号", "evidence": [1]}],
+                "facts": [
+                    {
+                        "kind": "profile",
+                        "note": "提到原来的店搬去了白鹭街十号",
+                        "attribute": f"profile.{field}",
+                        "value": "白鹭街十号",
+                        "evidence": [1],
+                    }
+                    for field in ("address", "city")
+                ]
+                + [
+                    {
+                        "kind": "profile",
+                        "note": "希望被称为小禾",
+                        "attribute": "profile.address",
+                        "value": "小禾",
+                        "evidence": [2],
+                    }
+                ],
+            }
+        )
+
+    move, name = await extract(rows, DEFAULTS, model)
+    assert move.kind == "episode" and "白鹭街" in move.text and not move.attribute
+    assert name.attribute == "profile.address" and name.value == "小禾"
 
 
 async def test_equivalent_provider_shapes_only_accept_unambiguous_grounded_fields():

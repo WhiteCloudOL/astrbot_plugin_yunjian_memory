@@ -38,6 +38,9 @@ class AxisModel:
     def fingerprint(self):
         return self.revision
 
+    def deep_fingerprint(self):
+        return self.revision
+
     async def embed(self, texts, *, query, persona_id, lab=False):
         self.calls.append((query, tuple(texts), lab))
         self.started.set()

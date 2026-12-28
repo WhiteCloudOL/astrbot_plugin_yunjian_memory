@@ -18,6 +18,7 @@ from astrbot.api import logger
 from .access import digest
 from .activity import ActivityLog
 from .db import Database
+from .prompts import extraction_parts
 from .recall.text import count_tokens
 from .records import Config, insert, require_room
 from .write.types import OutputTruncated
@@ -207,6 +208,26 @@ class Providers:
     def rerank_fingerprint(self) -> str:
         """Identify the selected document scoring model."""
         return self._fingerprint("rerank")
+
+    def deep_fingerprint(self) -> str:
+        """Identify the current verification provider, including the session fallback."""
+        pid = (
+            self.config["deep_provider"]
+            or self.config["extract_provider"]
+            or active_model.get()
+        )
+        found = self._get("llm", pid)
+        if not found:
+            return ""
+        model, provider = found
+        raw = getattr(provider, "provider_config", {})
+        return digest(
+            pid,
+            model,
+            id(provider),
+            raw.get("api_base"),
+            str(raw.get("custom_extra_body")),
+        )
 
     @asynccontextmanager
     async def _lease(self) -> AsyncIterator[None]:
@@ -572,11 +593,15 @@ class Providers:
             )
             raise RuntimeError("No extraction model available")
         model, llm = found
+        if len(prompt.encode("utf-8")) > (24000 if task == "deep" else 65536):
+            raise ValueError("Extraction prompt too large")
         # Reasoning can consume the same allowance as the JSON body.
         output_limit = self.config["extract_max_tokens"] if task == "extract" else 768
         # The native OpenAI adapter reads generation options from its instance
         # config. Keep per-call limits isolated from the shared chat provider.
         raw = getattr(llm, "provider_config", {})
+        system = ""
+        user = prompt
         if raw.get("type") == "openai_chat_completion" and hasattr(
             getattr(llm, "client", None), "with_options"
         ):
@@ -590,6 +615,8 @@ class Providers:
                 max_retries=0,
             )
             extra = dict(raw.get("custom_extra_body") or {})
+            if task == "extract" and not native_options:
+                system, user = extraction_parts(prompt)
             # DeepSeek V4 defaults to high reasoning. A window can exhaust
             # the entire allowance before emitting any JSON. Only optimize
             # this private request copy, and respect explicit host options.
@@ -597,8 +624,8 @@ class Providers:
                 task == "extract"
                 and not native_options
                 and re.fullmatch(
-                    r"(?:.*/)?deepseek-(?:v4(?:\.\d+)?-(?:flash|pro)|flash)(?:-\d{4,8})?",
-                    model,
+                    r"(?:.*/)?deepseek-(?:v4(?:\.\d+)?-(?:flash(?:-eco)?|pro)|flash)(?:-\d{4,8})?",
+                    str(extra.get("model") or model),
                     re.I,
                 )
                 and not {
@@ -606,6 +633,9 @@ class Providers:
                     "reasoning",
                     "reasoning_effort",
                     "enable_thinking",
+                    "think",
+                    "extra_body",
+                    "chat_template_kwargs",
                 }.intersection(extra.keys() | raw.keys())
             ):
                 extra["thinking"] = {"type": "disabled"}
@@ -618,18 +648,17 @@ class Providers:
                 output_limit = min(output_limit, extra[field])
             extra[field] = output_limit
             llm.provider_config = {**raw, "custom_extra_body": extra}
-        if len(prompt.encode("utf-8")) > (24000 if task == "deep" else 65536):
-            raise ValueError("Extraction prompt too large")
         return await self._call(
             task,
             persona_id,
             model or pid,
-            count_tokens(prompt),
+            count_tokens(system) + count_tokens(user) if system else count_tokens(user),
             lambda: llm.text_chat(
-                prompt=prompt,
+                prompt=user,
                 contexts=[],
                 request_max_retries=1,
                 max_tokens=output_limit,
+                **({"system_prompt": system} if system else {}),
             ),
             lab=lab,
             provider_id=pid,

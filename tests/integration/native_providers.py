@@ -58,7 +58,7 @@ async def probe(memory) -> None:
         **memory.config,
         "model_timeout": seconds,
         "extract_timeout": extraction_seconds,
-        "daily_calls": 6,
+        "daily_calls": 7,
         "extract_interval_ms": 100,
         "extract_provider": "synthetic",
         "embedding_provider": "synthetic",
@@ -93,6 +93,10 @@ async def probe(memory) -> None:
             assert payload["thinking"] == {"type": "enabled"}
         elif payload["max_tokens"] == 8192:
             assert payload["thinking"] == {"type": "disabled"}
+            if payload["model"] == "deepseek-v4.1-flash-eco":
+                system, user = payload["messages"]
+                assert system == {"role": "system", "content": "固定提取规则"}
+                assert user["role"] == "user" and "陶艺课" in user["content"]
         else:
             assert "thinking" not in payload
         return httpx.Response(
@@ -146,6 +150,11 @@ async def probe(memory) -> None:
             await original.close()
         assert await service.complete("test", persona_id="demo", lab=True) == "{}"
         assert await service.deep("test", persona_id="demo", lab=True) == "{}"
+        previous = service.deep_fingerprint()
+        chat.set_model("deepseek-v4.1-flash-eco")
+        assert previous and service.deep_fingerprint() != previous
+        window = '固定提取规则\n【本窗说明与示例】\n[{"n":1,"text":"陶艺课"}]'
+        assert await service.complete(window, persona_id="demo", lab=True) == "{}"
         assert await service.embed(
             ["input"], query=True, persona_id="demo", lab=True
         ) == [[0.25, 0.75]]
@@ -156,7 +165,7 @@ async def probe(memory) -> None:
             assert await service.rerank(
                 "test", ["a", "b"], persona_id="demo", lab=True
             ) == [0.3, 0.9]
-        assert seen == [8192, 768, "embedding", "embedding", "rank"], seen
+        assert seen == [8192, 768, 8192, "embedding", "embedding", "rank"], seen
         assert chat.provider_config["custom_extra_body"] == {"max_tokens": 9000}
         custom = {"max_tokens": 1700, "thinking": {"type": "enabled"}}
         chat.provider_config["custom_extra_body"] = custom.copy()
