@@ -153,7 +153,6 @@ async def check_turns(instance, post):
     second = await create("我喜欢吃芒果")
     assert len(await matching("我喜欢吃芒果")) == 2
     answer = "明天我陪你练最后十六小节"
-    tomorrow = datetime.now(zone).date() + timedelta(days=1)
     dropped = await create("我可能想学钢琴", reply=answer, connected=False)
     assert not await mem.db.read(
         lambda c: c.execute(
@@ -162,6 +161,13 @@ async def check_turns(instance, post):
         ).fetchone()
     )
     pending = await create("我可能想学调酒", reply=answer)
+    sent_at = await mem.db.read(
+        lambda c: c.execute(
+            "SELECT at FROM evidence WHERE turn_id=? AND role='assistant'",
+            (pending.turn_id,),
+        ).fetchone()[0]
+    )
+    tomorrow = datetime.fromtimestamp(sent_at, zone).date() + timedelta(days=1)
     assert (await matching(answer))[0][1] == pending.turn_id
     replacement = await rewind(second, "我喜欢吃葡萄")
     obj = await adapter.convert_message(

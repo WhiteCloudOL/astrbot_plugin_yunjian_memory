@@ -4,7 +4,9 @@ import asyncio
 import json
 import time
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 
 async def check_partners(
@@ -158,14 +160,24 @@ async def check_partners(
         # reference and consent even after generation has succeeded.
         who = await identify(instance.memory, initial)
 
-        async def change_plan(body, status):
+        midnight = (
+            datetime.fromtimestamp(when, ZoneInfo("Asia/Shanghai"))
+            .replace(hour=0, minute=0, second=0, microsecond=0)
+            .timestamp()
+        )
+
+        async def change_plan(at, target, status):
             mem = instance.memory
-            at = when - (90 if status == "pending" else 60)
+            body = (
+                f"我计划{target}交插画作业"
+                if status == "pending"
+                else f"我已取消{target}交插画作业的计划"
+            )
             msg = await mem.db.write(
                 lambda c: store(
                     c,
                     who,
-                    "plan-" + status,
+                    f"plan-{status}-{int(at)}",
                     body,
                     at,
                     zone="Asia/Shanghai",
@@ -179,7 +191,7 @@ async def check_partners(
                         "events": [
                             {
                                 "scene": "@{speaker}" + body[1:],
-                                "time": "明天下午三点",
+                                "time": target,
                                 "plan_status": status,
                                 "evidence": [1],
                             }
@@ -188,9 +200,10 @@ async def check_partners(
                 )
 
             [draft] = await extract([replace(msg, identity=who)], mem.config, decide)
+            assert draft.plan_status == status and draft.event_at is not None
             return await mem.db.write(lambda c: remember(c, who, draft, mem.config))
 
-        plan = await change_plan("我计划明天下午三点交插画作业", "pending")
+        plan = await change_plan(midnight - 60, "后天下午三点", "pending")
         result = await instance.query_memories(
             initial,
             caller=caller,
@@ -202,7 +215,10 @@ async def check_partners(
         params["refs"] = [result["items"][0]["ref"]]
         scheduled = await confirm()
         assert (await resolve(scheduled))["status"] == "ok"
-        final = await change_plan("我已取消明天下午三点交插画作业的计划", "cancelled")
+        # Identical words before and after midnight refer to different days.
+        other = await change_plan(midnight - 30, "明天下午三点", "cancelled")
+        assert (await resolve(scheduled))["status"] == "ok"
+        final = await change_plan(midnight, "明天下午三点", "cancelled")
         assert await resolve(scheduled, "send") == unavailable
         assert not (
             await instance.resolve_refs(
@@ -218,7 +234,9 @@ async def check_partners(
             )
         )["items"]
         params["refs"] = prior
-        await post("batch", {"action": "delete", "confirm": True, "ids": [plan, final]})
+        await post(
+            "batch", {"action": "delete", "confirm": True, "ids": [plan, other, final]}
+        )
         initial = incoming("请继续核对跟进")
         await dispatch(initial)
         cancelled = await confirm()
