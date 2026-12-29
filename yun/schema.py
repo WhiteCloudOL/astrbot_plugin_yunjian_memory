@@ -231,6 +231,30 @@ def install_windows(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS event_user ON event_participants(user_id,memory_id)"
     )
+    # Older edits recorded an admin source but not the original attribution.
+    # Only trace intact, same-owner predecessor chains. A nickname, similar
+    # text or a shared family after a merge cannot establish authorship.
+    edits = conn.execute(
+        "WITH RECURSIVE edits AS ("
+        " SELECT e.id,e.supersedes,p.source FROM memories e JOIN memories p ON p.id=e.supersedes "
+        " WHERE e.source='admin' AND e.id>p.id AND e.family=p.family "
+        " AND e.owner_id=p.owner_id AND e.persona_id=p.persona_id),"
+        " origins(id,parent,source) AS ("
+        " SELECT id,supersedes,CASE WHEN source IN ('window','admin_window')"
+        " THEN 'admin_window' ELSE 'admin_summary' END FROM edits "
+        " WHERE source IN ('window','summary','admin_window','admin_summary') "
+        " UNION ALL SELECT e.id,e.supersedes,o.source FROM origins o JOIN edits e ON e.supersedes=o.id)"
+        " SELECT id,parent,source FROM origins ORDER BY id"
+    ).fetchall()
+    if edits:
+        conn.executemany(
+            "INSERT OR IGNORE INTO memory_sources SELECT ?,uid FROM memory_sources WHERE memory_id=?",
+            ((mid, parent) for mid, parent, _ in edits),
+        )
+        conn.executemany(
+            "UPDATE memories SET source=?,revision=revision+1 WHERE id=?",
+            ((kind, mid) for mid, _, kind in edits),
+        )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS memory_group ON memories(group_id,updated_at DESC,id DESC)"
     )

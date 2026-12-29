@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from contextlib import AsyncExitStack
 from typing import Any, ClassVar
 
 from astrbot import __version__ as HOST_VERSION
@@ -13,6 +14,7 @@ from astrbot.core.star.filter.command import GreedyStr
 
 from .yun import PLUGIN, chat
 from .yun.commands import command
+from .yun.db import join_critical
 from .yun.intake import Intake
 from .yun.plugin_api import PluginAPI
 from .yun.service import Memory
@@ -80,8 +82,7 @@ class YunJianMemory(Star, PluginAPI):
             self.intake.start()
             PassiveFilter.active = self.intake
         except BaseException:
-            self.dashboard.unregister()
-            await self.memory.close()
+            await self.terminate()
             raise
 
     async def terminate(self) -> None:
@@ -91,9 +92,14 @@ class YunJianMemory(Star, PluginAPI):
         self._partners.clear()
         self.memory.on_restrict = None
         self.memory.on_link_change = None
-        await self.intake.stop()
-        self.dashboard.unregister()
-        await self.memory.close()
+
+        async def shutdown() -> None:
+            async with AsyncExitStack() as cleanup:
+                cleanup.push_async_callback(self.memory.close)
+                cleanup.push_async_callback(self.intake.stop)
+                self.dashboard.unregister()
+
+        await join_critical(asyncio.create_task(shutdown()))
         logger.info("YunJian Memory stopped")
 
     @filter.custom_filter(PassiveFilter, False, priority=100)

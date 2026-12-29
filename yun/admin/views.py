@@ -18,7 +18,7 @@ _LINK = (
     "updated_at",
     "deadline",
 )
-_LIST = (*_LINK, "subject_name", "scope", "importance")
+_LIST = (*_LINK, "subject_name", "scope", "importance", "revision")
 _CATALOG = ("recent", "identities", "personas", "persona_labels", "providers", "models")
 
 

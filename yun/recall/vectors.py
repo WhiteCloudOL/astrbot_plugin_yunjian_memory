@@ -395,6 +395,7 @@ class VectorIndex:
             return []
 
         def lookup(conn: sqlite3.Connection) -> list[tuple[int, float]]:
+            now = time.time()
             row = conn.execute(
                 "SELECT m.owner_id,m.audience,m.group_id,m.source_session_id,m.persona_id,v.vector,g.id,g.dimension,g.fingerprint "
                 "FROM recall_state s JOIN recall_generation g ON s.active=g.id "
@@ -402,8 +403,10 @@ class VectorIndex:
                 "JOIN recall_vectors v ON v.generation=g.id "
                 "JOIN memories m ON m.id=v.memory_id "
                 "WHERE s.slot=1 AND g.model=? AND m.id=? "
+                "AND m.state IN ('active','fading','dormant') "
+                "AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?) "
                 "AND (t.model<>g.model OR t.dimension IN (0,g.dimension))",
-                (model, memory_id),
+                (model, memory_id, now, now),
             ).fetchone()
             if not row or row["fingerprint"] != _generation(model, row["dimension"]):
                 return []
@@ -418,11 +421,14 @@ class VectorIndex:
                     row["source_session_id"],
                     row["persona_id"],
                     memory_id,
-                    time.time(),
-                    time.time(),
+                    now,
+                    now,
                 ],
             )
-            if len(row["vector"]) != row["dimension"] * 4:
+            if (
+                not isinstance(row["vector"], bytes)
+                or len(row["vector"]) != row["dimension"] * 4
+            ):
                 return []
             return neighbors(conn, where, row["id"], row["vector"])[: max(0, limit)]
 

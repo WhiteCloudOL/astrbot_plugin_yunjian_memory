@@ -72,6 +72,7 @@ def add(c, key, text, who=ME, *, scope="default"):
         ([[1, float("nan")]], 1),
         ([[float("inf")]], 1),
         ([[1], [1, 2]], 2),
+        ([None], 1),
     ],
 )
 def test_invalid_batches_never_produce_partial_or_nonfinite_index_entries(
@@ -170,6 +171,39 @@ async def test_vectors_keep_batch_order_and_exclude_unauthorized_neighbors(db):
     assert not await engine.neighbors(other)
     assert (await engine.index_status())["indexed"] == 3
     assert not any((await check_indexes(db)).values())
+
+
+async def test_nonunit_vectors_and_inactive_sources_cannot_seed_neighbors(db):
+    np = pytest.importorskip("numpy")
+    model = AxisModel()
+    engine = RecallEngine(db, model, DEFAULTS)
+    target = await db.write(lambda c: add(c, "good", "青竹书房"))
+    bad = await db.write(lambda c: add(c, "bad", "晚饭后去散步"))
+    await engine.index_batch()
+    # Correct byte count and plausible dot product, but not a unit vector.
+    invalid = np.asarray([1, 1, *([0] * (model.size - 2))], dtype="<f4").tobytes()
+    await db.write(
+        lambda c: (
+            c.execute(
+                "UPDATE recall_vectors SET vector=? WHERE memory_id=?", (invalid, bad)
+            ).rowcount
+        )
+    )
+    hit = await engine.search(OWN, "青竹", mode="dense")
+    assert [row["id"] for row in hit["paths"]["语义"]] == [target]
+    assert not await engine.neighbors(bad)
+    assert (await check_indexes(db))["vector_invalid"] == 1
+    await engine.rebuild()
+    assert (await engine.index_batch())["state"] == "ready"
+    assert not any((await check_indexes(db)).values())
+    await db.write(
+        lambda c: (
+            c.execute(
+                "UPDATE memories SET valid_to=? WHERE id=?", (time.time() - 1, target)
+            ).rowcount
+        )
+    )
+    assert not await engine.neighbors(target)
 
 
 async def test_all_presets_combine_local_and_semantic_recall_without_reindexing(db):

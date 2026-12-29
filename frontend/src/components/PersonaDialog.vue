@@ -15,8 +15,11 @@ const from = ref('')
 const to = ref('')
 const separate = ref(false)
 const error = ref('')
-function occupied(entry: PersonaEntry) {
+function hasRecords(entry: PersonaEntry) {
   return !!(entry.memories || entry.evidence || entry.profiles)
+}
+function occupied(entry: PersonaEntry) {
+  return hasRecords(entry) || !!entry.role_facts
 }
 function option(entry: PersonaEntry) {
   return {
@@ -27,7 +30,8 @@ function option(entry: PersonaEntry) {
       numberText(entry.memories) +
       ' 条记忆 · 待整理 ' +
       numberText(entry.pending) +
-      ' 条',
+      ' 条' +
+      (entry.role_facts ? ' · 角色事实 ' + numberText(entry.role_facts) + ' 条' : ''),
   }
 }
 function counts(entry: PersonaEntry) {
@@ -37,15 +41,40 @@ function counts(entry: PersonaEntry) {
     numberText(entry.evidence) +
     ' 条来源标识、' +
     numberText(entry.profiles) +
-    ' 份档案'
+    ' 份档案' +
+    (entry.role_facts ? '、' + numberText(entry.role_facts) + ' 条角色生活事实' : '')
   )
 }
-const sources = computed(() => directory.value?.items.filter(occupied) ?? [])
-const targets = computed(
-  () => directory.value?.items.filter((e) => e.active && e.slot !== from.value) ?? [],
+const active = computed(() => directory.value?.items.filter((e) => e.active) ?? [])
+const activeSlots = computed(() => new Set(active.value.map((e) => e.slot)))
+const sources = computed(
+  () =>
+    directory.value?.items.filter(
+      (e) =>
+        hasRecords(e) ||
+        (e.role_facts && e.role_targets?.some((slot) => slot !== e.slot && activeSlots.value.has(slot))),
+    ) ?? [],
 )
 const source = computed(() => sources.value.find((e) => e.slot === from.value))
+const targets = computed(() => {
+  const entry = source.value
+  if (!entry) return []
+  return active.value.filter(
+    (e) => e.slot !== entry.slot && (hasRecords(entry) || entry.role_targets?.includes(e.slot)),
+  )
+})
 const target = computed(() => targets.value.find((e) => e.slot === to.value))
+const roleNotice = computed(() => {
+  const entry = source.value
+  if (!entry?.role_facts) return ''
+  if (!target.value)
+    return hasRecords(entry)
+      ? '角色生活事实只跟随原宿主人格，不会转给其他人格。'
+      : '此来源只有角色生活事实，只能选择原宿主人格。'
+  return entry.role_targets?.includes(target.value.slot)
+    ? '目标是原宿主人格，仅接续原本属于它的角色生活事实。'
+    : '只重新绑定普通记录。角色生活事实不会转给目标人格。'
+})
 const needsConsent = computed(() => target.value && occupied(target.value))
 const ready = computed(() => source.value && target.value && (!needsConsent.value || separate.value))
 watch(from, () => {
@@ -66,7 +95,9 @@ async function apply() {
     b = target.value
   if (!a || !b || !ready.value || mutation.value) return
   const notice = [
-    '将「' + option(a).label + '」的 ' + counts(a) + ' 绑定到「' + b.name + '」，涉及所有用户和会话',
+    '将「' + option(a).label + '」重新绑定到「' + b.name + '」，涉及所有用户和会话',
+    '来源现有 ' + counts(a),
+    roleNotice.value,
     '记忆标识「' + a.slot + '」保持不变',
     '原访问范围、来源、用户授权和保留期限继续有效',
     a.active ? '原人格将从空白开始记录新对话' : '',
@@ -110,7 +141,7 @@ async function apply() {
       v-else-if="!sources.length"
       compact
       title="暂无可绑定的数据"
-      hint="采集消息、建立档案或写入记忆后即可选择来源"
+      hint="可绑定的来源需有记忆、来源标识、人物档案，或可由原宿主人格接续的角色生活事实"
     />
     <div v-else class="stack">
       <div class="pair">
@@ -154,7 +185,12 @@ async function apply() {
             <dt>人物档案</dt>
             <dd>{{ source ? numberText(source.profiles) : '—' }}</dd>
           </div>
+          <div>
+            <dt>角色生活事实</dt>
+            <dd>{{ source?.role_facts != null ? numberText(source.role_facts) : '—' }}</dd>
+          </div>
         </dl>
+        <p v-if="roleNotice" class="notice info">{{ roleNotice }}</p>
         <p v-if="source" class="hint">
           记忆标识「{{ source.slot }}」保持不变，来源、访问范围和有效期不变<span v-if="source.active"
             >。原人格之后会从空白开始记录</span
@@ -218,7 +254,7 @@ async function apply() {
 }
 .totals {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 12px;
 }
 .totals dt {
@@ -229,9 +265,10 @@ async function apply() {
   font-size: 19px;
   font-weight: 650;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
   margin-top: 4px;
 }
-@media (max-width: 500px) {
+@media (max-width: 620px) {
   .pair {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -239,7 +276,7 @@ async function apply() {
     display: none;
   }
   .totals {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 96px), 1fr));
   }
 }
 </style>

@@ -78,9 +78,15 @@ const pendingFilters = computed(() => {
   const next = proposed.value
   const previous = applied.value
   const keys = Object.keys({ ...next, ...previous }) as (keyof MemoryFilter)[]
-  return keys.some((key) => !Object.is(next[key], previous[key]))
+  // Falling back from a model query sends an explicit false; the form omits it.
+  // Preserve false for "unpinned", which is distinct from no pin filter.
+  return keys.some((key) =>
+    key === 'semantic' ? !!next.semantic !== !!previous.semantic : !Object.is(next[key], previous[key]),
+  )
 })
 function switchPersona() {
+  selected.value = []
+  action.value = ''
   if (!filters.value.semantic && searchForm.value?.checkValidity()) void search()
 }
 const more = ref(false)
@@ -104,6 +110,9 @@ const query = computed(() => ({
   order: order.value,
 }))
 const results = useLoad((signal) => post('memories', query.value, signal))
+// Pagination uses the applied query. Do not repeat paid work after the user
+// has unchecked semantic search or switched to a different pending filter.
+const paidPagingBlocked = computed(() => applied.value.semantic && (results.busy || pendingFilters.value))
 const shown = shallowRef({ timeline: timeline.value, sort: sort.value })
 watch(
   () => results.busy,
@@ -229,7 +238,8 @@ function reverseOrder() {
   void loadPage(1)
 }
 function runBatch() {
-  if (!chosen.value.length || !action.value) return
+  if (pendingPersona.value || results.busy || mutation.value || !chosen.value.length || !action.value)
+    return
   batch.value = { items: chosen.value, action: action.value }
 }
 watch([overview, overviewPoll], ([next, tick], [prev, previousTick]) => {
@@ -249,7 +259,7 @@ watch([overview, overviewPoll], ([next, tick], [prev, previousTick]) => {
     next.recent[0]?.id !== prev.recent[0]?.id ||
     next.recent[0]?.updated_at !== prev.recent[0]?.updated_at
   )
-    void results.run(true)
+    void loadPage(page.value)
 })
 watch([changed, refreshing], () => {
   // Repeating a semantic query after an edit would silently start a paid call.
@@ -473,7 +483,7 @@ watch([changed, refreshing], () => {
           </UiButton>
           <Choice
             v-model="size"
-            :disabled="applied.semantic && results.busy"
+            :disabled="paidPagingBlocked"
             aria-label="每页条数"
             @change="loadPage(1)"
             :options="[10, 20, 50, 100].map((n) => ({ value: n, label: n + ' 条/页' }))"
@@ -498,7 +508,7 @@ watch([changed, refreshing], () => {
             type="checkbox"
             v-model="chosenAll"
             :indeterminate="!!selected.length && !chosenAll"
-            :disabled="!items.length || results.busy"
+            :disabled="!items.length || results.busy || pendingPersona || mutation"
             aria-label="选择当前页"
           />本页</label
         >
@@ -528,7 +538,13 @@ watch([changed, refreshing], () => {
           class="btn primary"
           type="button"
           @click="runBatch"
-          :disabled="!action || (action === 'merge' && chosen.length < 2)"
+          :disabled="
+            mutation ||
+            pendingPersona ||
+            results.busy ||
+            !action ||
+            (action === 'merge' && chosen.length < 2)
+          "
         >
           执行
         </UiButton>
@@ -553,7 +569,7 @@ watch([changed, refreshing], () => {
         :class="{ timeline: shown.timeline }"
         class="entries"
         :aria-busy="results.busy"
-        :inert="results.busy"
+        :inert="results.busy || pendingPersona || mutation"
       >
         <template v-for="(m, i) of items" :key="m.id">
           <h3 class="group-title" v-if="shown.timeline && groupDate(i)">
@@ -567,6 +583,7 @@ watch([changed, refreshing], () => {
         :page="page"
         :total="results.value.total"
         :size="size"
+        :busy="paidPagingBlocked"
         @change="loadPage"
       />
     </section>

@@ -53,6 +53,7 @@ Expand **模型与任务 → 模型状态** to inspect extraction, embedding, re
 - **Reported facts.** If Xiaolin says that Xiaozhou avoids spicy food, Xiaolin is the speaker (**发言者**) and Xiaozhou is the subject (**当事人**). Check whether Xiaozhou confirmed this before treating it as a personal preference.
 - **Plans.** Compare the current status, message time, event date and deadline. A planned date alone cannot establish that an event took place.
 - **Shared events.** Use **来源与会话** to check each participant, the name used at the time and the timestamp. The drawer also shows validity, confidence, a decay estimate and the most recent recall reason.
+- **Edited events.** A revised event summary keeps verified speaker links. A window note marked **窗口记忆 · 已修订** only identifies the conversation window. It cannot establish who said a particular line.
 
 ### Create, edit and remove
 
@@ -79,7 +80,11 @@ Expand **模型与任务 → 模型状态** to inspect extraction, embedding, re
 
 Group-public records remain available in their own group. Explicit restrictions still apply.
 
-- [**人格绑定**](../images/personas.webp). A rename follows the same AstrBot record. For a recreated persona, choose the original memory source and current target. Check version, pending task and profile counts first. Binding covers all users and conversations of that persona. Existing target history remains separate as **未绑定**.
+- [**人格绑定**](../images/personas.webp). A rename follows the same AstrBot record. For a recreated persona, choose the original memory source and current target. Review the versions, pending messages, profiles and role facts for all users and conversations.
+  - Confirm that the target's old history will remain separate as **未绑定**, even if it contains only role facts.
+  - Only the original host persona can resume its role facts. Moving chat memories to another persona keeps the original character's experiences separate.
+
+If another window changes a selected memory or profile, refresh and review the new values before saving. A version conflict cancels the entire batch.
 - [**清理记忆**](../images/cleanup.webp). Choose at least a user, persona or source session. You can narrow the selection by platform, adapter and bot. Click **预览清理范围** and verify IDs, memories, pending messages and profile counts. Preview again after changing filters. Enter **清理** to delete permanently.
 - **导出** downloads a JSON or JSONL selection or filtered results up to 64 MiB. Select semantic results explicitly. **导入** accepts 1–100 records up to 1 MiB as new entries. Preview skips archived, invalid or superseded rows and rows with no state. Check the identity and scope. Use database backups to restore original IDs, versions and evidence.
 
@@ -200,6 +205,7 @@ Save pending edits before opening [maintenance](../images/maintenance.webp). Che
 
 - **刷新诊断** shows the extraction queue, failed messages and capacity. **最近处理** keeps the last 32 events in memory and clears on reload. Search for `YunJian model` in AstrBot logs when diagnosing provider calls.
 - **后台任务** lists recent jobs by update time. Open a job for selected, new, merged, failed and skipped candidates. A successful retry leaves historical failure counts intact.
+- **提取上下文超限** stops automatic retries and keeps the full window until its sources expire. Shorten the extraction prompt or choose a model with a larger context, then retry the job manually.
 
 **立即备份** creates a server-side backup. To restore, select a backup and enter **恢复**. Backups may contain deleted text. Keep administrator access, exports and backups private.
 

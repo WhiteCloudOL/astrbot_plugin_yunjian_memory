@@ -33,6 +33,16 @@ ENTITY_KINDS = ("person", "event", "place", "project", "topic", "relation")
 LIVE = "state NOT IN ('superseded','expired','deleted')"
 
 
+def composite_sql(alias: str) -> str:
+    """Match notes whose sources describe parts of one event, not alternatives."""
+    if not alias.isidentifier():
+        raise ValueError("Invalid alias")
+    return (
+        f"({alias}.kind='summary' OR {alias}.source IN "
+        "('window','admin_window','admin_summary'))"
+    )
+
+
 def insert(conn: sqlite3.Connection, table: str, values: Row) -> int:
     """Insert an internally constructed row. No keys come from model or client objects."""
     if table not in {"memories", "evidence", "usage"} or not all(
@@ -245,14 +255,34 @@ def strengthen(
         )
 
 
-def _replace_old(conn: sqlite3.Connection, old: Row, at: float, now: float) -> None:
+def retire_version(
+    conn: sqlite3.Connection,
+    old: Row,
+    at: float,
+    now: float,
+    *,
+    replacement: int | None = None,
+) -> None:
+    """Retire an old claim and the summaries that depended on it.
+
+    Args:
+        conn: Serialized writer in the caller's transaction.
+        old: Previously authorized memory row.
+        at: Validity boundary of the replacement.
+        now: Time of the revision.
+        replacement: Result of a merge that may share the same source IDs.
+    """
+    # Processed evidence expires before summaries. The durable source IDs
+    # also cover a synopsis that never claimed a particular quoted fragment.
+    # Two scenes sharing one turn are siblings, not revisions of each other.
     conn.execute(
         "UPDATE memories SET state='superseded',valid_to=?,updated_at=?,revision=revision+1 "
-        "WHERE id=? OR (kind='summary' AND id IN ("
-        " SELECT b.memory_id FROM memory_evidence a JOIN memory_evidence b"
-        " ON a.evidence_id=b.evidence_id WHERE a.memory_id=?"
-        ") AND state NOT IN ('superseded','expired'))",
-        (at, now, old["id"], old["id"]),
+        "WHERE id=? OR (family IN ("
+        " SELECT d.family FROM memory_sources a JOIN memory_sources b ON a.uid=b.uid"
+        " JOIN memories f ON f.id=a.memory_id JOIN memories d ON d.id=b.memory_id"
+        f" WHERE a.memory_id=? AND NOT {composite_sql('f')} AND {composite_sql('d')}"
+        ") AND id IS NOT ? AND state NOT IN ('superseded','expired'))",
+        (at, now, old["id"], old["id"], replacement),
     )
 
 
@@ -468,7 +498,7 @@ def remember(
                 previous["scope"] == "session"
                 and prior.source_session_id != who.source_session_id
             )
-            or previous["state"] in {"superseded", "expired"}
+            or lifecycle(previous, now, config) in {"superseded", "expired", "deleted"}
         ):
             raise ValueError("历史版本不可修改")
         if previous["valid_from"] > effective:
@@ -483,6 +513,8 @@ def remember(
             else None
         )
         for old in _candidates(conn, who, audience, draft, key):
+            if old["source"] in ("admin_summary", "admin_window"):
+                continue
             if (old["source"] == "window") != bool(draft.window_ids):
                 # A general synopsis cannot reinforce a verified statement,
                 # inherit its quotations or make it dependent on this window.
@@ -525,7 +557,7 @@ def remember(
                     "UPDATE memories SET family=? WHERE family=?",
                     (family, old["family"]),
                 )
-            _replace_old(conn, old, effective, now)
+            retire_version(conn, old, effective, now)
     if duplicate:
         mid = duplicate["id"]
         strengthen(
@@ -546,6 +578,17 @@ def remember(
         state = "expired" if end is not None and end <= now else "active"
         if historic:
             state = "superseded"
+        # A human correction is not consent to unarchive a hidden record.
+        manual_archive = bool(previous and previous.get("manual_archive"))
+        if manual_archive and state == "active":
+            state = "archived"
+        # The original summary may be pruned while a human revision survives.
+        # Keep the kind of attribution separate from the editable category.
+        if previous and source_kind == "admin":
+            if previous["source"] in ("window", "admin_window"):
+                source_kind = "admin_window"
+            elif previous["source"] in ("summary", "admin_summary"):
+                source_kind = "admin_summary"
         mid = insert(
             conn,
             "memories",
@@ -566,6 +609,7 @@ def remember(
                 "polarity": draft.polarity,
                 "plan_status": draft.plan_status,
                 "state": state,
+                "manual_archive": int(manual_archive),
                 "pinned": int(draft.pinned),
                 "importance": draft.importance,
                 "confidence": draft.confidence,
@@ -635,6 +679,16 @@ def remember(
         "INSERT OR IGNORE INTO memory_sources(memory_id,uid) VALUES (?,?)",
         ((mid, row["uid"]) for row in refs),
     )
+    if previous and (
+        source_kind in ("admin_window", "admin_summary")
+        or previous["kind"] == draft.kind == "summary"
+    ):
+        # A revised synopsis can outlive its predecessor. Carry only the
+        # revocation dependencies, never claim old quotations for new prose.
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_sources SELECT ?,uid FROM memory_sources WHERE memory_id=?",
+            (mid, previous["id"]),
+        )
     if topic_sources:
         conn.executemany(
             "INSERT OR IGNORE INTO memory_topics(token,memory_id,uid) VALUES (?,?,?)",
@@ -748,7 +802,7 @@ def stage_erasure(
     if not replay:
         conn.execute(
             "INSERT OR IGNORE INTO wipe SELECT m.id FROM memory_evidence l JOIN memories m ON m.id=l.memory_id "
-            "WHERE l.evidence_id IN fragments AND m.kind<>'summary'"
+            f"WHERE l.evidence_id IN fragments AND NOT {composite_sql('m')}"
         )
     conn.execute(
         "INSERT OR IGNORE INTO wipe SELECT id FROM memories WHERE family IN "
@@ -757,22 +811,20 @@ def stage_erasure(
     conn.execute(
         "INSERT OR IGNORE INTO fragments SELECT l.evidence_id FROM memory_evidence l "
         "JOIN memories m ON l.memory_id=m.id WHERE m.id IN wipe AND "
-        "(m.kind<>'summary' OR NOT EXISTS (SELECT 1 FROM memory_evidence other "
+        f"(NOT {composite_sql('m')} OR NOT EXISTS (SELECT 1 FROM memory_evidence other "
         "WHERE other.evidence_id=l.evidence_id AND other.memory_id NOT IN wipe))"
     )
+    # Use durable dependencies even after evidence retention. Only follow
+    # fact -> synopsis edges. Following them backwards could erase unrelated
+    # facts or summaries from other messages in the same conversation.
     conn.execute(
-        "INSERT OR IGNORE INTO wipe SELECT id FROM memories WHERE family IN "
-        "(SELECT family FROM memories WHERE kind='summary' AND id IN "
-        "(SELECT memory_id FROM memory_evidence WHERE evidence_id IN fragments))"
+        "INSERT OR IGNORE INTO wipe SELECT id FROM memories WHERE family IN ("
+        " SELECT m.family FROM memory_sources d JOIN memories m ON m.id=d.memory_id "
+        f" WHERE {composite_sql('m')} AND d.uid IN ("
+        "  SELECT uid FROM evidence WHERE id IN fragments "
+        "  UNION SELECT s.uid FROM memory_sources s JOIN memories f ON f.id=s.memory_id "
+        f"  WHERE f.id IN wipe AND NOT {composite_sql('f')}))"
     )
-    # A window synopsis has opaque dependencies only. Erasing any of its
-    # inputs invalidates it, but erasing it must not erase the entire chat.
-    if not replay:
-        conn.execute(
-            "INSERT OR IGNORE INTO wipe SELECT m.id FROM fragments f "
-            "JOIN evidence e ON e.id=f.id JOIN memory_sources s ON s.uid=e.uid "
-            "JOIN memories m ON m.id=s.memory_id WHERE m.source='window'"
-        )
     conn.execute(
         "INSERT OR IGNORE INTO wipe_profiles SELECT p.owner_id,p.persona_id FROM profiles p "
         "WHERE (p.owner_id,p.persona_id) IN "
@@ -809,17 +861,34 @@ def discard_fragments(
         "INSERT OR REPLACE INTO erasures SELECT 'evidence',uid,? FROM evidence WHERE id IN fragments",
         (now,),
     )
-    # Invalidate any lease containing a revoked message. Requeue surviving
-    # unprocessed messages in that batch so a partial wipe cannot strand them.
+    # Invalidate leases containing a revoked source. A fresh window can return
+    # to its buffer, but keep earlier failures, backoff and terminal states on
+    # the surviving prefix. Otherwise a withdrawal silently grants more calls.
+    affected = "SELECT job_id FROM evidence WHERE id IN fragments"
     conn.execute(
         "INSERT OR REPLACE INTO buffers SELECT DISTINCT bucket,? FROM pending_window "
-        "WHERE job_id IN (SELECT job_id FROM evidence WHERE id IN fragments) "
+        f"WHERE job_id IN ({affected}) "
         "AND processed=0 AND id NOT IN fragments",
         (now,),
     )
     conn.execute(
-        "DELETE FROM jobs WHERE id IN (SELECT job_id FROM evidence WHERE id IN fragments) "
-        "AND state IN ('running','pending','failed')"
+        f"DELETE FROM jobs WHERE id IN ({affected}) "
+        "AND state IN ('running','pending','failed') AND ("
+        " (error='' AND ((state='pending' AND attempts=0) OR (state='running' AND attempts=1))) OR "
+        " NOT EXISTS (SELECT 1 FROM evidence WHERE job_id=jobs.id AND processed=0 "
+        " AND id NOT IN fragments))"
+    )
+    conn.execute(
+        "UPDATE jobs SET state='pending',ticket='',attempts=max(0,attempts-1),"
+        f"updated_at=?,ready_at=? WHERE state='running' AND id IN ({affected})",
+        (now, now),
+    )
+    conn.execute(
+        "UPDATE job_reports SET (total,first_at,last_at)=("
+        " SELECT count(*),min(at),max(at) FROM evidence WHERE job_id=job_reports.job_id "
+        " AND processed=0 AND id NOT IN fragments) "
+        f"WHERE job_id IN ({affected}) AND job_id IN "
+        "(SELECT id FROM jobs WHERE state IN ('pending','failed'))"
     )
     conn.execute(
         "DELETE FROM buffers WHERE thread IN (SELECT bucket FROM pending_window WHERE id IN fragments) "
@@ -860,12 +929,22 @@ def erase_staged(conn: sqlite3.Connection) -> int:
     conn.execute(
         "INSERT OR IGNORE INTO erasures SELECT 'evidence',uid,? FROM memory_sources "
         "WHERE memory_id IN wipe "
-        "AND memory_id NOT IN (SELECT id FROM memories WHERE id IN wipe AND source='window') "
+        "AND memory_id NOT IN (SELECT id FROM memories WHERE id IN wipe AND source IN ('window','admin_window')) "
         "AND NOT EXISTS (SELECT 1 FROM memory_sources other WHERE other.uid=memory_sources.uid "
         "AND other.memory_id NOT IN wipe)",
         (now,),
     )
     discard_fragments(conn)
+    # The final attribution may outlive the raw message. Drop only addresses
+    # with neither a retained receipt nor an independent surviving claim.
+    for table in ("turn_links", "onebot_links"):
+        conn.execute(
+            f"DELETE FROM {table} WHERE uid IN ("
+            " SELECT s.uid FROM memory_sources s WHERE s.memory_id IN wipe "
+            " AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.uid=s.uid) "
+            " AND NOT EXISTS (SELECT 1 FROM memory_sources other "
+            " WHERE other.uid=s.uid AND other.memory_id NOT IN wipe))"
+        )
     removed = conn.execute("DELETE FROM memories WHERE id IN wipe").rowcount
     for table in ("wipe", "wipe_profiles"):
         conn.execute(f"DELETE FROM {table}")

@@ -86,6 +86,22 @@ async def test_role_context_distinguishes_check_ins_tasks_and_other_people(tmp_p
 
         assert "玻璃杯" in await recall("你最近都忙什么呢？")
         assert "玻璃杯" in await recall("最近你都干了啥？")
+        assert "玻璃杯" in await recall("rain，你最近都做了什么？")
+        assert "玻璃杯" in await recall("rain最近忙什么呢？")
+        assert "玻璃杯" in await recall("rain的玻璃杯怎么样了？")
+        assert "玻璃杯" in await recall("你是怎么打磨玻璃杯的？")
+        assert "玻璃杯" in await recall("上回的玻璃杯后来怎么样了？")
+        for question in (
+            "这个群里有人提过玻璃杯吗？",
+            "小夏把玻璃杯放进展示柜了吗？",
+            "阿澈的玻璃杯怎么样了？",
+            "rain，阿澈的玻璃杯怎么样了？",
+            "rainy的玻璃杯怎么样了？",
+            "你知道如何打磨玻璃杯吗？",
+            "玻璃杯和陶瓷杯有什么区别？",
+            "玻璃杯可以放进微波炉吗？",
+        ):
+            assert not await recall(question), question
         assert not await recall("你最近能帮我写代码吗？")
         assert not await recall("你知道他最近做了什么吗？")
         assert not await recall("群主做的玻璃杯怎么样？")
@@ -153,6 +169,13 @@ async def test_role_project_recall_requires_topic_and_preserves_dates(timeline):
     result = await recall(follow)
     assert "釉裂" in result and "一圈淡青" in result
     assert "釉裂" not in await recall(follow, start=now - 300)
+    for question in (
+        "你今天是怎么过的？",
+        "1月17日你都做了什么？",
+        "What did you do today?",
+    ):
+        current = await recall(question)
+        assert "一圈淡青" in current and "釉裂" not in current, question
 
 
 async def test_role_habit_queries_sample_only_distinct_recent_local_activity_days(

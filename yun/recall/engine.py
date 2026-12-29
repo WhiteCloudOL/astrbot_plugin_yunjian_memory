@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import math
 import sqlite3
 import time
@@ -14,10 +13,10 @@ from typing import TYPE_CHECKING, Any
 from ..access import Access, Identity, digest
 from ..config import DEFAULTS, recall_timeout
 from ..prompts import context_header, verification_prompt
-from ..write import clean, lifecycle
+from ..write import clean, decode_response, lifecycle
 from ..write.dates import local_time
 from .cache import Cache
-from .groups import group_query
+from .groups import GroupSource, group_query
 from .query import _CALENDAR, Query, analyze, date_followup
 from .retrieve import Hit, Paths, Records, hydrate, primary, secondary
 from .selection import Candidate, conflicts, fuse, select
@@ -232,7 +231,7 @@ class RecallEngine:
         follow = date_followup(question or text, recent) if recent else None
         if follow:
             text, question = follow[0], ""
-        source = ("", text, "")
+        source = GroupSource("", text, "")
         if (
             access.valid
             and not access.admin
@@ -247,7 +246,7 @@ class RecallEngine:
                 group_id=group_id,
                 other_sessions=other_sessions,
             )
-        target, topic, user_question = source or ("", "", "")
+        target, topic, user_question, scope = source or GroupSource("", "", "")
         if follow and source and topic:
             # Resolve a possible group-only switch first, then replace the old
             # calendar window instead of concatenating two conflicting dates.
@@ -261,12 +260,13 @@ class RecallEngine:
             recent=recent,
             now=when,
             limit=effective if source is not None else 0,
-            explicit=explicit or bool(target),
+            explicit=explicit or bool(target or scope),
             start=start,
             end=end,
             speaker=speaker,
             other_sessions=other_sessions,
             group_id=target,
+            group_scope=scope,
             # Tool-generated keywords can omit the person in the question.
             # A verified member already supplies a stricter source filter.
             user_question="" if participant else user_question or question,
@@ -310,7 +310,9 @@ class RecallEngine:
             "stages": {"意图识别": round((time.perf_counter() - began) * 1000, 3)},
         }
         interactive = deadline is not None
-        if interactive and (q.third_party or q.named_subject or q.intent == "无需回忆"):
+        if interactive and (
+            source is None or q.third_party or q.named_subject or q.intent == "无需回忆"
+        ):
             result["skip_fallback"] = True
         if source is None:
             result["miss_reason"] = "group_unresolved"
@@ -391,6 +393,7 @@ class RecallEngine:
             q.other_sessions,
             q.group_id,
             q.group_only,
+            q.other_groups,
             q.participant,
             q.own_reply,
             q.excluded,
@@ -613,6 +616,10 @@ class RecallEngine:
                 reviewed = await model_call(
                     lambda: self._verify(access, q, available[:8], lab, cache)
                 )
+                if interactive:
+                    # A valid review is final even when it kept no candidates.
+                    # A partner keyword lookup must not undo that decision.
+                    result["skip_fallback"] = True
             except TimeoutError:
                 result["online_timeout"] = True
                 errors.append("深度模型超时，保留已完成的检索结果")
@@ -645,7 +652,6 @@ class RecallEngine:
             selected, context = select(
                 q,
                 ranked_rows,
-                now=reference,
                 reviewed=reviewed,
                 header=header,
             )
@@ -723,7 +729,7 @@ class RecallEngine:
                 for c in kept:
                     c.row["state"] = states[c.doc]
                     c.reason = c.rendered = ""
-                chosen, final["text"] = select(q, kept, now=finished, header=header)
+                chosen, final["text"] = select(q, kept, header=header)
         final["selected"] = [{**c.explain(), "rendered": c.rendered} for c in chosen]
         final["tokens"] = count_tokens(final["text"])
         stamp("联合选择")
@@ -841,7 +847,7 @@ class RecallEngine:
             )
             if count_tokens(answer) > 512:
                 raise ValueError("Oversized verification result")
-            value = json.loads(answer)
+            value = decode_response(answer)
             if (
                 not isinstance(value, dict)
                 or set(value) != {"keep"}

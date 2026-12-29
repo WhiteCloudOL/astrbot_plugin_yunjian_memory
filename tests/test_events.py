@@ -72,6 +72,90 @@ async def test_questions_and_reports_cannot_replace_personal_preferences(group):
     assert [(d.evidence_ids, d.value) for d in drafts] == [((3,), "红茶")]
 
 
+async def test_profile_slots_need_the_speakers_own_value_not_a_neighboring_turn():
+    rows = [
+        Message(8, "我现在住在杭州。", AT, identity=ASK, label="团子"),
+        Message(9, "我现在住在深圳。", AT + 1, identity=HELP, label="阿澈"),
+        Message(10, "我喜欢果汁，阿澈喜欢咖啡。", AT + 2, identity=ASK, label="团子"),
+        Message(11, "在游戏里，我叫白露。", AT + 3, identity=ASK, label="团子"),
+        Message(12, "常用的是 ＶＳ Code。", AT + 4, identity=HELP, label="阿澈"),
+    ]
+    city = {"kind": "profile", "attribute": "profile.city", "value": "深圳"}
+    drink = {"kind": "preference", "attribute": "preference.drink", "evidence": [3]}
+    items = [
+        dict(city, evidence=[1], note="住在深圳"),
+        dict(city, evidence=[2], note="住在深圳"),
+        dict(drink, value="果汁", note="喜欢果汁"),
+        dict(drink, value="咖啡", note="喜欢咖啡"),
+        dict(city, attribute="profile.name", evidence=[4], value="白露", note="叫白露"),
+        dict(
+            drink,
+            attribute="preference.tool",
+            evidence=[5],
+            value="VSCode",
+            note="常用 VSCode",
+        ),
+    ]
+
+    async def model(_):
+        return json.dumps({"facts": items})
+
+    stats = ExtractionStats()
+    drafts = await extract(rows, CFG, model, stats=stats)
+    assert [(d.evidence_ids, d.value) for d in drafts] == [
+        ((9,), "深圳"),
+        ((10,), "果汁"),
+        ((12,), "VSCode"),
+    ]
+    assert stats.reasons == {"identity": 3}
+    # Incorrect personal claims alone are final decisions, not malformed JSON.
+    items[:] = items[:1]
+    assert not await extract(rows, CFG, model)
+
+
+async def test_partial_quotation_fallback_tracks_only_the_selected_speaker(db):
+    def start(c):
+        assert queue.capture(c, ASK, "a", "我买了台相机", AT, CFG, label="小何")
+        assert queue.capture(c, HELP, "b", "我参加了手作展", AT + 1, CFG, label="小云")
+        assert queue.schedule(c, ASK.window, AT + 2, CFG, force=True)
+        return queue.claim(c, extraction=True, now=AT + 2, config=CFG)
+
+    async def model(_):
+        return json.dumps(
+            {
+                "facts": [
+                    {
+                        "kind": "episode",
+                        "evidence": 2,
+                        "quote": "参加手作展",
+                        "note": "@{u-2}参加了手作展",
+                    }
+                ]
+            }
+        )
+
+    job = await db.write(start)
+    [item] = await extract(job["messages"], CFG, model)
+    assert not item.evidence_ids and item.window_ids == (job["messages"][1].id,)
+
+    def verify(c):
+        refs = [row[0] for row in c.execute("SELECT uid FROM evidence ORDER BY id")]
+        assert queue.commit_batch(c, job, [item], CFG, now=AT + 3) == 1
+        record = c.execute("SELECT * FROM memories").fetchone()
+        assert Identity.from_row(record) == HELP
+        assert (record["source"], record["subject"], record["text"]) == (
+            "window",
+            "context",
+            "小云参加了手作展",
+        )
+        assert not c.execute("SELECT 1 FROM memory_evidence").fetchone()
+        assert not c.execute("SELECT 1 FROM event_participants").fetchone()
+        assert revoke(c, refs[:1]) == 0
+        assert revoke(c, refs[1:]) == 1
+
+    await db.write(verify)
+
+
 async def test_group_impression_distinguishes_both_speakers_with_the_same_nickname(db):
     asker = replace(ASK, platform_id="aiocqhttp", user_id="11111")
     helper = replace(asker, user_id="22222")

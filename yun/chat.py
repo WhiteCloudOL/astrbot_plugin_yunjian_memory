@@ -25,7 +25,8 @@ TOOLS = {
     "yunjian_update_memory": "tool_update",
 }
 _CORRECTION = re.compile(
-    r"^(?:我)?(?:现在|目前|其实|已经|再也)?(?:不再|不[喝吃用]|不喜欢|改[喝吃用叫]|换[成用])"
+    r"^(?:我)?(?:现在|目前|最近|这阵子|从今天起|以后|其实|已经|再也){0,2}"
+    r"(?:不再|不[喝吃用]|不喜欢|改[喝吃用叫]|换[成用])"
     r"|(?:更正|纠正|说错了|记错了|请把.+改成)"
 )
 _GROUP_REPAIR = re.compile(
@@ -42,16 +43,17 @@ _IMPRESSION_FOLLOWUP = re.compile(
     r"|用(?:你|聊天)?的?印象)(?:吧|吗|呀|呢|啊|了)?"
 )
 _MEMBER_FACT = re.compile(
-    r"(?:那|那么)?(?:你还记得|还记得|你知道|知道|记得)?"
+    r"(?:那|那么)?(?:请问|你觉得|帮我查一下|你?还?记得|你?知道)?"
     r"(?:他|她|对方|这位|那位)?的?"
-    r"(?P<topic>(?:平时|通常|最|比较|一般)?(?:喜欢|爱喝|爱吃|常喝|常吃|偏好|口味|"
-    r"爱好|生日|职业|住在|常用).{0,16}(?:什么|哪[天里个儿种款]|几[月号]|哪些|啥|呢|吗)"
-    r"(?:来着|呀|啊|呢|吗|几号)?)"
+    r"(?P<topic>(?:平时|通常|最|比较|一般){0,2}(?:喜欢|爱喝|爱吃|常喝|常吃|偏好|口味|"
+    r"兴趣|爱好|生日|职业|家乡|住在|常用)[^我咱你他她]{0,16}?"
+    r"(?:(?:什么|哪一?[天里个儿种款些类]|几[月号]|啥|还是)[^我咱你他她]{0,10}|呢|吗)"
+    r"(?:来着|呀|啊|呢|吗|嘛){0,2}|生日|职业|爱好|兴趣|口味|偏好)"
 )
 _OTHER_PERSON = re.compile(r"(?<!其)[他她]|这位|那位|对方|这人|群友")
 _GROUP_ROLE = re.compile(r"群主|群管理员")
 _DECLINE = re.compile(
-    r"(?:别|不用|不要|不许|不必|无需|禁止|请勿|停止)(?:再|去|继续|帮我|给我|主动|自动|尝试){0,4}"
+    r"(?:(?<![分特个区辨])别|不用|不要|不许|不必|无需|禁止|请勿|停止)(?:再|去|继续|帮我|给我|主动|自动|尝试){0,4}"
     r"(?:查|翻|搜|调|读|访问|使用|用|参考|提取|检索|回忆).{0,12}(?:记忆|记录|历史|往事|以前|过去|云笺)"
 )
 
@@ -197,10 +199,13 @@ async def request(memory: Memory, event: Any, req: Any, *, deadline: float) -> N
     provider = arrival.provider
     if not isinstance(provider, str) or not provider:
         try:
-            provider = await memory.context.get_current_chat_provider_id(
+            selected = await memory.context.get_current_chat_provider_id(
                 who.source_session_id
             )
-        except Exception:
+            provider = selected if isinstance(selected, str) else ""
+        except (Exception, asyncio.CancelledError):
+            if (task := asyncio.current_task()) and task.cancelling():
+                raise
             provider = ""
     turn = Turn(who.thread, digest(who.thread, key), provider, memory.epoch)
     event.set_extra(TURN, turn)

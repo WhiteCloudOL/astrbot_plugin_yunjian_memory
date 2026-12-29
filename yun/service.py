@@ -5,6 +5,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AsyncExitStack
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +15,7 @@ from . import queue, role_life
 from .access import Access, Identity, digest, require_host_access
 from .backup import Backups
 from .config import nested, repair_native, validate, version
-from .db import Database
+from .db import Database, join_critical
 from .ledger import Ledger
 from .origin import HostTurn
 from .personas import Directory, catalog, rebind
@@ -122,13 +123,16 @@ class Memory:
                         )
                     ]
                 )
+                await self.scheduler.start()
+                for adapter, bot in accounts:
+                    self.qq.warm(adapter, bot)
+                self.ready = True
             except BaseException:
-                await self.db.close()
+                try:
+                    await join_critical(asyncio.create_task(self._stop()))
+                finally:
+                    await self.db.close()
                 raise
-            self.ready = True
-            await self.scheduler.start()
-            for adapter, bot in accounts:
-                self.qq.warm(adapter, bot)
             logger.info("YunJian storage ready (FTS5=%s)", self.db.fts)
             self.activity.debug(
                 "activity ready auto_capture=%s batch_messages=%d batch_chars=%d idle_s=%d model_timeout_s=%d",
@@ -234,15 +238,16 @@ class Memory:
         self.ready = False
         self.invalidate()
         self.provider.closed = True
-        await self.qq.stop()
-        await self.scheduler.stop()
-        await self.engine.stop()
+        async with AsyncExitStack() as cleanup:
+            cleanup.push_async_callback(self.engine.stop)
+            cleanup.push_async_callback(self.scheduler.stop)
+            cleanup.push_async_callback(self.qq.stop)
 
     async def close(self) -> None:
         """Stop background operations before closing the writer and readers."""
         async with self._lock:
             try:
-                await self._stop()
+                await join_critical(asyncio.create_task(self._stop()))
             finally:
                 await self.db.close()
 
@@ -256,79 +261,93 @@ class Memory:
                 or current != version(validate(self.native, native=True))
             ):
                 raise ValueError("配置已变化，请刷新后重试")
-            old = self.config
-            # A retrieval change revokes readers without disturbing active extraction.
-            retrieval = ("default_scope",)
-            live = {
-                key: updated[key]
-                for key in (*retrieval, "activity_log", "commands_enabled")
-            }
-            in_place = {**old, **live} == updated
-            if not in_place:
-                await self._stop()
+            # A disconnected dashboard must not interrupt the host disk write
+            # or strand the plugin halfway through a worker generation change.
+            await join_critical(asyncio.create_task(self._apply_settings(updated)))
+
+    async def _apply_settings(self, updated: dict[str, Any]) -> None:
+        old = self.config
+        # A retrieval change revokes readers without disturbing active extraction.
+        retrieval = ("default_scope",)
+        live = {
+            key: updated[key]
+            for key in (*retrieval, "activity_log", "commands_enabled")
+        }
+        in_place = {**old, **live} == updated
+        if not in_place:
+            await self._stop()
+        snapshot = nested(updated)
+        try:
             try:
-                if not await self.native.save_config_async(nested(updated)):
-                    raise ValueError("配置已被其他操作更新，请刷新")
-                if self.on_restrict and any(
+                committed = await self.native.save_config_async(snapshot)
+            except Exception:
+                # The host merges the candidate before its disk write starts.
+                # Restore only our own failed snapshot, never a newer save.
+                if all(self.native.get(k) == v for k, v in snapshot.items()):
+                    self.native.update(nested(old))
+                raise
+            if not committed:
+                raise ValueError("配置已被其他操作更新，请刷新")
+            if self.on_restrict and any(
+                old[key] != updated[key]
+                for key in (
+                    "deny_users",
+                    "allow_users",
+                    "deny_groups",
+                    "allow_groups",
+                    "isolated_sessions",
+                    "default_scope",
+                    "private_to_group",
+                    "custom_rules",
+                )
+            ):
+                self.on_restrict(updated, "")
+            if in_place:
+                if any(old[key] != updated[key] for key in retrieval):
+                    self.invalidate(cancel_intake=False)
+                old.update(live)
+                self.activity.level = updated["activity_log"]
+            else:
+                self.config = updated
+                if any(
                     old[key] != updated[key]
                     for key in (
-                        "deny_users",
-                        "allow_users",
-                        "deny_groups",
-                        "allow_groups",
-                        "isolated_sessions",
-                        "default_scope",
-                        "private_to_group",
-                        "custom_rules",
+                        "trusted_plugins",
+                        "plugin_api_enabled",
                     )
                 ):
-                    self.on_restrict(updated, "")
-                if in_place:
-                    if any(old[key] != updated[key] for key in retrieval):
-                        self.invalidate(cancel_intake=False)
-                    old.update(live)
-                    self.activity.level = updated["activity_log"]
-                else:
-                    self.config = updated
-                    if any(
-                        old[key] != updated[key]
-                        for key in (
-                            "trusted_plugins",
-                            "plugin_api_enabled",
-                        )
-                    ):
-                        self.integration_generation += 1
-            except BaseException:
-                self.native.update(nested(old))
-                raise
-            finally:
-                if not in_place:
-                    self._generation()
-                    self.ready = True
-                    await self.scheduler.start(
-                        provider_changed=old["extract_provider"]
-                        != self.config["extract_provider"]
-                    )
-            if old["embedding_provider"] != updated["embedding_provider"]:
-                logger.info("YunJian embedding provider changed")
-            else:
-                self.activity.debug("settings updated")
+                    self.integration_generation += 1
+        finally:
+            if not in_place:
+                self._generation()
+                await self.scheduler.start(
+                    provider_changed=old["extract_provider"]
+                    != self.config["extract_provider"]
+                )
+                self.ready = True
+        if old["embedding_provider"] != updated["embedding_provider"]:
+            logger.info("YunJian embedding provider changed")
+        else:
+            self.activity.debug("settings updated")
 
     async def restore(self, name: str) -> None:
         """Quiesce writers and model responses before restoring a verified snapshot."""
         async with self._lock:
             if not self.ready:
                 raise ValueError("插件未就绪")
-            await self._stop()
-            try:
-                self.integration_generation += 1
-                await self.backups.restore(name)
-                await self.ledger.load()
-                await self._load_personas()
-            finally:
-                self._generation()
-                self.ready = True
-                await self.scheduler.start()
+            await join_critical(asyncio.create_task(self._restore(name)))
+
+    async def _restore(self, name: str) -> None:
+        await self._stop()
+        try:
+            self.integration_generation += 1
+            await self.backups.restore(name)
+            await self.ledger.load()
+            await self._load_personas()
+        finally:
+            self._generation()
+            await self.scheduler.start()
+            self.ready = True
 
     async def access(
         self,
@@ -720,6 +739,8 @@ class Memory:
             self.activity.mark("local_fallback" if result["selected"] else "miss")
         if (
             role_context
+            and not result.get("group_filter")
+            and result.get("miss_reason") != "group_unresolved"
             and role_version == self.db.version
             and access.valid
             and role_life.permitted_in_chat(self, access)

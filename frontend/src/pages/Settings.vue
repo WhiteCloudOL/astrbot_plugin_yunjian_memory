@@ -52,7 +52,8 @@ const panels = ref<HTMLElement>()
 const advanced = ref(false)
 const maintenance = ref(route.value.setting === 'maintenance')
 const reviewing = ref(false)
-const previewing = ref(false)
+let previewRequest: AbortController | undefined
+let fileRequest = 0
 const preview = ref<{ title: string; text: string; estimated_tokens: number; counter: string }>()
 const fileInput = ref<HTMLInputElement>()
 const icons: Record<string, typeof Cpu> = {
@@ -183,7 +184,20 @@ const currentPreset = computed(() =>
 watch(changedKeys, (x) => {
   dirty.value = x.length > 0
 })
-onBeforeUnmount(() => (dirty.value = false))
+watch(normalizedDraft, () => {
+  previewRequest?.abort()
+  previewRequest = undefined
+})
+watch([group, query, guiding, maintenance, reviewing, refreshing, route], () => {
+  previewRequest?.abort()
+  previewRequest = undefined
+  fileRequest++
+})
+onBeforeUnmount(() => {
+  previewRequest?.abort()
+  fileRequest++
+  dirty.value = false
+})
 watch(refreshing, async () => {
   if (maintenance.value) return
   originalGuide.value = ''
@@ -282,18 +296,22 @@ async function importConfig(event: Event) {
   const file = input.files?.[0]
   if (!file) return
   input.value = ''
+  const id = ++fileRequest
   try {
-    const values = validateFile(await readJsonFile(file, 1024 * 1024), data.value)
+    const contents = await readJsonFile(file, 1024 * 1024)
+    if (id !== fileRequest || document.querySelector('dialog[open]')) return
+    const values = validateFile(contents, data.value)
     if (
       dirty.value &&
       !(await confirmAction('替换当前草稿？', '导入的设置将替换所有未保存的修改', '替换草稿', true))
     )
       return
+    if (id !== fileRequest) return
     draft.value = values
     if (changedKeys.value.length) review()
     else notify('文件与当前设置一致')
   } catch (e) {
-    notify(explain(e), true)
+    if (id === fileRequest) notify(explain(e), true)
   }
 }
 async function reset() {
@@ -324,8 +342,9 @@ function review() {
   reviewing.value = true
 }
 async function previewPrompt(field: string) {
-  if (previewing.value) return
-  previewing.value = true
+  if (previewRequest) return
+  const request = new AbortController()
+  previewRequest = request
   try {
     const inputs = ['prompt_extract', 'prompt_summary'].includes(field)
       ? [
@@ -339,12 +358,13 @@ async function previewPrompt(field: string) {
         ]
       : [field]
     const values = Object.fromEntries(inputs.map((k) => [k, normalizedDraft.value[k]]))
-    const result = await post('preview_prompt', { field, values })
+    const result = await post('preview_prompt', { field, values }, request.signal)
+    if (request.signal.aborted || document.querySelector('dialog[open]')) return
     preview.value = { title: data.value.schema[field].description, ...result }
   } catch (err) {
-    notify(explain(err), true)
+    if (!request.signal.aborted) notify(explain(err), true)
   } finally {
-    previewing.value = false
+    if (previewRequest === request) previewRequest = undefined
   }
 }
 async function save() {

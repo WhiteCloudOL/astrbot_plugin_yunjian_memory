@@ -108,13 +108,14 @@ def prune_retained_data(conn: sqlite3.Connection, now: float, config: Config) ->
 
 def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) -> None:
     # A high cosine alone can create a related-record link, never a merge.
+    now = time.time()
     for i, j, score in pairs:
         items = [
             dict(r)
             for r in conn.execute(
                 "SELECT * FROM memories WHERE id IN (?,?) AND state IN ('active','fading','dormant') "
-                "ORDER BY valid_from,id",
-                (i, j),
+                "AND valid_from<=? AND (valid_to IS NULL OR valid_to>?) ORDER BY valid_from,id",
+                (i, j, now, now),
             )
         ]
         if len(items) != 2:
@@ -171,8 +172,12 @@ def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) ->
                 (second["id"], first["id"]),
             )
             conn.execute(
-                "UPDATE memories SET state='superseded',valid_to=?,family=? WHERE id=?",
-                (second["valid_from"], second["family"], first["id"]),
+                "UPDATE memories SET state='superseded',valid_to=?,family=?,revision=revision+1,updated_at=? WHERE id=?",
+                (second["valid_from"], second["family"], now, first["id"]),
+            )
+            conn.execute(
+                "UPDATE memories SET revision=revision+1,updated_at=? WHERE id=?",
+                (now, second["id"]),
             )
         elif decision == "related" and score >= 0.85:
             conn.execute(
@@ -241,19 +246,31 @@ async def maintain(
                 (start,),
             )
         ]
+        return ids
+
+    version = db.version
+    ids = await db.read(sample)
+    pairs = []
+    for mid in ids:
+        if db.version != version:
+            break
+        pairs.extend(
+            (mid, other, score) for other, score in await engine.neighbors(mid)
+        )
+
+    def apply(conn: sqlite3.Connection) -> None:
+        # A foreground edit may have committed during any neighbor lookup.
+        # Keep the old cursor in that case and retry this page next time.
+        if db.version != version:
+            return
+        if pairs:
+            _reconcile(conn, pairs)
         conn.execute(
             "INSERT OR REPLACE INTO maintenance VALUES('consolidated',?)",
             (str(ids[-1] if len(ids) == 20 else 0),),
         )
-        return ids
 
-    pairs = []
-    for mid in await db.write(sample, changed=False):
-        pairs.extend(
-            (mid, other, score) for other, score in await engine.neighbors(mid)
-        )
-    if pairs:
-        await db.write(lambda c: _reconcile(c, pairs))
+    await db.write(apply, changed=bool(pairs))
     await backups.prune()
     await inspect_storage(db, engine, repair=True)
     engine.prune()

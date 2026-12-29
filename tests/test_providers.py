@@ -1,6 +1,8 @@
 """Verify quota accounting and service isolation during provider failures."""
 
 import asyncio
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -10,9 +12,14 @@ from yun.providers import ProviderBackoff, Providers, token_report
 from yun.write.types import OutputTruncated
 
 
-async def test_background_extraction_has_its_own_response_deadline(db):
+@pytest.mark.parametrize("suppress_cancel", [False, True])
+async def test_background_extraction_has_its_own_response_deadline(db, suppress_cancel):
     async def slow(**kwargs):
-        await asyncio.sleep(0.08)
+        try:
+            await asyncio.sleep(0.08)
+        except asyncio.CancelledError:
+            if not suppress_cancel:
+                raise
         return SimpleNamespace(role="assistant", completion_text="{}")
 
     model = SimpleNamespace(
@@ -28,6 +35,203 @@ async def test_background_extraction_has_its_own_response_deadline(db):
     assert await provider.complete("window", persona_id="p") == "{}"
     with pytest.raises(TimeoutError):
         await provider.complete("query", persona_id="p", task="deep")
+
+
+async def test_cancel_during_quota_write_releases_unstarted_call(db):
+    """A cancelled reservation must not suppress the next real request."""
+    loop = asyncio.get_running_loop()
+    dispatched = []
+
+    def arrange(c):
+        c.create_function(
+            "cancel_pending", 0, lambda: loop.call_soon_threadsafe(pending.cancel) and 1
+        )
+        c.execute(
+            "CREATE TEMP TRIGGER cancel_quota AFTER INSERT ON quotas BEGIN SELECT cancel_pending(); END"
+        )
+
+    async def submit(**kwargs):
+        dispatched.append(True)
+        return SimpleNamespace(role="assistant", completion_text="{}")
+
+    model = SimpleNamespace(
+        meta=lambda: SimpleNamespace(id="m", model="stub"), text_chat=submit
+    )
+    cfg = {**DEFAULTS, "extract_provider": "m", "daily_calls": 1}
+    provider = Providers(SimpleNamespace(get_all_providers=lambda: [model]), db, cfg)
+    await db.write(arrange)
+    pending = asyncio.create_task(provider.complete("first", persona_id="p"))
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    await db.write(lambda c: c.execute("DROP TRIGGER cancel_quota").rowcount)
+    assert not dispatched
+    assert not await db.read(
+        lambda c: c.execute("SELECT 1 FROM quotas WHERE calls>0").fetchone()
+    )
+    assert not await db.read(
+        lambda c: c.execute(
+            "SELECT value FROM maintenance WHERE key='last_extract_start'"
+        ).fetchone()
+    )
+    assert await provider.complete("retry", persona_id="p") == "{}"
+    assert len(dispatched) == 1
+
+
+async def test_cancelled_upstream_future_is_a_call_failure_not_a_worker_shutdown(db):
+    """An adapter can cancel its own future during a model or connection swap."""
+    upstream = asyncio.get_running_loop().create_future()
+    upstream.cancel()
+    results = iter([upstream, SimpleNamespace(role="assistant", completion_text="{}")])
+
+    async def submit(**kwargs):
+        value = next(results)
+        return await value if isinstance(value, asyncio.Future) else value
+
+    model = SimpleNamespace(
+        meta=lambda: SimpleNamespace(id="m", model="stub"), text_chat=submit
+    )
+    config = {**DEFAULTS, "extract_provider": "m", "extract_interval_ms": 0}
+    provider = Providers(SimpleNamespace(get_all_providers=lambda: [model]), db, config)
+    with pytest.raises(RuntimeError):
+        await provider.complete("first", persona_id="p")
+    assert await provider.complete("second", persona_id="p") == "{}"
+    assert await db.read(
+        lambda c: tuple(
+            c.execute("SELECT sum(calls),sum(success) FROM usage").fetchone()
+        )
+    ) == (2, 1)
+
+
+async def test_slow_accounting_cannot_expire_a_successful_provider_response(db):
+    """The model already answered. A busy writer must not trigger a paid retry."""
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    writes = []
+
+    def block(c):
+        loop.call_soon_threadsafe(started.set)
+        release.wait(2)
+
+    async def submit(**kwargs):
+        writes.append(asyncio.create_task(db.write(block)))
+        await started.wait()
+        loop.call_later(0.2, release.set)
+        return SimpleNamespace(role="assistant", completion_text="{}")
+
+    model = SimpleNamespace(
+        meta=lambda: SimpleNamespace(id="m", model="stub"), text_chat=submit
+    )
+    config = {**DEFAULTS, "extract_provider": "m", "extract_timeout": 0.1}
+    provider = Providers(SimpleNamespace(get_all_providers=lambda: [model]), db, config)
+    try:
+        assert await provider.complete("window", persona_id="p") == "{}"
+    finally:
+        release.set()
+        await asyncio.gather(*writes)
+    assert await db.read(
+        lambda c: tuple(
+            c.execute("SELECT sum(calls),sum(success) FROM usage").fetchone()
+        )
+    ) == (1, 1)
+
+
+async def test_stop_keeps_accounting_batch_waiting_for_database_access(db):
+    """An accepted batch must settle even before the writer can enter SQLite."""
+    provider = Providers(SimpleNamespace(), db, DEFAULTS)
+    busy = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+
+    def hold(path):
+        loop.call_soon_threadsafe(busy.set)
+        release.wait(3)
+
+    barrier = asyncio.create_task(db.exclusive(hold))
+    try:
+        await busy.wait()
+        provider.defer("recall", "p", injected=2)
+        consumer = asyncio.create_task(provider.accounting())
+        await asyncio.sleep(0)
+        consumer.cancel()
+    finally:
+        release.set()
+        await barrier
+    with pytest.raises(asyncio.CancelledError):
+        await consumer
+    await provider.accounting(drain=True)
+    assert (
+        await db.read(
+            lambda c: c.execute("SELECT sum(injected) FROM usage").fetchone()[0]
+        )
+        == 2
+    )
+
+
+async def test_reload_drains_pending_usage(tmp_path):
+    """A settings reload may follow an online recall in the very same loop tick."""
+    from yun.service import Memory
+
+    mem = Memory(SimpleNamespace(), {}, tmp_path)
+    await mem.db.open()
+    try:
+        await mem.scheduler.start()
+        for _ in range(65):
+            mem.provider.defer("recall", "p", injected=3)
+        await mem._stop()
+        assert (
+            await mem.db.read(
+                lambda c: c.execute("SELECT sum(injected) FROM usage").fetchone()[0]
+            )
+            == 195
+        )
+    finally:
+        await mem.close()
+
+
+async def test_reload_keeps_actual_dispatch_time_after_a_slow_quota_commit(tmp_path):
+    """Reload pacing must start at dispatch, after the reservation commits."""
+    from yun.config import nested
+    from yun.service import Memory
+
+    ready = []
+
+    def marker():
+        time.sleep(0.04)
+        ready.append(time.time())
+        return 1
+
+    def arrange(c):
+        c.create_function("after_hold", 0, marker)
+        c.execute(
+            "CREATE TEMP TRIGGER slow_hold AFTER INSERT ON maintenance "
+            "WHEN new.key='last_extract_start' BEGIN SELECT after_hold(); END"
+        )
+
+    async def submit(**kwargs):
+        return SimpleNamespace(role="assistant", completion_text="{}")
+
+    model = SimpleNamespace(
+        meta=lambda: SimpleNamespace(id="m", model="stub"), text_chat=submit
+    )
+    mem = Memory(
+        SimpleNamespace(get_all_providers=lambda: [model]),
+        nested({**DEFAULTS, "extract_provider": "m"}),
+        tmp_path,
+    )
+    await mem.open()
+    try:
+        await mem.db.write(arrange)
+        assert await mem.provider.complete("window", persona_id="p") == "{}"
+        await mem._stop()
+        persisted = await mem.db.read(
+            lambda c: c.execute(
+                "SELECT value FROM maintenance WHERE key='last_extract_start'"
+            ).fetchone()[0]
+        )
+        assert float(persisted) >= ready[0]
+    finally:
+        await mem.close()
 
 
 async def test_provider_startup_grace_and_empty_capped_responses(db):
@@ -189,6 +393,39 @@ async def test_cache_accounting_uses_reported_input_denominators_only(db):
     )
     none = await db.read(lambda c: usage(c, Usage(task="recall")))
     assert none["provider_cache_rate"] is None and none["cache_read"] is None
+
+
+def test_cache_totals_follow_reported_choice_and_provider_formats():
+    """A default host counter neither hides provider usage nor proves a cache miss."""
+    vendor = {
+        "prompt_cache_hit_tokens": 60,
+        "prompt_cache_miss_tokens": 20,
+        "completion_tokens": 7,
+    }
+    response = {
+        "usage": {"input_other": 0, "input_cached": 0, "output": 0},
+        "raw_completion": {"choices": [{"usage": vendor}]},
+    }
+    report = {"input": 80, "output": 7, "cache_read": 60, "cache_miss": 20}
+    assert token_report(response) == report
+    vendor["prompt_tokens"] = 99
+    assert token_report(response) == {"input": 99, "output": 7}
+    assert (
+        token_report(
+            {
+                "raw_completion": {
+                    "usage_metadata": {
+                        "prompt_token_count": 78,
+                        "tool_use_prompt_token_count": 2,
+                        "cached_content_token_count": 60,
+                        "candidates_token_count": 4,
+                        "thoughts_token_count": 3,
+                    }
+                }
+            }
+        )
+        == report
+    )
 
 
 def test_native_usage_and_vendor_details_are_not_added_twice():

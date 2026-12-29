@@ -41,6 +41,101 @@ def visible(conn, access):
     return sql
 
 
+async def test_disconnect_during_settings_save_does_not_split_host_and_workers(
+    tmp_path,
+):
+    """After dispatch, persistence and worker replacement form one critical operation."""
+    from types import SimpleNamespace
+
+    from yun.config import nested, validate, version
+    from yun.service import Memory
+
+    class Native(dict):
+        async def save_config_async(self, updated):
+            self.update(updated)
+            saving.cancel()
+            await asyncio.sleep(0)
+            return True
+
+    config = Native(nested(DEFAULTS))
+    service = Memory(SimpleNamespace(), config, tmp_path)
+    await service.open()
+    try:
+        expected = {**service.config, "model_timeout": 31}
+        saving = asyncio.create_task(
+            service.configure(expected, version(service.config))
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await saving
+        assert service.ready
+        assert (
+            validate(config, native=True)
+            == service.config
+            == service.provider.config
+            == expected
+        )
+    finally:
+        await service.close()
+
+
+async def test_failed_startup_never_exposes_ready_storage_or_workers(
+    tmp_path, monkeypatch
+):
+    """A failed plugin load may not get a separate host unload callback."""
+    from types import SimpleNamespace
+
+    from yun.service import Memory
+
+    mem = Memory(SimpleNamespace(), {}, tmp_path)
+    start = mem.scheduler.start
+
+    async def interrupted():
+        await start()
+        raise OSError("interrupted startup")
+
+    monkeypatch.setattr(mem.scheduler, "start", interrupted)
+    try:
+        with pytest.raises(OSError, match="interrupted startup"):
+            await mem.open()
+        assert not mem.ready and not mem.scheduler._tasks
+        with pytest.raises(RuntimeError):
+            await mem.db.read(lambda c: c.execute("SELECT 1").fetchone())
+    finally:
+        await mem.close()
+
+
+async def test_cancelled_backup_holds_the_lock_until_snapshot_and_rotation_complete(
+    db, monkeypatch
+):
+    """The next retention pass must never race a detached snapshot writer."""
+    import threading
+
+    service = Backups(db, DEFAULTS)
+    copying = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    resume = threading.Event()
+    original = service._copy
+
+    def blocked(c):
+        loop.call_soon_threadsafe(copying.set)
+        resume.wait(3)
+        return original(c)
+
+    monkeypatch.setattr(service, "_copy", blocked)
+    saving = asyncio.create_task(service.create())
+    await copying.wait()
+    saving.cancel()
+    listing = asyncio.create_task(service.list())
+    try:
+        await asyncio.sleep(0)
+        assert not saving.done()
+    finally:
+        resume.set()
+        completed, rows = await asyncio.gather(saving, listing, return_exceptions=True)
+    assert isinstance(completed, asyncio.CancelledError)
+    assert len(rows) == 1 and rows == await service.list()
+
+
 async def test_integrity_snapshots_follow_writes_and_still_report_missing_indexes(db):
     assert await inspect_storage(db, None, repair=False) == "ok"
     mid = await db.write(save)
@@ -215,6 +310,28 @@ async def test_restore_does_not_bring_back_an_expired_source_or_usage_history(db
             ).fetchone()
         )
     ) == (0, 0, 1)
+
+
+async def test_restore_cannot_reuse_a_live_memory_id_or_roll_back_model_usage(db):
+    """A stale dashboard tab must not act on a new memory under an old ID."""
+    service = Backups(db, DEFAULTS)
+    name = await service.create()
+    old = await db.write(lambda c: save(c, key="old"))
+    await db.write(
+        lambda c: (
+            c.execute(
+                "INSERT INTO usage(at,task,persona_id,calls) VALUES (?, 'extract','test',1)",
+                (time.time(),),
+            ).rowcount
+        )
+    )
+    await service.restore(name)
+    current = await db.write(lambda c: save(c, key="new", note="我喜欢喝白茶"))
+    assert current > old
+    assert (
+        await db.read(lambda c: c.execute("SELECT sum(calls) FROM usage").fetchone()[0])
+        == 1
+    )
 
 
 async def test_parallel_redelivery_single_commit_and_cold_restart(db):

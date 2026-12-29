@@ -17,11 +17,11 @@ from astrbot.api import logger
 
 from .access import digest
 from .activity import ActivityLog
-from .db import Database
+from .db import Database, join_critical
 from .prompts import extraction_parts
 from .recall.text import count_tokens
 from .records import Config, insert, require_room
-from .write.types import OutputTruncated
+from .write.types import ContextLimit, OutputTruncated
 
 foreground = ContextVar("yunjian_foreground", default=False)
 active_model: ContextVar[str] = ContextVar("yunjian_chat_model", default="")
@@ -31,6 +31,12 @@ _TYPES = {
     "embedding": "get_all_embedding_providers",
     "rerank": "get_all_rerank_providers",
 }
+
+
+async def _end_attempt(error: Exception, *_args: Any, **_kwargs: Any) -> None:
+    # There is no prior conversation to trim from a structured request.
+    # The extraction queue owns retries, including validation of the window.
+    raise error
 
 
 def token_report(response: Any) -> dict[str, int]:
@@ -49,7 +55,14 @@ def token_report(response: Any) -> dict[str, int]:
 
     usage = field(response, "usage")
     raw = field(response, "raw_completion")
-    vendor = field(raw, "usage") or field(raw, "usage_metadata") or usage
+    vendor = field(raw, "usage")
+    choices = field(raw, "choices")
+    if vendor is None and isinstance(choices, (list, tuple)) and choices:
+        vendor = field(choices[0], "usage")
+    if vendor is None:
+        vendor = (
+            field(raw, "usage_metadata") or field(response, "usage_metadata") or usage
+        )
     other = count(usage, "input_other")
     cached = count(usage, "input_cached")
     output = count(usage, "output")
@@ -57,9 +70,9 @@ def token_report(response: Any) -> dict[str, int]:
         (
             n
             for n in (
+                count(vendor, "prompt_cache_hit_tokens"),
                 count(field(vendor, "prompt_tokens_details"), "cached_tokens"),
                 count(field(vendor, "input_tokens_details"), "cached_tokens"),
-                count(vendor, "prompt_cache_hit_tokens"),
                 count(vendor, "cache_read_input_tokens"),
                 count(vendor, "cached_content_token_count"),
             )
@@ -68,30 +81,40 @@ def token_report(response: Any) -> dict[str, int]:
         None,
     )
     written = count(vendor, "cache_creation_input_tokens")
-    if (
-        other is not None
-        and cached is not None
-        and output is not None
-        and other + cached + output > 0
-    ):
-        total = other + cached
-        if cached:
-            read = cached
-    else:
+    miss = count(vendor, "prompt_cache_miss_tokens")
+    total = other + (cached or 0) if other is not None else None
+    if not total:
         total = count(vendor, "prompt_tokens")
-        output = count(vendor, "completion_tokens")
         if total is None:
             total = count(vendor, "input_tokens")
-            output = count(vendor, "output_tokens")
-            if total is not None and (
-                written is not None
-                or count(vendor, "cache_read_input_tokens") is not None
-            ):
-                total += (read or 0) + (written or 0)
+            if total is not None:
+                total += (count(vendor, "cache_read_input_tokens") or 0) + (
+                    written or 0
+                )
+        if total is None and read is not None and miss is not None:
+            total = read + miss
+        if total is None:
+            total = count(vendor, "prompt_token_count")
+            if total is not None:
+                total += count(vendor, "tool_use_prompt_token_count") or 0
+    if not output:
+        raw_output = count(vendor, "completion_tokens")
+        if raw_output is None:
+            raw_output = count(vendor, "output_tokens")
+        if raw_output is None:
+            raw_output = count(vendor, "candidates_token_count")
+            if raw_output is not None:
+                raw_output += count(vendor, "thoughts_token_count") or 0
+        if raw_output is not None or not (other or cached):
+            output = raw_output
     if total is None or output is None or total + output == 0:
         return {}
     report = {"input": total, "output": output}
-    if read is not None and read <= total:
+    if read is None:
+        read = cached or None
+    if read is None and miss is not None and miss <= total:
+        read = total - miss
+    if read is not None and read <= total and (miss is None or read + miss == total):
         report.update(cache_read=read, cache_miss=total - read)
     if written is not None and written <= total - (read or 0):
         report["cache_write"] = written
@@ -117,6 +140,7 @@ class Providers:
         self._slots = asyncio.Condition()
         self._extract_start = asyncio.Lock()
         self._last_extraction: float | None = None
+        self.last_dispatch_at: float | None = None
         self._running = self._background = self._waiting = 0
         self._counts: asyncio.Queue[
             tuple[dict[str, Any], list[tuple[str, float, int, int]]]
@@ -291,9 +315,13 @@ class Providers:
             )
         )
 
-    async def accounting(self) -> None:
-        """Commit short batches of numeric usage and authorized recall metadata."""
-        while True:
+    async def accounting(self, *, drain: bool = False) -> None:
+        """Commit short batches of numeric usage and authorized recall metadata.
+
+        Args:
+            drain: On shutdown, flush the bounded backlog without awaiting new data.
+        """
+        while not drain or not self._counts.empty():
             batch = [await self._counts.get()]
             while len(batch) < 32 and not self._counts.empty():
                 batch.append(self._counts.get_nowait())
@@ -309,9 +337,15 @@ class Providers:
                         )
 
             try:
-                await self.db.write(flush, changed=False)
+                # Once dequeued, the batch is invisible to shutdown's final
+                # drain, including while SQLite admission is still pending.
+                await join_critical(
+                    asyncio.create_task(self.db.write(flush, changed=False))
+                )
             except Exception as exc:
                 self.warn("accounting", exc)
+                if (worker := asyncio.current_task()) and worker.cancelling():
+                    raise asyncio.CancelledError from exc
             finally:
                 for _ in batch:
                     self._counts.task_done()
@@ -349,6 +383,73 @@ class Providers:
             self._warned[stage] = now + 60
             logger.warning("YunJian %s degraded (%s)", stage, type(exc).__name__)
 
+    async def _reserve(self, extraction: bool, until: float | None) -> bool:
+        """Count a dispatch only once the caller can actually use its slot."""
+
+        def reserve(conn: Any) -> tuple[str, str, str] | None:
+            if self.closed:
+                return None
+            day = date.today().isoformat()
+            limit = self.config["daily_calls"]
+            if not conn.execute(
+                "INSERT INTO quotas VALUES (?,1) ON CONFLICT(day) DO UPDATE "
+                "SET calls=calls+1 WHERE ?=0 OR calls<?",
+                (day, limit, limit),
+            ).rowcount:
+                return None
+            if not extraction:
+                return day, "", ""
+            previous = conn.execute(
+                "SELECT value FROM maintenance WHERE key='last_extract_start'"
+            ).fetchone()
+            stamp = str(time.time())
+            conn.execute(
+                "INSERT OR REPLACE INTO maintenance VALUES ('last_extract_start',?)",
+                (stamp,),
+            )
+            return day, previous[0] if previous else "", stamp
+
+        # A cancelled SQLite awaiter can still commit. Drain the actual write
+        # before deciding whether this unstarted request needs a refund.
+        pending = asyncio.create_task(self.db.write(reserve, changed=False))
+        try:
+            receipt = await join_critical(pending)
+            if not receipt:
+                return False
+            if self.closed:
+                raise RuntimeError("Provider suspended before dispatch")
+            if until is not None and asyncio.get_running_loop().time() >= until:
+                raise TimeoutError("Model deadline expired before dispatch")
+        except (asyncio.CancelledError, RuntimeError, TimeoutError):
+            if (
+                not pending.cancelled()
+                and not pending.exception()
+                and (hold := pending.result())
+            ):
+                day, previous, stamp = hold
+
+                def release(conn: Any) -> None:
+                    conn.execute(
+                        "UPDATE quotas SET calls=calls-1 WHERE day=? AND calls>0",
+                        (day,),
+                    )
+                    if stamp and previous:
+                        conn.execute(
+                            "UPDATE maintenance SET value=? WHERE key='last_extract_start' AND value=?",
+                            (previous, stamp),
+                        )
+                    elif stamp:
+                        conn.execute(
+                            "DELETE FROM maintenance WHERE key='last_extract_start' AND value=?",
+                            (stamp,),
+                        )
+
+                await join_critical(
+                    asyncio.create_task(self.db.write(release, changed=False))
+                )
+            raise
+        return True
+
     async def _call(
         self,
         task: str,
@@ -362,25 +463,8 @@ class Providers:
         authorized: Callable[[], Awaitable[bool]] | None = None,
         output_limit: int = 0,
     ) -> Any:
-        def reserve(conn: Any) -> bool:
-            limit = self.config["daily_calls"]
-            accepted = (
-                conn.execute(
-                    "INSERT INTO quotas VALUES (?,1) ON CONFLICT(day) DO UPDATE "
-                    "SET calls=calls+1 WHERE ?=0 OR calls<?",
-                    (date.today().isoformat(), limit, limit),
-                ).rowcount
-                == 1
-            )
-
-            if accepted and task == "extract":
-                conn.execute(
-                    "INSERT OR REPLACE INTO maintenance VALUES ('last_extract_start',?)",
-                    (str(time.time()),),
-                )
-            return accepted
-
         extraction = task == "extract"
+        loop = asyncio.get_running_loop()
         timeout = self.config["extract_timeout" if extraction else "model_timeout"]
         async with (
             asyncio.timeout(None if extraction else timeout) as deadline,
@@ -419,7 +503,7 @@ class Providers:
                     )
                 if authorized is not None and not await authorized():
                     raise PermissionError("Source lease revoked before dispatch")
-                if self.closed or not await self.db.write(reserve, changed=False):
+                if self.closed or not await self._reserve(extraction, deadline.when()):
                     self.activity.debug(
                         "model skipped task=%s reason=%s",
                         task,
@@ -430,7 +514,7 @@ class Providers:
                     raise RuntimeError("Model quota exhausted or provider suspended")
                 if extraction:
                     self._last_extraction = time.perf_counter()
-                    deadline.reschedule(asyncio.get_running_loop().time() + timeout)
+                    deadline.reschedule(loop.time() + timeout)
             self._call_number += 1
             number = self._call_number
             self.activity.debug(
@@ -444,10 +528,24 @@ class Providers:
             start = time.perf_counter()
             report: dict[str, Any] = {"estimated_input": predicted}
             outcome = "error"
+            owner = asyncio.current_task()
+            cancelling = owner.cancelling() if owner else 0
             try:
-                response = await run()
+                try:
+                    if extraction:
+                        self.last_dispatch_at = time.time()
+                    response = await run()
+                finally:
+                    # Some transports consume cancellation during their cleanup.
+                    if owner and owner.cancelling() > cancelling:
+                        raise asyncio.CancelledError
+                until = deadline.when()
+                if deadline.expired() or until is not None and loop.time() >= until:
+                    raise TimeoutError("Model response arrived after the deadline")
                 if task in ("extract", "deep"):
-                    if getattr(response, "role", None) != "assistant":
+                    if getattr(response, "role", None) != "assistant" or getattr(
+                        response, "tools_call_name", None
+                    ):
                         raise ValueError("Invalid assistant response")
                     report = token_report(response) or report
                     raw = getattr(response, "raw_completion", None)
@@ -489,6 +587,12 @@ class Providers:
                 return response
             except asyncio.CancelledError:
                 outcome = "timeout" if deadline.expired() else "cancelled"
+                if owner and not owner.cancelling() and not deadline.expired():
+                    # An adapter may replace its connection and cancel just
+                    # the pending response. Keep the calling worker alive.
+                    raise RuntimeError(
+                        "Provider cancelled the pending response"
+                    ) from None
                 raise
             except OutputTruncated:
                 outcome = "truncated"
@@ -501,6 +605,22 @@ class Providers:
                     outcome = "timeout"
                     self.warn(task, exc)
                     raise TimeoutError("Model request timed out") from None
+                if (
+                    task in ("extract", "deep")
+                    and getattr(exc, "status_code", getattr(exc, "status", None))
+                    in (None, 400, 413, 422)
+                    and (
+                        getattr(exc, "code", None) == "context_length_exceeded"
+                        or re.search(
+                            r"context_length_exceeded|maximum context length|context length (?:limit )?exceeded",
+                            str(exc)[:4096],
+                            re.I,
+                        )
+                    )
+                ):
+                    outcome = "context_limit"
+                    self.warn(task + "-context-limit", exc)
+                    raise ContextLimit("Model context limit exceeded") from None
                 if (
                     getattr(exc, "status_code", None) == 429
                     or getattr(exc, "status", None) == 429
@@ -527,6 +647,11 @@ class Providers:
                 raise RuntimeError("Model request failed") from None
             finally:
                 elapsed = (time.perf_counter() - start) * 1000
+                # A local accounting delay cannot turn a completed call into
+                # a timeout and trigger another dispatch of the same window.
+                if not deadline.expired():
+                    deadline.reschedule(None)
+                await slots.aclose()
                 self.activity.debug(
                     "model finished task=%s call=%d outcome=%s elapsed_ms=%.1f",
                     task,
@@ -594,7 +719,7 @@ class Providers:
             raise RuntimeError("No extraction model available")
         model, llm = found
         if len(prompt.encode("utf-8")) > (24000 if task == "deep" else 65536):
-            raise ValueError("Extraction prompt too large")
+            raise ContextLimit("Extraction prompt too large")
         # Reasoning can consume the same allowance as the JSON body.
         output_limit = self.config["extract_max_tokens"] if task == "extract" else 768
         # The native OpenAI adapter reads generation options from its instance
@@ -605,7 +730,12 @@ class Providers:
         if raw.get("type") == "openai_chat_completion" and hasattr(
             getattr(llm, "client", None), "with_options"
         ):
-            llm = copy.copy(llm)
+            private = copy.copy(llm)
+            if private is llm:
+                raise RuntimeError("Provider cannot isolate generation options")
+            llm = private
+            if callable(getattr(llm, "_handle_api_error", None)):
+                llm._handle_api_error = _end_attempt
             llm.client = llm.client.with_options(
                 timeout=float(
                     self.config[

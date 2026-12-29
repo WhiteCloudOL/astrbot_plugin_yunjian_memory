@@ -89,6 +89,7 @@ export class Sandbox {
   large = false
   delay = 0
   private hold?: Promise<void>
+  private heldEndpoint?: keyof Routes
   photos: string[] = []
   photoActive = 0
   photoPeak = 0
@@ -106,11 +107,13 @@ export class Sandbox {
   network?: Routes['graph'][1]
   constructor(readonly page: Page) {}
 
-  pauseResponses() {
+  pauseResponses(endpoint?: keyof Routes) {
     let release!: () => void
+    this.heldEndpoint = endpoint
     this.hold = new Promise<void>((resolve) => (release = resolve))
     return () => {
       this.hold = undefined
+      this.heldEndpoint = undefined
       release()
     }
   }
@@ -270,7 +273,13 @@ export class Sandbox {
             (!filter.caller || row.caller === filter.caller) &&
             (!filter.persona_id || row.persona_id === filter.persona_id),
         )
-        return { items, next_cursor: null, sources: [...new Set(this.roleFacts.map((row) => row.caller))] }
+        const offset = Number(filter.after || 0)
+        const end = offset + (filter.limit ?? 20)
+        return {
+          items: items.slice(offset, end),
+          next_cursor: end < items.length ? String(end) : null,
+          sources: [...new Set(this.roleFacts.map((row) => row.caller))],
+        }
       }
       case 'role_fact_action': {
         const row = this.roleFacts.find((row) => row.receipt === request.body.receipt)
@@ -534,7 +543,7 @@ export class Sandbox {
       this.calls.push(request)
       const data = this.answer(request)
       const error = this.failure
-      if (this.hold) await this.hold
+      if (this.hold && (!this.heldEndpoint || request.endpoint === this.heldEndpoint)) await this.hold
       if (this.delay) await new Promise((resolve) => setTimeout(resolve, this.delay))
       return error ? { ok: false, error } : { ok: true, data }
     })

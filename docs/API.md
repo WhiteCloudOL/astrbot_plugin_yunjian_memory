@@ -35,7 +35,7 @@ def memory_api(self):
 
 | 事件标记 | 调用约定 |
 | --- | --- |
-| `yunjian.skip_fallback.v1=True` | `on_llm_request` 遇指定群友、指代不明、拒绝查询、仅写入或更正时可能设置。跳过本轮自动补查。没有标记也先检查本轮已注入内容 |
+| `yunjian.skip_fallback.v1=True` | 指定群友、指代或来源群不明、拒绝查询、仅写入、更正、深度校验已有结论时，跳过本轮自动补查。校验明确不选任何记忆也应遵守。没有标记时先检查本轮已注入内容 |
 | `yunjian.delivery.v1=True` | 云笺允许采集本轮文字回复 |
 | `yunqi.delivery.v1=(id(event.get_result()), text)` | 宿主发送首段后，云栖传完整提交的文字。部分提交、失败、工具前言均传空串 |
 
@@ -277,6 +277,8 @@ if api and page and page["status"] == "ok" and page["items"]:
 
 只接受本人在当前真实私聊里可见的一条记录，查询时使用 `purpose="followup"`。群聊、跨会话、其他账号、转述、图片和已完成或取消的计划不适用。
 
+OneBot 申请或确认消息被撤回后，原跟进凭据失效。生成及发送前还会核对插件实例、原适配器和登录账号。反向连接必须能确认唯一登录的原账号，换号、离线或同时登录多个账号时停止这次跟进。不要在另一个账号上重试。
+
 ```python
 async def request_followup(self, event, ref, starts_at, ends_at):
     api = self.memory_api()
@@ -411,12 +413,13 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 
 | 接口 | 请求 | 响应 |
 | --- | --- | --- |
-| `personas` | `{}` | `{items:[{slot,name,active,version,memories,evidence,pending,profiles,linked}]}` |
+| `personas` | `{}` | `{items:[{slot,name,active,version,memories,evidence,pending,profiles,linked,role_facts,role_targets}]}` |
 | `rebind_persona` | `{source,target,source_version,target_version,keep_separate?,confirm:true}` | `{message}` |
 | `memories` | [Filters](#filters) | `{items:Memory[],total,page,size,degraded:string[]}` |
 
 - **人格列表**。`slot` 是稳定标识，`name` 是最近的宿主名称。只有 `active=true` 可作目标。用 `version` 核对预览。
-- **绑定**。`source` 与 `target` 使用不同的 `slot`。若目标已有数据，传 `keep_separate=true`，目标旧数据保留为「未绑定」。权限、记忆和来源仍按原标识保存。预览失效需重新查询，确认仅生效一次。
+- **生活事实**。`role_facts` 统计有效和已归档的角色生活事实。`role_targets` 列出当前可接续其中同一宿主来源的目标 `slot`。仅有生活事实的来源只能选列表内的其他人格。不同宿主之间绑定普通记忆时，生活事实仍归原宿主。
+- **绑定**。`source` 与 `target` 使用不同的 `slot`。若目标已有数据，包括只有角色生活事实的情况，传 `keep_separate=true`，目标旧数据保留为「未绑定」。权限、记忆和来源仍按原标识保存。预览失效需重新查询，确认仅生效一次。
 - **语义搜索**。先限定授权和筛选条件，再取最多 32 个向量近邻，合并相同条件下的本地精确命中，去重后分页。
 
 **`detail`** `{id}`
@@ -450,11 +453,11 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 
 | 接口 | 请求 | 响应 |
 | --- | --- | --- |
-| `batch` | `{ids:number[],action,confirm?,scope?,importance?,text?}` | `{count}` |
+| `batch` | `{ids:number[],revisions?:number[],action,confirm?,scope?,importance?,text?}` | `{count}` |
 | `export` | [Filters](#filters) | `{items:Memory[],total,page,size}` |
 | `import` | `{items:Memory[],confirm:true}` | `{count}` |
 
-**批处理** 每次传 1–100 个 ID，重复项按首次出现顺序去重。
+**批处理** 每次传 1–100 个 ID，重复项按首次出现顺序去重。控制台会按 `ids` 的原始顺序附上每条记录的 `revision`，包括重复 ID。提供 `revisions` 时，长度或任何版本不一致就会拒绝整批操作。
 
 | action | 参数与条件 |
 | --- | --- |
@@ -466,6 +469,8 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 | `merge` | 至少两条当前记录，传合并正文 `text` 和 `confirm:true`，首个 ID 为目标 |
 
 合并需匹配来源身份、来源会话、说话方、参与者集合和受众。转述还要匹配当事人称呼。保留目标的类型、事件时间和计划状态，重要性取最高值，有任一固定即固定。合并所有实体时可能超过 24 项，后续只改正文请省略 `entities`。
+
+修订后的 `source` 保留原始归属。已核实的事件摘要为 `admin_summary`，仅能关联整窗的记录为 `admin_window`。两者保留来源撤回关系，不继承原文引用位置，也不扩大访问范围。
 
 **导出与导入**。前端按页下载并生成本地 JSON 或 JSONL。导入每次 1–100 条，请求不超过 1 MiB。只接收明确归属的当前记录，状态限 active、fading、dormant。按新记录写入，不还原原 ID、版本、证据和授权表。
 
@@ -498,9 +503,9 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 | --- | --- | --- |
 | `people` | `{q?,page?,size?,persona_id?}` | `{items:Person[],total}` |
 | `person` | `{identity:Identity}` | `{person:Person,graph_focus:string,memories:Memory[],relations:Relation[],history:[{day,count}]}` |
-| `profile` | `{identity:Identity,name?,aliases?:string[],binding?,confirm:true}` | `{person:Person}` |
+| `profile` | `{identity:Identity,profile_version?,name?,aliases?:string[],binding?,confirm:true}` | `{person:Person}` |
 
-- `Person` 含 Identity 和 `{name,aliases:string[],count,last_at,familiarity,binding:string}`。
+- `Person` 含 Identity 和 `{name,aliases:string[],count,last_at,familiarity,binding:string,profile_version:string}`。编辑时随请求传回打开表单时的 `profile_version`。若资料或账号绑定已被其他窗口更新，保存会失败，请刷新后重新核对。
 - `Relation` 为 `{name,kind,relation,memory_id,identity?:Identity}`。共同事件按账号及人格计入，事件保留首位来源用户，参与者身份随关系返回。`graph_focus` 可直接用作图谱的 `focus`。
 - `name`、`binding` 和每个别名最多 80 字，别名最多 20 个。`binding` 是管理员指定的跨平台同人标识，默认空，变更会影响访问权限。
 
@@ -606,6 +611,8 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 | `vector_batch`、`vector_concurrency`、`model_concurrency` | 每批文档数、索引批次并发、插件总并发。索引 `dimension` 取实际返回维度，未知为 0 |
 | `extract_timeout`、`extract_retries` | 默认 180 秒，首次失败后默认再试 2 次，可设 0–8。`ReviewTimeout` 保留完整窗口 |
 | `extract_max_tokens` | 单次提取输出上限，`ReviewTruncated` 表示模型报告输出截断 |
+
+任务错误 `ReviewContext` 表示提取输入超限，或完整窗口和预留输出超出模型上下文。任务转为失败，保留期内可手动重试，不自动删减证据重发。
 
 </details>
 

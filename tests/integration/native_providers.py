@@ -18,6 +18,7 @@ async def probe(memory) -> None:
     seconds = 137
     extraction_seconds = 191
     seen = []
+    oversized = False
     models = {"timeout": 3, "id": "synthetic"}
     chat = ProviderOpenAIOfficial(
         {
@@ -58,7 +59,7 @@ async def probe(memory) -> None:
         **memory.config,
         "model_timeout": seconds,
         "extract_timeout": extraction_seconds,
-        "daily_calls": 7,
+        "daily_calls": 8,
         "extract_interval_ms": 100,
         "extract_provider": "synthetic",
         "embedding_provider": "synthetic",
@@ -88,6 +89,16 @@ async def probe(memory) -> None:
                 },
             )
         seen.append(payload["max_tokens"])
+        if oversized:
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "context_length_exceeded",
+                        "message": "maximum context length exceeded",
+                    }
+                },
+            )
         truncated = payload["max_tokens"] == 1700
         if truncated:
             assert payload["thinking"] == {"type": "enabled"}
@@ -177,6 +188,17 @@ async def probe(memory) -> None:
             raise AssertionError("Accepted a truncated reasoning-only response")
         assert seen[-1] == 1700
         assert chat.provider_config["custom_extra_body"] == custom
+        # Native chat recovery removes the oldest user turn on overflow.
+        # This structured request has only one turn, so no replay is valid.
+        oversized = True
+        try:
+            await service.complete("oversized", persona_id="demo", lab=True)
+        except RuntimeError as exc:
+            assert type(exc).__name__ == "ContextLimit"
+        else:
+            raise AssertionError("Accepted an extraction without its evidence")
+        assert len(seen) == 8 and "_handle_api_error" not in vars(chat)
+        oversized = False
         assert (
             ranker.client.timeout.total
             == chat.client.timeout

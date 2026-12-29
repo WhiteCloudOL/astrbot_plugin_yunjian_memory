@@ -455,6 +455,29 @@ async def test_verification_reuses_only_identical_live_evidence_and_model(db):
     assert refreshed["selected"][0]["id"] != first["selected"][0]["id"]
 
 
+async def test_review_decodes_one_fenced_verdict_without_caching_duplicate_keys(db):
+    """Reject ambiguous decisions, but honor a JSON-fenced empty selection."""
+    reviewer = Review()
+    engine = RecallEngine(db, reviewer, {**DEFAULTS, "deep_llm": True})
+    await db.write(lambda c: save(c, "a", "石桥照片使用了青色滤镜。"))
+    question = "详细说说我的石桥照片用了哪些滤镜？"
+    for malformed in ('{"keep":[0],"keep":[]}', '{"keep":[ , ]}'):
+        reviewer.answer = malformed
+        rejected = await engine.search(OWN, question, mode="deep", now=NOW)
+        assert rejected["degraded"] and rejected["text"]
+    reviewer.answer = '```json\n{"keep":[]}\n```'
+    vetoed = await engine.search(
+        OWN, question, mode="deep", now=NOW, deadline=time.perf_counter() + 2
+    )
+    assert not vetoed["degraded"] and not vetoed["text"]
+    assert vetoed.get("skip_fallback") is True
+    cached = await engine.search(
+        OWN, question, mode="deep", now=NOW, deadline=time.perf_counter() + 2
+    )
+    assert cached["cache"]["模型校验"] and cached["skip_fallback"]
+    assert len(reviewer.prompts) == 3
+
+
 async def test_literal_names_disambiguate_and_closed_plans_stay_closed(db):
     engine = RecallEngine(db, Review(), DEFAULTS)
 
@@ -701,6 +724,34 @@ async def test_same_second_profiles_prefer_the_active_session_without_rewriting(
         assert city in result["text"] and other not in result["text"]
 
 
+async def test_deep_review_cannot_reinstate_an_older_cross_session_profile(db):
+    group = replace(ME, group_id="garden", source_session_id="room")
+    for who, city, age in ((ME, "杭州", 2), (group, "成都", 1)):
+        await db.write(
+            lambda c, who=who, city=city, age=age: save(
+                c,
+                city,
+                "我住在" + city,
+                who=who,
+                kind="profile",
+                attribute="profile.city",
+                value=city,
+                at=NOW - DAY * age,
+            )
+        )
+    reviewer = Review()
+    reviewer.answer = '{"keep":[1]}'
+    engine = RecallEngine(db, reviewer, {**DEFAULTS, "deep_llm": True})
+    for question in ("我住在哪里？", "你知道我现在住哪里吗？", "我目前住在哪座城市？"):
+        result = await engine.search(OWN, question, mode="deep", now=NOW, rerank=True)
+        assert "成都" in result["text"] and "杭州" not in result["text"]
+    assert not reviewer.prompts and not reviewer.reranks
+    prior = await engine.search(
+        OWN, "我以前住哪里？", mode="keyword", now=NOW, end=NOW - DAY
+    )
+    assert "杭州" in prior["text"] and "成都" not in prior["text"]
+
+
 async def test_other_members_public_profiles_do_not_override_the_speaker(db):
     me = replace(ME, group_id="garden")
     other = replace(me, user_id="other")
@@ -919,6 +970,24 @@ async def test_group_recap_binds_source_speaker_and_follow_up_without_topic_word
     assert await ids("我在群号 123456 里说了啥") == [first]
     assert await ids("我在 234567 群里说了什么") == [second]
     assert set(await ids("我在群里发了什么")) == {first, second}
+    here = Access(park, cfg)
+    assert await ids("我在这个群里说了什么？", here) == [first]
+    assert await ids("昨天本群里聊了什么？", here) == [first]
+    assert await ids("群里最近聊了什么？", here) == [first]
+    assert not await ids("我在这个群里提过徒步活动吗？", here)
+    assert not await ids("我在这个群里提过插件吗？", here)
+    assert not await ids("我在这个群里提过工单吗？", access)
+    assert not await ids("我在群里提过插件吗？")
+    assert await ids("我在其他群里说了什么？", here) == [second]
+    assert not await ids("工单", here, question="我在其他群里提过工单吗？")
+    assert not await ids("徒步活动", here, question="我在本群里提过徒步活动吗？")
+    assert not await ids("我在这个群里说了什么", here, group_id=lake.group_id)
+    tool = {"summaries_only": True, "explicit": True}
+    assert await ids(
+        "工单", here, question="我昨天在这个群提过工单 5080 吗", **tool
+    ) == [first]
+    assert not await ids("工单", here, question="我今天在这个群提过工单吗", **tool)
+    assert not await ids("工单", here, question="我在这个群提过工单 5081 吗", **tool)
     assert set(await ids("我说了什么")) >= {first, second}
     assert await ids("我在公园摄影群里提过工单 5080 吗") == [first]
     assert not await ids("我在公园摄影群里提过工单 5081 吗")

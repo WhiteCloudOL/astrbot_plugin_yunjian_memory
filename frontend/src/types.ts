@@ -62,6 +62,7 @@ export const speakerLabels: Record<string, string> = {
 export const jobErrors: Record<string, string> = {
   ReviewUnavailable: '旧任务未记录具体原因，可用当前提取设置重试',
   ReviewProvider: '提取模型不可用或请求失败，请检查所选服务和连接状态',
+  ReviewContext: '完整窗口超出上下文限制。请缩短提取提示词或换用更长上下文的模型后手动重试',
   ReviewTimeout: '提取请求超时，可调整模型超时时间后重试',
   ReviewEmpty: '模型返回了空正文，请检查输出限制或模型配置',
   ReviewJSON: '模型返回的 JSON 不完整或无法解析，请检查输出限制',
@@ -172,7 +173,10 @@ export type MemoryLink = Identity &
     | 'updated_at'
     | 'deadline'
   >
-export type MemoryRow = MemoryLink & Pick<Memory, 'subject_name' | 'scope' | 'importance'>
+export type MemoryRow = MemoryLink &
+  Pick<Memory, 'subject_name' | 'scope' | 'importance'> & {
+    revision?: number
+  }
 export interface Entity {
   name: string
   kind: keyof typeof entityKinds
@@ -292,6 +296,7 @@ export interface Overview extends Counts {
   persona_labels?: Record<string, string>
 }
 export interface Person extends Identity {
+  profile_version?: string
   name: string
   aliases: string[]
   count: number
@@ -545,6 +550,8 @@ export interface PersonaEntry {
   pending: number
   profiles: number
   linked: number
+  role_facts?: number
+  role_targets?: string[]
 }
 export type PurgeOption = { value: string; identity?: Identity }
 export type PurgePreview = Count & { evidence_count: number; profile_count: number; snapshot: string }
@@ -612,6 +619,7 @@ export type Routes = {
   batch: [
     {
       ids: number[]
+      revisions?: number[]
       action: BatchAction
       confirm?: boolean
       scope?: Scope
@@ -630,7 +638,14 @@ export type Routes = {
   people: [{ q?: string; page?: number; size?: number; persona_id?: string }, Page<Person>]
   person: [{ identity: Identity }, Profile]
   profile: [
-    { identity: Identity; name: string; aliases: string[]; binding: string; confirm: true },
+    {
+      identity: Identity
+      name: string
+      aliases: string[]
+      binding: string
+      profile_version?: string
+      confirm: true
+    },
     { person: Person },
   ]
   graph: [

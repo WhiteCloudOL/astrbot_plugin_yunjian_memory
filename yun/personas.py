@@ -145,7 +145,7 @@ def options(
         Account-independent counts, stable form IDs, labels and opaque versions.
     """
     clause = " WHERE persona_id IN (?,?)" if slots else ""
-    counts: dict[str, dict[str, int]] = {}
+    counts: dict[str, dict[str, Any]] = {}
     for table, expr in (
         (
             "memories",
@@ -155,7 +155,8 @@ def options(
         ("profiles", "count(*) profiles, sum(binding<>'') linked"),
         (
             "role_life",
-            "sum(state IN ('active','archived')) role_facts, max(updated_at) role_modified",
+            "sum(state IN ('active','archived')) role_facts, max(updated_at) role_modified, "
+            "group_concat(DISTINCT CASE WHEN state IN ('active','archived') THEN host_key END) role_hosts",
         ),
     ):
         for row in conn.execute(
@@ -174,6 +175,7 @@ def options(
     ):
         links[slot] = digest(links.get(slot, ""), owner, binding, link_revision)
     targets = {slot: name for name, slot in directory.active.items()}
+    by_host = {directory.host[name]: slot for name, slot in directory.active.items()}
     result = []
     for slot, name, key in conn.execute(
         "SELECT slot,name,host_key FROM persona_bindings"
@@ -183,14 +185,23 @@ def options(
     ):
         stats = counts.get(slot, {})
         active = targets.get(slot) == name and directory.host.get(name) == key
-        if not active and not stats:
+        if not active and not any(
+            stats.get(k) for k in ("memories", "evidence", "profiles", "role_facts")
+        ):
             continue
+        # Role sources remain bound to their original host identity. A slot
+        # can have several owners in its history, including after a rename.
+        markers = (stats.pop("role_hosts", None) or "").split(",")
+        role_targets = sorted(by_host[m] for m in markers if m in by_host)
         result.append(
             {
                 "slot": slot,
                 "name": name,
                 "active": active,
-                "version": digest(slot, name, key, active, stats, links.get(slot)),
+                "version": digest(
+                    slot, name, key, active, stats, links.get(slot), role_targets
+                ),
+                "role_targets": role_targets,
                 **{
                     k: stats.get(k, 0)
                     for k in (
@@ -250,8 +261,11 @@ def rebind(
         raise ValueError("人格或关联数据已变化，请刷新预览并重新确认")
     fields = ("memories", "evidence", "profiles")
     if not any(old[k] for k in fields):
-        raise ValueError("所选人格没有可绑定的记录")
-    if any(new[k] for k in fields) and not keep_separate:
+        if not old["role_facts"]:
+            raise ValueError("所选人格没有可绑定的记录")
+        if target not in old["role_targets"]:
+            raise ValueError("仅有角色生活事实时，只能重新绑定到原宿主人格")
+    if (new["role_facts"] or any(new[k] for k in fields)) and not keep_separate:
         raise ValueError("目标人格已有记录，请确认单独保留原有数据")
     # Never merge histories or copy personal grants between two live partitions.
     conn.execute("UPDATE persona_bindings SET host_key=NULL WHERE slot=?", (target,))

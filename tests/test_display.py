@@ -142,6 +142,34 @@ async def test_group_directory_is_bounded_out_of_band_and_bot_scoped():
     assert not qq.group_names(QQ)
 
 
+async def test_retired_onebot_login_cannot_supply_group_or_member_labels():
+    account = QQ.bot_id.partition("@")[0]
+    roster = {account: object()}
+
+    async def request(action, **params):
+        roster.clear()
+        roster["99999999"] = object()
+        if action == "get_group_list":
+            return [{"group_id": int(QQ.group_id), "group_name": "旧连接"}]
+        return {"user_id": int(QQ.user_id), "card": "过期名片"}
+
+    platform = SimpleNamespace(
+        meta=lambda: SimpleNamespace(id=QQ.adapter_id, name="aiocqhttp"),
+        get_client=lambda: SimpleNamespace(call_action=request),
+        bot=SimpleNamespace(_wsr_api_clients=roster),
+    )
+    qq = QQDirectory(SimpleNamespace(get_platform_inst=lambda _: platform))
+    qq.warm(QQ.adapter_id, QQ.bot_id)
+    await asyncio.gather(*qq._loading.values())
+    assert "99999999" in roster and not qq.group_names(QQ)
+    roster.clear()
+    roster[account] = object()
+    assert not await qq._lookup(
+        (QQ.adapter_id, QQ.bot_id, QQ.group_id, QQ.user_id), ADMIN
+    )
+    assert "99999999" in roster
+
+
 async def test_cleanup_options_cover_pending_rows_and_profiles_with_keyset_filters(db):
     def seed(conn):
         for i in range(65):

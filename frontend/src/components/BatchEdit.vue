@@ -3,7 +3,7 @@ import Choice from '../components/Choice.vue'
 
 import { computed, ref } from 'vue'
 import { CircleAlert } from '@lucide/vue'
-import { post } from '../api'
+import { batchSelection, post } from '../api'
 import { choices } from '../choices'
 import ImportanceField from './ImportanceField.vue'
 import { compact, memoryOwner } from '../format'
@@ -90,7 +90,7 @@ async function save() {
     return
   await mutate(async () => {
     const result = await post('batch', {
-      ids: props.items.map((m) => m.id),
+      ...batchSelection(props.items),
       action,
       confirm,
       ...(action === 'merge' ? { text: text.value.trim() } : {}),
@@ -105,25 +105,27 @@ async function save() {
 <template>
   <DialogFrame :title="names[action] + ' · ' + items.length + ' 条'" :busy="mutation" @close="close">
     <form id="batch-form" class="stack" @submit.prevent="save">
-      <template v-if="action === 'merge'">
-        <p class="hint">
-          首条记录为合并目标。仅支持合并平台、机器人、人格、用户、群聊、来源会话和权限范围一致的记忆，请检查时间和否定关系
-        </p>
-        <label class="field"
-          >合并后的正文<UiTextarea rows="5" v-model="text" maxlength="2000" required /><small
-            >{{ text.length }} / 2000</small
-          ></label
-        >
-      </template>
-      <template v-else-if="action === 'scope'">
-        <p class="notice warning"><CircleAlert />调整范围可能使其他用户、人格或群成员读取这些记忆</p>
-        <label class="field">新范围<Choice v-model="scope" :options="scopeOptions" /></label>
-        <p class="hint" v-if="missingGroup || missingSession">
-          <template v-if="missingGroup">包含私聊记忆，不能设为当前群聊。</template>
-          <template v-if="missingSession">部分记忆没有来源会话，不能限制在该会话内。</template>
-        </p>
-      </template>
-      <ImportanceField v-else-if="action === 'importance'" v-model="importance" />
+      <fieldset v-if="['merge', 'scope', 'importance'].includes(action)" class="stack" :disabled="mutation">
+        <template v-if="action === 'merge'">
+          <p class="hint">
+            首条记录为合并目标。仅支持合并平台、机器人、人格、用户、群聊、来源会话和权限范围一致的记忆，请检查时间和否定关系
+          </p>
+          <label class="field"
+            >合并后的正文<UiTextarea rows="5" v-model="text" maxlength="2000" required /><small
+              >{{ text.length }} / 2000</small
+            ></label
+          >
+        </template>
+        <template v-else-if="action === 'scope'">
+          <p class="notice warning"><CircleAlert />调整范围可能使其他用户、人格或群成员读取这些记忆</p>
+          <label class="field">新范围<Choice v-model="scope" :options="scopeOptions" /></label>
+          <p class="hint" v-if="missingGroup || missingSession">
+            <template v-if="missingGroup">包含私聊记忆，不能设为当前群聊。</template>
+            <template v-if="missingSession">部分记忆没有来源会话，不能限制在该会话内。</template>
+          </p>
+        </template>
+        <ImportanceField v-else-if="action === 'importance'" v-model="importance" />
+      </fieldset>
       <p class="notice danger" role="alert" v-if="issue">{{ issue }}</p>
       <div class="stack tight">
         <article class="inset" v-for="m in items" :key="m.id">

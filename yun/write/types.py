@@ -29,6 +29,10 @@ HALF_LIVES = {
 KINDS = tuple(HALF_LIVES)
 
 
+class ContextLimit(RuntimeError):
+    """The complete input and requested output exceed the model context."""
+
+
 class OutputTruncated(RuntimeError):
     """The provider explicitly reported an incomplete completion."""
 

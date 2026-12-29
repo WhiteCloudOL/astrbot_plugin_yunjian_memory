@@ -25,6 +25,7 @@ from yun.write import (
     manual,
     trigger,
 )
+from yun.write.dates import resolve_timing
 from yun.write.extract import ReviewUnavailable
 
 AT = datetime(2026, 12, 15, 14, 30).timestamp()
@@ -242,6 +243,46 @@ async def test_model_selection_overrides_all_local_guesses_and_honors_minimum():
     assert approved.model_reviewed and approved.text == "为图书馆翻译三册民间故事"
     with pytest.raises(ReviewUnavailable):
         await extract(messages, settings, None)
+
+
+@pytest.mark.parametrize(
+    ("payload", "valid"),
+    [
+        ([], True),
+        ({"events": []}, True),
+        ({"events": None, "facts": []}, True),
+        ({"events": None}, False),
+        ({"facts": None}, False),
+        ({"facts": None, "events": None}, False),
+    ],
+)
+async def test_only_an_explicit_empty_decision_consumes_the_window(payload, valid):
+    source = [Message(1, "昨天参加陶艺课", AT)]
+
+    async def review(_):
+        return json.dumps(payload)
+
+    if valid:
+        assert await extract(source, {}, review) == []
+    else:
+        with pytest.raises(ReviewUnavailable, match="ReviewSchema"):
+            await extract(source, {}, review)
+
+
+@pytest.mark.parametrize("skip", [1, "#1", "[1,999]", [{"n": 1}], [1]])
+async def test_skip_ordinals_cannot_be_used_as_facts_or_unlinked_summaries(skip):
+    sources = [Message(34, "我昨天参加陶艺课", AT), Message(55, "今天去爬山", AT + 1)]
+    facts = [
+        {"evidence": 1, "note": "昨天参加陶艺课"},
+        {"note": "昨晚学习了陶艺"},
+        {"evidence": 2, "note": "今天去爬山"},
+    ]
+
+    async def review(_):
+        return json.dumps({"facts": facts, "skip": skip})
+
+    [kept] = await extract(sources, {}, review)
+    assert kept.evidence_ids == (55,)
 
 
 async def test_required_review_rejects_conflicts_and_summaries_without_approved_support():
@@ -546,6 +587,8 @@ async def test_model_can_rewrite_source_clauses_without_granting_authority():
                 d for d in remaining if d.evidence_ids == (928364,) or d.window_ids
             )
             assert proposal.text == invented.get("note", original["note"])
+            if invented.get("attribute") == "profile.city":
+                assert not proposal.attribute and not proposal.value
             if invented.get("entities") == [{"name": "小明", "kind": "person"}]:
                 assert not proposal.entities
 
@@ -927,6 +970,51 @@ def test_preference_revision_reversal_and_delayed_arrival_are_distinct():
     )
 
 
+@pytest.mark.parametrize(
+    ("phrase", "expected"),
+    [
+        ("明晚十二点", "2026-12-17T00:00:00+08:00"),
+        ("今晚12:30", "2026-12-16T00:30:00+08:00"),
+        ("今晚零点", "2026-12-16T00:00:00+08:00"),
+        ("昨晚两点", "2026-12-15T02:00:00+08:00"),
+        ("今夜一点半", "2026-12-16T01:30:00+08:00"),
+        ("明天凌晨一点", "2026-12-16T01:00:00+08:00"),
+        ("明晚七点", "2026-12-16T19:00:00+08:00"),
+        ("明天24:00", "2026-12-17T00:00:00+08:00"),
+        ("明天中午12点", "2026-12-16T12:00:00+08:00"),
+        ("明天9:30", "2026-12-16T09:30:00+08:00"),
+        ("3-5天后", ""),
+        ("三到五天后", ""),
+        ("明天24:30", ""),
+    ],
+)
+def test_planned_clock_does_not_turn_midnight_into_noon_or_ranges_into_dates(
+    phrase, expected
+):
+    at = datetime.fromisoformat("2026-12-15T14:30:00+08:00").timestamp()
+    source = Message(9, phrase + "发货", at, zone="Asia/Shanghai")
+    text, moment, target = resolve_timing(source.text, [source], pending=True)
+    assert moment == (datetime.fromisoformat(expected).timestamp() if expected else at)
+    assert target == (("minute", source.zone) if expected else None)
+    if phrase.startswith("明天") and phrase[2].isdigit():
+        assert text.startswith("2026-12-16 ")
+
+
+def test_date_hints_must_match_whole_source_terms_and_real_local_clocks():
+    at = datetime.fromisoformat("2026-12-15T14:30:00+08:00").timestamp()
+    source = Message(9, "周三发货", at, zone="Asia/Shanghai")
+    assert resolve_timing("下周三发货", [source], pending=True)[1:] == (at, None)
+    assert resolve_timing("下周三发货", [source], when="周三", pending=True)[2] is None
+    clock = replace(source, id=10, text="上午9点")
+    combined = resolve_timing("周三上午9点发货", [source, clock], pending=True)
+    assert (
+        combined[1] == datetime.fromisoformat("2026-12-16T09:00:00+08:00").timestamp()
+    )
+    for time in ("2026-03-08 02:30", "2026-11-01 01:30"):
+        message = Message(11, time, at, zone="America/New_York")
+        assert resolve_timing(time, [message], pending=True)[1:] == (at, None)
+
+
 def test_event_date_and_narration_time_are_distinct_during_reprocessing():
     draft = _proposal("我上个月和小明在广州讨论过课程表项目")
     assert draft.valid_from == AT
@@ -993,6 +1081,44 @@ def test_plans_keep_their_outcome_and_only_close_a_matching_commitment():
     assert decide(pending, _stored(completed)) == "historic"
     assert decide(cancelled, _stored(pending)) == "related"
     assert decide(cancelled, _stored(_proposal("我打算去南京"))) == "supersede"
+
+
+async def test_denied_and_questioned_plan_updates_do_not_close_the_original_plan():
+    pending = _stored(_proposal("我计划明天完成课程表"))
+    completed = _proposal("我已经完成了课程表", 2)
+    rejected = [
+        ("课程表我还没写完", "completed"),
+        ("明天就能做完课程表", "completed"),
+        ("已经安排好明天的时间", "completed"),
+        ("我不想取消课程表", "cancelled"),
+        ("课程表要不要取消？", "cancelled"),
+    ]
+    rows = [Message(i, source, AT + i) for i, (source, _) in enumerate(rejected, 1)]
+    rows.append(Message(6, "一开始没写完，后来已经完成了课程表", AT + 6))
+    candidates = [
+        {
+            "evidence": i,
+            "plan_status": status,
+            "kind": "plan",
+            "note": "已完成课程表" if status == "completed" else "已取消课程表",
+        }
+        for i, (_, status) in enumerate(rejected, 1)
+    ]
+    candidates.append({**candidates[0], "evidence": 6})
+
+    async def review(_):
+        return json.dumps({"facts": candidates})
+
+    stats = ExtractionStats()
+    [approved] = await extract(rows, {}, review, stats=stats)
+    assert approved.evidence_ids == (6,)
+    assert stats.reasons == {"state": 5}
+    for body, status in rejected:
+        assert (
+            decide(replace(completed, plan_status=status), pending, plan_support=body)
+            == "related"
+        )
+    assert decide(completed, pending, plan_support=rows[-1].text) == "supersede"
 
 
 async def test_preserve_message_clocks_and_compress_only_supported_role_text():
@@ -1193,6 +1319,72 @@ async def test_short_window_uses_only_its_own_evidence_and_keeps_qualifiers():
         item = dict(base, kind="summary", **extra)
         with pytest.raises(ReviewUnavailable):
             await extract([msg], {}, review)
+
+
+async def test_personal_slots_keep_the_real_speaker_and_uncut_conditions():
+    """A shortened quote must not reassign a conditional, family or other speaker's fact."""
+    from yun.access import Identity
+
+    speaker = Identity(
+        "demo", "adapter", "bot", "role", "u1", "g", "cid", "adapter:GroupMessage:g"
+    )
+    messages = [
+        Message(1, "假设我失忆了，我最喜欢拿铁。", AT, identity=speaker),
+        Message(2, "奶奶喜欢拿铁。", AT, identity=speaker),
+        Message(3, "阿澈最近改喝拿铁了。", AT, identity=speaker),
+        Message(4, "阿澈：我喜欢拿铁。", AT, identity=speaker),
+        Message(5, "如果今天有空就去跑步。我喜欢拿铁，你呢？", AT, identity=speaker),
+        Message(6, "你好", AT, identity=replace(speaker, user_id="u2"), label="阿澈"),
+    ]
+    item = {
+        "kind": "preference",
+        "attribute": "preference.drink",
+        "value": "拿铁",
+        "note": "喜欢拿铁",
+    }
+    proposals = [dict(item, evidence=[i]) for i in range(1, 6)]
+    proposals[3]["quote"] = "我喜欢拿铁"
+
+    async def review(_):
+        return json.dumps({"facts": proposals})
+
+    stats = ExtractionStats()
+    [valid] = await extract(messages, {}, review, stats=stats)
+    assert valid.evidence_ids == (5,) and valid.value == "拿铁"
+    assert stats.reasons == {"identity": 4}
+    proposals.pop()
+    assert await extract(messages, {}, review) == []
+
+
+async def test_reversed_slot_polarity_cannot_override_a_clear_statement():
+    """Only an explicit source and a matching note can supply a missing negative sign."""
+    messages = [
+        Message(1, "我不喜欢拿铁", AT),
+        Message(2, "我喜欢拿铁", AT),
+        Message(3, "我现在不再喝拿铁，改喝乌龙茶", AT),
+        Message(4, "不要再叫我小栖了，以后叫我团子", AT),
+    ]
+    drink = {"kind": "preference", "attribute": "preference.drink", "value": "拿铁"}
+    address = {"kind": "profile", "attribute": "profile.address", "evidence": [4]}
+    proposals = [
+        dict(drink, evidence=[1], note="喜欢喝拿铁"),
+        dict(drink, evidence=[2], note="不喜欢拿铁", polarity=-1),
+        dict(drink, evidence=[3], note="不再喝拿铁"),
+        dict(drink, evidence=[3], value="乌龙茶", note="改喝乌龙茶"),
+        dict(address, value="小栖", note="希望被叫作小栖"),
+        dict(address, value="团子", note="希望被叫作团子"),
+    ]
+
+    async def review(_):
+        return json.dumps({"facts": proposals})
+
+    drafts = await extract(messages, {}, review)
+    assert [(d.value, d.polarity) for d in drafts] == [
+        ("拿铁", -1),
+        ("乌龙茶", 1),
+        ("团子", 1),
+    ]
+    assert drafts[0].evidence_ids == (3,)
 
 
 async def test_low_confidence_proposals_never_trigger_retries_or_bypass_schema():

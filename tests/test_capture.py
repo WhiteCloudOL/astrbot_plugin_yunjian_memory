@@ -437,6 +437,26 @@ async def test_failure_capacity_retry_tickets_and_retention(db):
     await db.write(exercise)
 
 
+@pytest.mark.parametrize("capacity", [1, 10])
+async def test_foreground_selection_fills_only_the_matching_passive_source(
+    db, capacity
+):
+    config = {**DEFAULTS, "instant_llm": True, "queue_limit": capacity}
+
+    def exercise(c):
+        text = "最近开始学画画"
+        assert queue.capture(c, ME, "a", text, NOW, config)
+        for body, pid in ((text + "呀", "wrong"), (text, "known"), (text, "other")):
+            assert not queue.capture(c, ME, "a", body, NOW, config, provider=pid)
+        job = queue.claim(c, extraction=True, now=NOW, config=config)
+        assert job["provider"] == "known"
+        assert len(job["messages"]) == 1
+        queue.finish(c, job)
+        assert not queue.claim(c, extraction=True, now=NOW, config=config)
+
+    await db.write(exercise)
+
+
 async def test_provider_change_unblocks_the_oldest_window_without_resetting_retries(db):
     config = {**DEFAULTS, "instant_llm": True}
 
@@ -665,6 +685,38 @@ async def test_onebot_legacy_evidence_recall_after_expiry_and_restore(db):
     await backups.restore(backup)
     assert not await db.read(lambda c: c.execute("SELECT 1 FROM memories").fetchone())
     assert not any((await check_indexes(db)).values())
+
+
+@pytest.mark.parametrize("budget", [0, 1])
+async def test_partial_withdrawal_preserves_failed_window_retry_budget(db, budget):
+    """Removing one source must not silently authorize a fresh round of paid calls."""
+    cfg = {**DEFAULTS, "batch_messages": 2, "extract_retries": budget}
+
+    def withdraw(c):
+        for i in range(2):
+            assert queue.capture(c, ME, str(i), f"我报名了课程{i}", NOW, cfg)
+        job = queue.claim(c, extraction=True, now=NOW + 1, config=cfg)
+        queue.finish(c, job, "ReviewJSON", config=cfg)
+        first = c.execute("SELECT uid FROM evidence ORDER BY id LIMIT 1").fetchone()[0]
+        revoke(c, [first])
+        queue.tick(c, cfg, NOW + cfg["idle_seconds"] + 60)
+        [report] = jobs(c)
+        assert (report["attempts"], report["total"], report["error"]) == (
+            1,
+            1,
+            "ReviewJSON",
+        )
+        if not budget:
+            assert report["state"] == "failed"
+            assert not queue.claim(c, extraction=True, now=NOW + 500, config=cfg)
+            queue.retry(c, job["id"], cfg)
+        retry = queue.claim(c, extraction=True, now=NOW + 500, config=cfg)
+        assert retry["attempts"] == budget + 1
+        assert [m.text for m in retry["messages"]] == ["我报名了课程1"]
+        queue.finish(c, retry, "ReviewJSON", config=cfg)
+        assert jobs(c)[0]["state"] == "failed"
+
+    await db.write(withdraw)
 
 
 async def test_committed_withdrawal_preserves_independent_support_after_raw_expiry_and_restore(

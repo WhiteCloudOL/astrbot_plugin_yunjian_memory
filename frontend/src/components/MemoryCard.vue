@@ -5,7 +5,7 @@ import { isQQ } from '../qq'
 import { percent, stamp } from '../format'
 import { states, scopes, speakerLabels, types, type MemoryRow, type MemoryFilter } from '../types'
 import { mutate, mutation, notify, personaName, showMemory } from '../workspace'
-import { post } from '../api'
+import { batchSelection, post } from '../api'
 import QQBadge from './QQBadge.vue'
 import KindIcon from './KindIcon.vue'
 const props = defineProps<{ memory: MemoryRow; sort: MemoryFilter['sort']; timeline: boolean }>()
@@ -35,7 +35,11 @@ async function pin() {
   const entry = m.value
   if (historical.value || selected.value.length || mutation.value) return
   await mutate(async () => {
-    await post('batch', { ids: [entry.id], action: entry.pinned ? 'unpin' : 'pin', confirm: false })
+    await post('batch', {
+      ...batchSelection([entry]),
+      action: entry.pinned ? 'unpin' : 'pin',
+      confirm: false,
+    })
     notify(entry.pinned ? '已解除固定' : '已固定，这条记忆将不会自然衰减')
   })
 }

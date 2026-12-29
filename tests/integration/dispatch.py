@@ -6,6 +6,7 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 
 async def check_dispatch(instance, manager, plugin: Path, post) -> None:
@@ -227,6 +228,9 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         # existed at the time of dispatch.
         conversations.session_conversations.pop(private.unified_msg_origin)
         await dispatch(private)
+        # An independently cancelled host dependency must not stop later events.
+        with patch.object(mem, "access", side_effect=asyncio.CancelledError):
+            await dispatch(incoming("这次查找被取消了", group="A"))
         await dispatch(group)
         await dispatch(incoming("同伴指令", group="A"), peer=True)
         rows = await read("SELECT * FROM evidence ORDER BY id")
@@ -992,6 +996,9 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         assert original.get_extra("yunjian.turn.v1") is None
         assert len(await read("SELECT key FROM erasures WHERE kind='onebot'")) == 2
         print("OneBot group, mismatched and out-of-order friend withdrawals: OK")
+        from partners import check_onebot_followup
+
+        await check_onebot_followup(instance, caller, incoming, dispatch)
         question = incoming("能帮我看看相册打不开的原因吗", group="A", user="visitor")
         reply = incoming("看了日志，建议先检查网关", group="A", user="helper")
         reply.message_obj.message.insert(
@@ -1084,6 +1091,10 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         unresolved = incoming("你对他还有印象吗？", user="22222", **room)
         assert not (await chat(unresolved)).extra_user_content_parts
         assert not await instance.search_memory(unresolved, "合作闯关")
+        for body in ("我最近改喝无糖乌龙茶了", "最近改喝无糖乌龙茶，下午尽量不喝咖啡"):
+            change = incoming(body, user="22222", **room)
+            assert not (await chat(change)).extra_user_content_parts
+            assert change.get_extra("yunjian.skip_fallback.v1") is True
         named = incoming("你还记得小林喜欢喝什么吗？", user="22222", **room)
         assert not (await chat(named)).extra_user_content_parts
         assert named.get_extra("yunjian.skip_fallback.v1") is True
@@ -1100,6 +1111,20 @@ async def check_dispatch(instance, manager, plugin: Path, post) -> None:
         decline = incoming("请不要查我的记忆")
         assert not (await chat(decline)).extra_user_content_parts
         assert not await instance.search_memory(decline, "芒果")
+        for actor, drink in (("11111", "红茶"), ("22222", "乌龙茶")):
+            preference = incoming(f"云笺 记住 我喜欢喝{drink}", user=actor, **room)
+            preference.role = "admin"
+            [saved] = [
+                r async for r in instance.yunjian(preference, f"记住 我喜欢喝{drink}")
+            ]
+            assert "已记住" in saved.get_plain_text()
+        for question in ("最喜欢喝哪种茶？", "你记得他喜欢喝什么饮料吗？"):
+            ask = incoming(question, user="22222", **room)
+            ask.message_obj.message.insert(0, At(qq="11111"))
+            addressed = await chat(ask)
+            assert ask.get_extra("yunjian.skip_fallback.v1") is True
+            body = "".join(p.text for p in addressed.extra_user_content_parts)
+            assert "红茶" in body and "乌龙茶" not in body and "合作闯关" not in body
         await set_policy(**prior_policy)
         print("OneBot exact mention, impression follow-up and correction context: OK")
         print(

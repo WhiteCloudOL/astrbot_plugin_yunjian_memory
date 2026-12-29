@@ -414,6 +414,52 @@ async def test_truncated_output_retries_once_and_verbatim_note_does_not_retry(
         await mem.close()
 
 
+async def test_context_limit_keeps_the_window_for_manual_retry(tmp_path):
+    source = "昨天我做完了春季手工作品"
+
+    class SmallContext(WindowModel):
+        async def text_chat(self, **kwargs):
+            response = await super().text_chat(**kwargs)
+            if len(self.calls) == 1:
+                raise RuntimeError("maximum context length exceeded: " + source)
+            return response
+
+    model = SmallContext()
+    model.release.set()
+    model.decisions[source] = {"note": "完成了春季手工作品"}
+    mem = model.instance(tmp_path, extract_retries=4)
+    await mem.open()
+    try:
+        assert await mem.capture(await mem.access(ME), "event", source)
+        await mem.summarize()
+        async with asyncio.timeout(5):
+            assert await model.started.get() == [source]
+            while True:
+                tasks = await mem.db.read(jobs)
+                job = next(j for j in tasks if j["kind"] == "extract")
+                if job["state"] != "running":
+                    break
+                await asyncio.sleep(0.01)
+            assert (job["state"], job["error"], job["attempts"]) == (
+                "failed",
+                "ReviewContext",
+                1,
+            )
+            assert source not in str(tasks)
+            await mem.db.write(lambda c: queue.retry(c, job["id"], mem.config))
+            mem.scheduler.notify()
+            await model.wait_for_commit(mem)
+            assert [texts for _, texts in model.calls] == [[source], [source]]
+            assert (
+                await mem.db.read(
+                    lambda c: c.execute("SELECT count(*) FROM memories").fetchone()[0]
+                )
+                == 1
+            )
+    finally:
+        await mem.close()
+
+
 async def test_extractor_retry_records_only_specific_categories_and_recovers(tmp_path):
     """Exercise malformed, unsupported and timed-out decisions through the worker."""
     prompts = []
@@ -635,6 +681,55 @@ async def test_smaller_windows_and_rate_limits_cannot_reorder_or_exhaust_waiting
             assert not queue.claim(c, extraction=True, now=now + 100, config=current)
             assert queue.commit_batch(c, job, [], current) == 0
         assert queue.pending_count(c) == 0
+
+    await db.write(cycle)
+
+
+async def test_group_mode_switch_cannot_overtake_the_same_speakers_retry(db):
+    grouped = {**DEFAULTS, "batch_messages": 2, "auto_summary": True}
+    immediate = {**grouped, "instant_llm": True}
+    now = time.time()
+
+    def cycle(c):
+        assert queue.capture(c, ME, "a", "我以前常喝咖啡", now - 2, grouped)
+        assert queue.capture(
+            c, replace(ME, user_id="b"), "b", "我喝乌龙茶", now - 1, grouped
+        )
+        original = queue.claim(c, extraction=True, now=now, config=grouped)
+        queue.finish(c, original, "ReviewTimeout", config=grouped)
+        queue.prepare(c, immediate, now)
+        assert queue.capture(c, ME, "c", "现在改喝茶了", now, immediate)
+        other = replace(ME, user_id="d")
+        assert queue.capture(c, other, "d", "我习惯早起", now, immediate)
+        independent = queue.claim(c, extraction=True, now=now, config=immediate)
+        assert independent["identity"] == other
+        queue.commit_batch(c, independent, [], immediate)
+        assert not queue.claim(c, extraction=True, now=now, config=immediate)
+        retry = queue.claim(c, extraction=True, now=now + 60, config=immediate)
+        assert retry["messages"] == original["messages"]
+        assert not queue.claim(c, extraction=True, now=now + 60, config=immediate)
+        queue.commit_batch(c, retry, [], immediate)
+        latest = queue.claim(c, extraction=True, now=now + 60, config=immediate)
+        assert [m.key for m in latest["messages"]] == ["c"]
+
+    await db.write(cycle)
+
+
+async def test_smaller_retry_windows_keep_their_truncation_hint(db):
+    now = time.time()
+    original = {**DEFAULTS, "batch_messages": 4}
+    smaller = {**original, "batch_messages": 2}
+
+    def cycle(c):
+        for i in range(4):
+            assert queue.capture(c, ME, str(i), f"今天的日程{i}", now, original)
+        before = queue.claim(c, extraction=True, now=now, config=original)
+        queue.finish(c, before, "ReviewTruncated", config=original)
+        for start in (0, 2):
+            part = queue.claim(c, extraction=True, now=now + 60, config=smaller)
+            assert part["attempts"] == 2 and part["error"] == "ReviewTruncated"
+            assert part["messages"] == before["messages"][start : start + 2]
+            queue.commit_batch(c, part, [], smaller)
 
     await db.write(cycle)
 

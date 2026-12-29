@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Mapping, Sequence
+from typing import Literal, NamedTuple
 
 from ..access import Identity
 from .text import normalize
@@ -22,6 +23,23 @@ _SWITCH = re.compile(r"(?:那|那么|还有)?(?:呢|呐|怎么样|如何|那边)
 _GENERIC = frozenset(
     "这 那 这个 那个 其他 其它 别的 另一个 哪个 哪些 有个 一个 任何 所有 同一个 各个 每个 很多 不同 某个 谁的 我 的".split()
 )
+_HERE = {"本", "我们", "咱们", "当前", "这个", "这", "此"}
+_OTHER = {"其他", "其它", "别的", "另一个", "另外的", "另外一个"}
+_ANY = {"哪些", "哪个", "所有", "各个", "每个"}
+_RELATIVE = re.compile(
+    r"(?P<lead>(?:请问|(?:你)?(?:知道|还记得|记得)|刚才|刚刚|昨天|今天|前天|最近|上次|之前|我){0,5}?)"
+    rf"(?P<scope>{'|'.join(sorted(_HERE | _OTHER | _ANY))})?"
+)
+_LOCATION = re.compile(r"(?:^|在|从)群(?:聊)?(?:里面|里|内|中)")
+
+
+class GroupSource(NamedTuple):
+    """Separate a literal source from a request for groups without a named ID."""
+
+    group_id: str
+    topic: str
+    question: str
+    scope: Literal["", "groups", "other"] = ""
 
 
 def _name(value: str) -> str:
@@ -36,7 +54,18 @@ def _split(text: str) -> tuple[set[str], str, str]:
     body = _GROUP_NUMBER.sub("", text).strip()
     match = _NAMED.search(body)
     if not match:
+        if location := _LOCATION.search(body):
+            return numbers, "群里", body[: location.start()] + body[location.end() :]
         return numbers, "", body
+    relative = _RELATIVE.fullmatch(match["name"].strip())
+    if relative and (
+        relative["scope"] or match[0].endswith(("里", "中", "内", "里面"))
+    ):
+        return (
+            numbers,
+            relative["scope"] or "群里",
+            (body[: match.start()] + relative["lead"] + body[match.end() :]).strip(),
+        )
     label = _name(match["name"])
     if not label or label in _GENERIC or label.endswith(("的", "个", "些")):
         return numbers, "", body
@@ -52,7 +81,7 @@ def group_query(
     question: str,
     group_id: str,
     other_sessions: bool,
-) -> tuple[str, str, str] | None:
+) -> GroupSource | None:
     """Resolve one group and keep the user's topic when only the group changes.
 
     Args:
@@ -65,9 +94,8 @@ def group_query(
         other_sessions: Whether the tool explicitly requested other sessions.
 
     Returns:
-        Group ID, topic and the user's question without the source name.
-        An empty group ID leaves ordinary search unchanged. Unresolved or
-        conflicting source references return None.
+        Group filter, topic and the user's question without the source name.
+        Unresolved or conflicting source references return None.
     """
     original = normalize(question or text)
     ids, label, body = _split(original)
@@ -96,11 +124,18 @@ def group_query(
             ):
                 ids.add(n)
                 metadata = True
-    if label in {"本", "我们", "咱们", "当前"}:
+    scope: Literal["", "groups", "other"] = ""
+    if label in _HERE or (label == "群里" and who.group_id and not other_sessions):
         if who.group_id:
             ids.add(who.group_id)
         else:
             return None
+    elif label in _OTHER:
+        if who.group_id in ids:
+            return None
+        scope = "other"
+    elif label in _ANY or label == "群里":
+        scope = "groups"
     elif label and who.platform_id == "aiocqhttp":
         exact, prefixes = set(), set()
         for gid, name in names.items():
@@ -117,11 +152,11 @@ def group_query(
             ids.update(matched)
         else:
             return None
-    if not ids:
-        return "", text, ""
-    if len(ids) != 1:
+    if not ids and not scope:
+        return GroupSource("", text, "")
+    if len(ids) > 1:
         return None
-    gid = ids.pop()
+    gid = ids.pop() if ids else ""
     if requested and _SWITCH.fullmatch(body):
         for previous in reversed(recent[-4:]):
             old_id, old_name, prior = _split(normalize(previous))
@@ -131,14 +166,14 @@ def group_query(
         else:
             body = ""
     if metadata and question and requested:
-        return gid, body, ""
+        return GroupSource(gid, body, "", scope)
     if not question and not metadata:
-        return gid, body, ""
+        return GroupSource(gid, body, "", scope)
     if gid.isascii() and gid.isdigit():
         if metadata:
             topic = topic.partition(gid)[2].strip()
         elif not group_id:
             topic = re.sub(rf"(?<![a-z0-9]){gid}(?![a-z0-9])", " ", topic).strip()
     if not topic and requested:
-        return gid, body, ""
-    return gid, topic, body if question else ""
+        return GroupSource(gid, body, "", scope)
+    return GroupSource(gid, topic, body if question else "", scope)

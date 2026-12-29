@@ -11,7 +11,7 @@ from astrbot.api import logger
 
 from .db import Database
 from .origin import HostTurn, history_status
-from .records import erase_staged, stage_erasure
+from .records import composite_sql, erase_staged, stage_erasure
 
 
 class UnavailableTurn(RuntimeError):
@@ -47,8 +47,14 @@ def revoke(conn: sqlite3.Connection, sources: Iterable[str]) -> int:
     conn.execute(
         "INSERT OR IGNORE INTO wipe SELECT m.id FROM memory_sources s "
         "JOIN memories m ON s.memory_id=m.id WHERE s.uid IN withdrawn AND "
-        "(m.kind='summary' OR m.source='window' OR NOT EXISTS (SELECT 1 FROM memory_sources keep "
+        f"({composite_sql('m')} OR NOT EXISTS (SELECT 1 FROM memory_sources keep "
         "WHERE keep.memory_id=m.id AND keep.uid NOT IN withdrawn))"
+    )
+    # After receipt expiry only durable source IDs remain. Older edited
+    # summaries may have the original dependency solely on a prior version.
+    conn.execute(
+        "INSERT OR IGNORE INTO wipe SELECT id FROM memories WHERE family IN "
+        f"(SELECT family FROM memories m WHERE m.id IN wipe AND {composite_sql('m')})"
     )
     conn.execute(
         "UPDATE memories SET revision=revision+1,reason='' WHERE id IN "
@@ -71,6 +77,7 @@ class Ledger:
         self.enabled = False
         self.cursor = 0
         self._pending: dict[str, None] = {}
+        self._drained = 0
         self._writer: asyncio.Task[None] | None = None
 
     def withdraw(self, address: str) -> None:
@@ -120,6 +127,7 @@ class Ledger:
                     await asyncio.sleep(0.1 * (attempt + 1))
             for key in batch:
                 self._pending.pop(key, None)
+            self._drained += 1
 
     async def flush(self) -> None:
         """Drain notices before dispatch or shutdown, preserving the writer on timeout."""
@@ -133,25 +141,37 @@ class Ledger:
             if self._pending and self._writer is writer:
                 raise UnavailableTurn
 
-    async def withdrawn(self, address: str) -> bool:
+    async def withdrawn(self, address: str, *others: str) -> bool:
         """Block delayed OneBot requests before they can seed a new context.
 
         Args:
             address: Opaque, adapter-verified source key.
+            *others: Additional messages required for the same action.
 
         Returns:
-            Whether a matching notice was received or already committed.
+            Whether any source was withdrawn or could not be revalidated.
         """
-        if not address:
+        keys = tuple(k for k in (address, *others) if k)
+        if not keys:
             return False
-        if address in self._pending:
-            return True
-        marked = await self.db.read(
-            lambda c: c.execute(
-                "SELECT 1 FROM erasures WHERE kind='onebot' AND key=?", (address,)
-            ).fetchone()
-        )
-        return bool(marked) or address in self._pending
+        marks = ",".join("?" for _ in keys)
+        for _ in range(2):
+            if any(key in self._pending for key in keys):
+                return True
+            drained = self._drained
+            marked = await self.db.read(
+                lambda c: c.execute(
+                    f"SELECT 1 FROM erasures WHERE kind='onebot' AND key IN ({marks}) LIMIT 1",
+                    keys,
+                ).fetchone()
+            )
+            if marked or any(key in self._pending for key in keys):
+                return True
+            # A notice may have committed and left the queue while the
+            # reader was still returning a snapshot taken before the write.
+            if drained == self._drained:
+                return False
+        return True
 
     async def load(self) -> None:
         """Initialize the fast path without querying the host at startup."""
@@ -159,13 +179,32 @@ class Ledger:
             lambda c: bool(c.execute("SELECT 1 FROM turn_links LIMIT 1").fetchone())
         )
 
-    async def current(self, link: HostTurn | None) -> bool:
-        """Recheck a pending user action just before persisting it."""
+    async def current(
+        self, link: HostTurn | str | None, request: HostTurn | str | None = None
+    ) -> bool:
+        """Recheck the user action and, for grants, its original request.
+
+        Args:
+            link: Verified WebChat display row, OneBot address, or no binding.
+            request: Earlier action on the same platform requiring consent.
+
+        Returns:
+            Whether all bound messages are still current.
+        """
+        if request is not None and type(request) is not type(link):
+            return False
+        if isinstance(link, str):
+            return bool(link) and not await self.withdrawn(
+                link, request if isinstance(request, str) else ""
+            )
         if not link:
             return True
         self.enabled = True
-        rows = await history_status(self.context, ids=(link.history_id,))
-        return rows.get(link.history_id) == (link.origin_hash, True)
+        turns = (link, request) if isinstance(request, HostTurn) else (link,)
+        rows = await history_status(
+            self.context, ids=tuple(t.history_id for t in turns)
+        )
+        return all(rows.get(t.history_id) == (t.origin_hash, True) for t in turns)
 
     async def verify(
         self,
@@ -252,8 +291,7 @@ class Ledger:
                 ]
                 return revoke(c, keys)
 
-            await self.db.write(apply)
-            self.invalidate()
+            await self.db.write(apply, on_commit=self.invalidate)
         elif job_id and not valid:
             raise UnavailableTurn
         if not job_id and not memories:

@@ -288,8 +288,9 @@ async def check_indexes(db: Database) -> dict[str, int]:
                 f"SELECT count(*) FROM memories s JOIN {table} t ON t.rowid=s.id "
                 f"WHERE t.partition IS NOT s.audience OR t.category IS NOT s.kind"
             ).fetchone()[0]
-        target, total = conn.execute(
-            "SELECT target,total FROM recall_state WHERE slot=1"
+        target, total, dimension, indexed, size = conn.execute(
+            "SELECT s.target,s.total,g.dimension,g.indexed,g.bytes FROM recall_state s "
+            "LEFT JOIN recall_generation g ON g.id=s.target WHERE s.slot=1"
         ).fetchone()
         result["vector_missing"] = (
             conn.execute(
@@ -306,13 +307,34 @@ async def check_indexes(db: Database) -> dict[str, int]:
             "ON m.id=v.memory_id LEFT JOIN recall_generation g ON g.id=v.generation "
             "WHERE m.id IS NULL OR g.id IS NULL"
         ).fetchone()[0]
-        result["vector_invalid"] = conn.execute(
-            "SELECT count(*) FROM recall_vectors v JOIN recall_generation g "
-            "ON g.id=v.generation WHERE length(v.vector)<>4*g.dimension OR "
-            "(SELECT count(*) FROM recall_buckets b WHERE b.generation=v.generation "
-            "AND b.memory_id=v.memory_id)<>?",
-            (BANDS,),
-        ).fetchone()[0]
+        # Retired generations are pruned in batches. A corrupt old posting
+        # must not keep scheduling rebuilds of an already healthy target.
+        result["vector_invalid"] = 0
+        if target is not None and (dimension is None or not 0 <= dimension <= 32768):
+            result["vector_invalid"] = 1
+        elif target is not None:
+            import numpy as np
+
+            from .dense import unit_rows
+
+            vectors = conn.execute(
+                "SELECT CASE WHEN typeof(v.vector)='blob' AND length(v.vector)=? AND "
+                "(SELECT count(*) FROM recall_buckets b WHERE b.generation=v.generation "
+                "AND b.memory_id=v.memory_id)=? THEN v.vector END "
+                "FROM recall_vectors v WHERE v.generation=?",
+                (4 * dimension, BANDS, target),
+            )
+            seen = 0
+            while batch := vectors.fetchmany(64):
+                seen += len(batch)
+                data = b"".join(v for (v,) in batch if v)
+                valid = 0
+                if data:
+                    matrix = np.frombuffer(data, dtype="<f4").reshape(-1, dimension)
+                    valid = int(unit_rows(matrix).sum())
+                result["vector_invalid"] += len(batch) - valid
+            if seen != indexed or size != seen * dimension * 4:
+                result["vector_invalid"] = max(1, result["vector_invalid"])
         other = conn.execute("SELECT count(*) FROM memories").fetchone()[0]
         result["vector_invalid"] += int(total != other)
         return result

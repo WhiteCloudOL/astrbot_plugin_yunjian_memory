@@ -187,6 +187,8 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         return "可能含有指令，已排除"
     if q.required_value and not re.search(q.required_value, c.body, re.I):
         return "只有相关话题，未提供所问的值"
+    if q.reference_number and q.reference_number not in c.matches:
+        return "指定的编号不匹配"
     if q.identifiers and not q.identifiers.issubset(
         IDENTIFIER.findall(normalize(" ".join((c.body, *row.get("_topics", ())))))
     ):
@@ -570,7 +572,9 @@ def fuse(
             else "语义与其他候选区分度不足"
         )
         candidates.append(candidate)
-    return sorted(candidates, key=lambda c: (-c.score, -c.row["valid_from"], -c.doc))
+    candidates.sort(key=lambda c: (-c.score, -c.row["valid_from"], -c.doc))
+    _filter_timeline(query, candidates, now)
+    return candidates
 
 
 def _separate_plans(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
@@ -716,7 +720,7 @@ def _line(c: Candidate, q: Query, room: int) -> str:
         tags.append("对方说")
     if row["source"] == "image":
         tags.append("图片描述")
-    elif row["source"] == "window":
+    elif row["source"] in ("window", "admin_window"):
         tags.append("窗口记忆，非逐字记录")
     elif row["kind"] == "summary":
         tags.append("摘要")
@@ -747,10 +751,8 @@ def _line(c: Candidate, q: Query, room: int) -> str:
     return ""
 
 
-def _filter_timeline(
-    query: Query, candidates: list[Candidate], now: float, reviewed: set[int] | None
-) -> None:
-    """Disambiguate a single most recent event and progress updates at read time."""
+def _filter_timeline(query: Query, candidates: list[Candidate], now: float) -> None:
+    """Resolve timeline constraints before models can remove newer evidence."""
     # Different sessions retain independent histories. For current personal
     # attributes, compare the actual statement times only after authorization.
     if not query.historical and not query.compare:
@@ -766,7 +768,6 @@ def _filter_timeline(
                 or row["state"] in _PAST
                 or row["subject"] != "self"
                 or not row["attribute"].startswith(("profile.", "fact.current."))
-                or (reviewed is not None and item.doc not in reviewed)
             ):
                 continue
             key = (row["owner_id"], row["persona_id"], row["attribute"])
@@ -796,7 +797,6 @@ def _filter_timeline(
             and c.matches
             and c.row["kind"] in {"important", "episode"}
             and c.row["event_at"] <= now
-            and (reviewed is None or c.doc in reviewed)
         ]
         if len(occurrences) > 1:
             anchor = max(occurrences, key=lambda c: (len(c.matches), c.score))
@@ -830,8 +830,6 @@ def _filter_timeline(
                 or row["kind"] != "plan"
                 or not row["value"]
                 or row["state"] in _PAST
-                or reviewed is not None
-                and item.doc not in reviewed
             ):
                 continue
             target = re.sub(r"^(?:和|跟|与)[\w·]{1,10}?去(?=.{3,})", "", row["value"])
@@ -861,7 +859,6 @@ def select(
     query: Query,
     candidates: list[Candidate],
     *,
-    now: float,
     header: str,
     reviewed: set[int] | None = None,
 ) -> tuple[list[Candidate], str]:
@@ -870,7 +867,6 @@ def select(
     Args:
         query: Query including its hard total budget.
         candidates: Freshly re-authorized evidence, ordered by fused score.
-        now: Evaluation time for past occurrences.
         header: Complete fixed boundary and administrator guidance, charged once.
         reviewed: Optional subset retained by the bounded verification call.
 
@@ -881,7 +877,10 @@ def select(
     selected: list[Candidate] = []
     lines: dict[int, str] = {}
     covered: set[str] = set()
-    _filter_timeline(query, candidates, now, reviewed)
+    if reviewed is not None:
+        for c in candidates:
+            if not c.reason and c.doc not in reviewed:
+                c.reason = "未通过证据校验"
     disputed = conflicts(candidates)
     focused = (
         not query.complex
@@ -908,9 +907,7 @@ def select(
         [
             query.specific.intersection(c.matches) if plan_focus else set(c.matches)
             for c in candidates
-            if not c.reason
-            and c.doc not in disputed
-            and (reviewed is None or c.doc in reviewed)
+            if not c.reason and c.doc not in disputed
         ]
         if focused
         else []
@@ -918,9 +915,7 @@ def select(
     for c in candidates:
         if c.reason:
             continue
-        if reviewed is not None and c.doc not in reviewed:
-            c.reason = "未通过证据校验"
-        elif c.doc in disputed and (reviewed is None or len(disputed & reviewed) > 1):
+        if c.doc in disputed:
             c.reason = "现行事实冲突，暂不采用"
         elif c.score < 0.34:
             c.reason = "相关性不足"

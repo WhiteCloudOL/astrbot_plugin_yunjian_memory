@@ -112,8 +112,9 @@ _PREF = re.compile(
     r"常吃|喝什么|吃什么|还喝|还吃|兴趣|迷上|中意|着迷|爱好|爱烤|喝哪|吃哪|"
     r"prefer|favorite|favourite|do i like"
 )
+_PERSON_TIME = r"(?:现在|目前|如今|当前|原来|以前|之前|当时|曾经|当初)?"
 _PERSON = re.compile(
-    r"我(?:叫|的名|的生|的住|住|是谁|来自|几岁|的昵称|的别名)|怎么称呼我|"
+    rf"我{_PERSON_TIME}(?:叫|的名|的生|的住|居?住|是谁|来自|几岁|的昵称|的别名)|怎么称呼我|"
     r"叫我|称呼|生日|我的家乡|姓名|真名|本名|定居|常住地|住址|住处|"
     r"住的城市|居住地|家在哪|我的职业|我的工作(?!室|站|日)|做什么工作|改回.{0,6}名字|my name|my birthday"
 )
@@ -189,6 +190,12 @@ _VALUE_HINTS = (
 IDENTIFIER = re.compile(
     r"(?<![a-z0-9.])(?:v?(\d+(?:\.\d+){2,3})|([a-z]{1,16}[-_]?\d{2,}[a-z0-9]*))(?![a-z0-9]|\.\d)"
 )
+_REFERENCE_NUMBER = re.compile(
+    r"(?:工单号?|订单号?|编号|单号|序列号|错误码)\s*(?:是|为|[:#])?\s*([0-9]{2,20})(?![a-z0-9])"
+)
+_SPOKEN = re.compile(
+    r"提过|聊过|提到|讨论过|说过|讲过|说的|聊的|谈到|说了|聊了|发过|发了"
+)
 # Explicitly requested properties can be much narrower than the subject.
 # Keep this separate from quoted names and IDs, which are hard constraints.
 _FIELD = re.compile(
@@ -205,7 +212,10 @@ _ATTRIBUTE = (
     (r"生日|birthday", "profile.birthday"),
     (r"叫我|称呼|昵称|小名", "profile.address"),
     (r"叫什么|名字|姓名|真名|本名|我叫|my name", "profile.name"),
-    (r"城市|我住|家乡|来自|常住地|住址|住处|定居|居住地|家在哪|city", "profile.city"),
+    (
+        rf"城市|我{_PERSON_TIME}居?住|家乡|来自|常住地|住址|住处|定居|居住地|家在哪|city",
+        "profile.city",
+    ),
     (r"工作|职业|job", "profile.job"),
 )
 # Category words may be paraphrased in a fact, e.g. "外语" and "学西班牙语".
@@ -375,8 +385,10 @@ class Query:
     first_person: bool = False
     group_id: str = ""
     group_only: bool = False
+    other_groups: bool = False
     required_value: str = ""
     identifiers: frozenset[tuple[str, str]] = frozenset()
+    reference_number: str = ""
     field_terms: tuple[str, ...] = ()
     topic_keys: tuple[tuple[bytes, str], ...] = ()
     participant: str = ""
@@ -395,9 +407,12 @@ class Query:
             args.extend((self.group_id, *access.identity.principal[:3]))
         elif self.group_only:
             clauses.append("m.group_id<>''")
+            if self.other_groups and access.identity.group_id:
+                clauses.append("m.group_id<>?")
+                args.append(access.identity.group_id)
         if self.participant:
             clauses.append(
-                "m.persona_id=? AND m.source<>'window' AND "
+                "m.persona_id=? AND m.source NOT IN ('window','admin_window') AND "
                 "(m.user_id=? OR EXISTS (SELECT 1 FROM event_participants ep "
                 "WHERE ep.memory_id=m.id AND ep.user_id=?)) "
                 "AND m.subject NOT IN ('reported','assistant','context','image')"
@@ -594,6 +609,7 @@ def analyze(
     speaker: bool = False,
     other_sessions: bool = False,
     group_id: str = "",
+    group_scope: str = "",
     user_question: str = "",
     excluded: tuple[int, ...] = (),
     summaries_only: bool = False,
@@ -613,6 +629,7 @@ def analyze(
         speaker: Require the current authenticated account, including for shared grants.
         other_sessions: Exclude the active AstrBot UMO from authorized sources.
         group_id: Additional exact group filter, independent of topic keywords.
+        group_scope: Restrict an unnamed request to groups or to other groups.
         user_question: Source-stripped user question when the tool provided a topic.
         excluded: Previously displayed IDs in this event only.
         summaries_only: Use event time for explicit tool date bounds.
@@ -654,12 +671,13 @@ def analyze(
             )
         )
     )
-    browse = myself or ((speaker or other_sessions or bool(group_id)) and not original)
+    group_only = bool(group_id or group_scope)
+    browse = myself or ((speaker or other_sessions or group_only) and not original)
     if browse:
         explicit = True
         skip = False
     open_recap = bool(_OPEN_RECAP.fullmatch(short)) and (
-        bool(group_id)
+        group_only
         or bool(_PERSONAL.search(compact))
         or "群" in short
         or short != compact
@@ -692,6 +710,7 @@ def analyze(
             enhanced += " " + hint
             break
     value = normalize(enhanced)
+    tool_bounds = summaries_only and (start is not None or end is not None)
     date_match = _CALENDAR.search(value)
     literal_time = bool(
         date_match
@@ -724,10 +743,22 @@ def analyze(
         and date_match
         and start is None
         and end is None
-        and re.search(
-            r"提过|聊过|提到|讨论过|说过|讲过|说的|聊的|谈到", value[date_match.end() :]
-        )
+        and _SPOKEN.search(value[date_match.end() :])
     )
+    if literal and not tool_bounds and (asked := _CALENDAR.search(literal)):
+        # A keyword-only tool call must not widen a single dated statement
+        # lookup. Do not guess the intended date of a multi-period question.
+        if not _CALENDAR.search(literal, asked.end()) and _SPOKEN.search(
+            literal[asked.end() :]
+        ):
+            stated = _interval(literal, now, zone)
+            if stated:
+                window = (
+                    (max(stated[0], window[0]), min(stated[1], window[1]))
+                    if window
+                    else stated
+                )
+                mention = True
     if window is not None:
         start = max(window[0], start) if start is not None else window[0]
         end = min(window[1], end) if end is not None else window[1]
@@ -923,8 +954,8 @@ def analyze(
             words, specific, anchors = (), frozenset(), ()
             if re.search(r"答应|承诺", compact):
                 topic = r"答应|承诺|约好|说好|我会|我来|我陪|我帮|我一定|我负责"
-    group_only = bool(group_id) or (open_recap and "群" in short)
-    if (open_recap or (group_id and not words)) and not (
+    group_only = group_only or (open_recap and "群" in short)
+    if (open_recap or (group_only and not words)) and not (
         kinds or anchors or topic or own_reply
     ):
         words, specific = (), frozenset()
@@ -935,9 +966,8 @@ def analyze(
         )
         if first_person:
             speaker = True
-    if start is not None or end is not None:
-        if summaries_only:
-            mention = False
+    if tool_bounds:
+        mention = False
     if (
         skip
         or (follow and enhanced == original and not explicit)
@@ -946,11 +976,21 @@ def analyze(
         intent, cap = "无需回忆", 0
     field_terms: tuple[str, ...] = ()
     required_value = ""
+    reference_number = ""
     identifiers = frozenset()
     if not (complex_query or browse or recap or raw):
         question_text = normalize(original)
-        if not re.search(r"或|还是|对比|区分|分别|、|\bor\b", question_text):
+        if not re.search(r"或|还是|对比|区分|分别|、|\bor\b", literal or question_text):
             identifiers = frozenset(IDENTIFIER.findall(question_text))
+            if literal and len(asked_codes := IDENTIFIER.findall(literal)) == 1:
+                identifiers = identifiers.union(asked_codes)
+            numbers = _REFERENCE_NUMBER.findall(literal or question_text)
+            if len(numbers) == 1 and not re.search(
+                r"\d\s*(?:[和与及,]|以及)\s*\d", literal or question_text
+            ):
+                reference_number = numbers[0]
+                words = tuple(dict.fromkeys((reference_number, *words)))[:18]
+                specific = frozenset(words) - _GENERIC
         required_value = next(
             (pattern for ask, pattern in _VALUE_HINTS if re.search(ask, question_text)),
             "",
@@ -991,8 +1031,10 @@ def analyze(
         other_sessions=other_sessions,
         group_id=group_id,
         group_only=group_only,
+        other_groups=group_scope == "other",
         required_value=required_value,
         identifiers=identifiers,
+        reference_number=reference_number,
         field_terms=field_terms,
         topic_keys=probes(scrubbed, specific, anchors) if specific or anchors else (),
         own_reply=own_reply,

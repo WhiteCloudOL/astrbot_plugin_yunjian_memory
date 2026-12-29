@@ -16,8 +16,9 @@ from astrbot.api.message_components import Plain
 
 from . import PLUGIN, role_life
 from .access import Access, Identity, admitted, digest
+from .db import join_critical
 from .intake import CONFIRM, Arrival, Intake, require_host_access
-from .origin import HostTurn
+from .origin import HostTurn, onebot_address
 from .plugin_query import (
     MAX_PAGE,
     PURPOSES,
@@ -71,6 +72,7 @@ class _Challenge:
     start: float
     end: float
     message: str
+    request_turn: HostTurn | str | None
     issued_tick: float = field(default_factory=time.monotonic)
 
 
@@ -81,7 +83,8 @@ class _Task:
     start: float
     end: float
     adapter: Any
-    consent_turn: HostTurn | None
+    request_turn: HostTurn | str | None
+    consent_turn: HostTurn | str | None
     job: str = ""
     sent: bool = False
 
@@ -378,12 +381,8 @@ class PluginAPI:
                     "Role identity verification unavailable (%s)", type(exc).__name__
                 )
                 return {"status": "unavailable", "reason": "role_changed"}
-            task = asyncio.create_task(mem.db.write(write))
             try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await asyncio.shield(task)
-                raise
+                return await join_critical(asyncio.create_task(mem.db.write(write)))
             except ValueError:
                 return {"status": "unavailable", "reason": "role_or_capacity_changed"}
 
@@ -410,12 +409,7 @@ class PluginAPI:
         async with mem._lock:
             if not self._role_current(peer):
                 return {"status": "unavailable", "reason": "authorization_changed"}
-            task = asyncio.create_task(mem.db.write(revoke))
-            try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await asyncio.shield(task)
-                raise
+            return await join_critical(asyncio.create_task(mem.db.write(revoke)))
 
     async def _event(
         self, peer: _Partner, event: AstrMessageEvent
@@ -823,6 +817,14 @@ class PluginAPI:
         meta = adapter.meta()
         if meta.name != origin.platform or meta.id != origin.adapter:
             return None
+        if origin.platform == "aiocqhttp":
+            # A reverse WebSocket can switch accounts without replacing the
+            # adapter or delivering a new private message to the observer.
+            clients = getattr(getattr(adapter, "bot", None), "_wsr_api_clients", None)
+            if not isinstance(clients, Mapping) or {str(k) for k in clients} != {
+                origin.bot
+            }:
+                return None
         return adapter
 
     async def bind_followup(
@@ -877,9 +879,17 @@ class PluginAPI:
                     or not (adapter := self._adapter(arrival))
                 ):
                     return unavailable
-                consent_turn = (
-                    await arrival.web.bind(self.memory.context) if arrival.web else None
-                )
+                consent_turn: HostTurn | str | None = None
+                if arrival.web:
+                    consent_turn = await arrival.web.bind(self.memory.context)
+                elif arrival.platform == "aiocqhttp":
+                    consent_turn = onebot_address(
+                        arrival.adapter,
+                        arrival.bot,
+                        "",
+                        arrival.user,
+                        arrival.source.key,
+                    )
                 ref = requested[0]
                 ident = ref[1]
                 page = self._grant(peer, who, purpose, ref)
@@ -894,9 +904,6 @@ class PluginAPI:
                     or row.item["source_session_id"] != who.source_session_id
                     or row.item["subject"] in {"reported", "context", "image"}
                     or row.item["plan_status"] in {"cancelled", "completed"}
-                    or self._adapter(arrival) is not adapter
-                    or page.until <= time.time()
-                    or end <= time.time()
                 ):
                     return unavailable
                 components = event.get_messages()
@@ -906,13 +913,32 @@ class PluginAPI:
                     else ""
                 )
                 receipt = CONFIRM.fullmatch(text)
+                challenge = peer.challenges.get(receipt[1]) if receipt else None
+                version = self.memory.db.version
+                live = await self.memory.ledger.current(
+                    consent_turn, challenge.request_turn if challenge else None
+                )
+                self._still_live(peer, who.source_session_id)
+                now = time.time()
+                if (
+                    not live
+                    or version != self.memory.db.version
+                    or self._adapter(arrival) is not adapter
+                    or peer.grants.get(page.token) is not page
+                    or ident in page.invalid
+                    or min(page.until, end) <= now
+                    or (
+                        row.item["valid_to"] is not None and row.item["valid_to"] <= now
+                    )
+                ):
+                    return unavailable
                 if not receipt:
                     if "同意跟进" in arrival.text or len(peer.challenges) >= _MAX_TASKS:
                         return unavailable
                     code = secrets.token_hex(5)
                     created = time.time()
                     peer.challenges[code] = _Challenge(
-                        page.token, ident, start, end, arrival.source.key
+                        page.token, ident, start, end, arrival.source.key, consent_turn
                     )
                     tz = (
                         calendar_zone(
@@ -939,9 +965,9 @@ class PluginAPI:
                         "confirmation": f"同意跟进 {code}",
                         "expires_at": min(end, created + _CONFIRM_TTL, page.until),
                     }
-                challenge = peer.challenges.get(receipt[1])
                 if (
                     not challenge
+                    or peer.challenges.get(receipt[1]) is not challenge
                     or challenge.binding != page.token
                     or challenge.ident != ident
                     or (start, end) != (challenge.start, challenge.end)
@@ -964,7 +990,13 @@ class PluginAPI:
                     until=end,
                 )
                 peer.tasks[handle] = _Task(
-                    ticket, ident, start, end, adapter, consent_turn
+                    ticket,
+                    ident,
+                    start,
+                    end,
+                    adapter,
+                    challenge.request_turn,
+                    consent_turn,
                 )
                 return {"status": "ok", "handle": handle, "expires_at": end}
             except (ValueError, TypeError, OverflowError, StaleRead, PermissionError):
@@ -1006,33 +1038,44 @@ class PluginAPI:
                     or (phase == "send" and not task.job)
                 ):
                     return unavailable
-                if self._adapter(
-                    task.grant.origin
-                ) is not task.adapter or not await self.memory.ledger.current(
-                    task.consent_turn
-                ):
+                if self._adapter(task.grant.origin) is not task.adapter:
                     peer.tasks.pop(handle, None)
                     return unavailable
                 current = await self._current(
                     peer, task.grant, [task.ident], offline=True
                 )
+                version = self.memory.db.version
+                live = await self.memory.ledger.current(
+                    task.consent_turn, task.request_turn
+                )
+                self._still_live(peer, task.grant.requester.source_session_id)
+                now = time.time()
+                record = current.get(task.ident)
                 if (
-                    not current
+                    not record
+                    or not live
+                    or task.ident in task.grant.invalid
                     or peer.tasks.get(handle) is not task
-                    or not task.start <= time.time() < task.end
+                    or not task.start <= now < task.end
+                    or (
+                        record.item["valid_to"] is not None
+                        and record.item["valid_to"] <= now
+                    )
                     or self._adapter(task.grant.origin) is not task.adapter
                 ):
                     peer.tasks.pop(handle, None)
+                    return unavailable
+                if version != self.memory.db.version:
                     return unavailable
                 if phase == "generate":
                     if task.sent:
                         return unavailable
                     task.job = job_id
-                    row = current[task.ident].item
                     return {
                         "status": "ok",
                         "item": {
-                            k: row[k] for k in ("text", "plan_status", "event_at")
+                            k: record.item[k]
+                            for k in ("text", "plan_status", "event_at")
                         },
                     }
                 # A concurrent retry observes the consumed permit. The caller

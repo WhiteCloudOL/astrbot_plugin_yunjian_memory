@@ -23,6 +23,7 @@ import {
   FlaskConical,
   LayoutDashboard,
   Network,
+  RefreshCw,
   Settings2,
   ShieldAlert,
   TriangleAlert,

@@ -21,7 +21,7 @@ import {
   UserRound,
   UsersRound,
 } from '@lucide/vue'
-import { post, useLoad } from '../api'
+import { batchSelection, post, useLoad } from '../api'
 import { compact, dayText, memoryOwner, numberText, percent, stamp } from '../format'
 import {
   speakerLabels,
@@ -83,6 +83,8 @@ const origins: Record<string, string> = {
   assistant: '自动提取',
   summary: '情景摘要',
   window: '窗口记忆',
+  admin_window: '窗口记忆 · 已修订',
+  admin_summary: '情景摘要 · 已修订',
   manual: '手动记录',
   admin: '管理员录入',
   image: '图片描述',
@@ -102,8 +104,9 @@ watch(
   },
 )
 async function openGraph(id: number) {
+  const persona_id = memory.value?.persona_id
   await close()
-  if (!drawer.value) await go('graph', { graphFocus: 'm:memory:' + id })
+  if (!drawer.value) await go('graph', { graphFocus: 'm:memory:' + id, filters: { persona_id } })
 }
 async function close(cancel = false) {
   if (mutation.value) return
@@ -140,7 +143,7 @@ async function apply(action: BatchAction) {
   )
     return
   await mutate(async () => {
-    await post('batch', { ids: [m.id], action, confirm: action === 'delete' })
+    await post('batch', { ...batchSelection([m]), action, confirm: action === 'delete' })
     notify(message[action])
     if (action === 'delete') drawer.value = null
     else await detail.run(true)
@@ -362,7 +365,9 @@ async function apply(action: BatchAction) {
         <summary><MessageSquareText /> 来源与会话</summary>
         <div class="stack">
           <div v-if="members?.length" class="row wrap">
-            <span class="muted">{{ memory.source === 'window' ? '窗口关联成员' : '事件关联成员' }}</span>
+            <span class="muted">{{
+              ['window', 'admin_window'].includes(memory.source) ? '窗口关联成员' : '事件关联成员'
+            }}</span>
             <div v-for="{ user_id, speaker } in members" :key="user_id" class="stack tight">
               <QQBadge v-if="isQQ(memory)" :identity="{ ...memory, user_id }" show-id />
               <span v-else class="badge">{{ user_id }}</span>

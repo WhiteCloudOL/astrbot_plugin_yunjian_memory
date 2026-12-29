@@ -4,6 +4,7 @@ type Payload = Record<string, unknown>
 type Link = [number, number, string, GraphEdge['kind'] | null, number?, number[]?, number[]?]
 type Entry = {
   key: string
+  endpoint: keyof Routes
   epoch: number
   bulky: boolean
   readers: Set<AbortSignal | undefined>
@@ -41,7 +42,18 @@ let active = 0
 let transferring = false
 let epoch = 0
 
-export function invalidateReads() {
+export function invalidateReads(operation?: keyof Routes) {
+  if (operation === 'role_fact_action') {
+    // Role facts are independently paged. Their writes affect the binding counts,
+    // not an in-flight search over user memories or its applied persona.
+    for (const [key, item] of pending) {
+      if (item.endpoint !== 'role_facts' && item.endpoint !== 'personas') continue
+      item.epoch = -1
+      pending.delete(key)
+    }
+    drain()
+    return
+  }
   epoch++
   cache.clear()
   pending.clear()
@@ -101,6 +113,7 @@ export function readPage(
   })
   const item: Entry = {
     key,
+    endpoint,
     epoch,
     promise,
     resolve,

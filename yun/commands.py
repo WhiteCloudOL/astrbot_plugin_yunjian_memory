@@ -259,8 +259,9 @@ async def command(memory: Memory, event: Any, line: str) -> str | None:
                 lambda c: _challenge(c, who, name, text, prefix), changed=False
             )
         admin = event.is_admin()
-        result = await memory.db.write(lambda c: _confirm(c, who, text, admin))
-        memory.invalidate()
+        result = await memory.db.write(
+            lambda c: _confirm(c, who, text, admin), on_commit=memory.invalidate
+        )
         if result == "重建索引":
             await memory.enqueue("reindex")
             return "已安排重建索引"

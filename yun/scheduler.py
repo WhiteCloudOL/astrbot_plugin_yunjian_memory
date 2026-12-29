@@ -76,10 +76,21 @@ class Scheduler:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
             self._tasks.clear()
-            await self.db.write(
-                lambda c: queue.recover(c, time.time(), self.config["extract_retries"]),
-                changed=False,
-            )
+            # The producer is closed before shutdown. Account for accepted
+            # foreground events even if the writer had no chance to start.
+            await self.provider.accounting(drain=True)
+
+            def release(c: sqlite3.Connection) -> None:
+                # The durable reservation time precedes the actual dispatch by
+                # the SQLite commit delay. Preserve real spacing across reloads.
+                if self.provider.last_dispatch_at is not None:
+                    c.execute(
+                        "UPDATE maintenance SET value=? WHERE key='last_extract_start'",
+                        (str(self.provider.last_dispatch_at),),
+                    )
+                queue.recover(c, time.time(), self.config["extract_retries"])
+
+            await self.db.write(release, changed=False)
         self._lease.clear()
 
     async def _run(self, name: str, index: int = 0) -> None:
@@ -133,7 +144,11 @@ class Scheduler:
                             self._lease.pop(key, None)
                         if progressed:
                             delay = 0.01
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    worker = asyncio.current_task()
+                    if worker is None or worker.cancelling():
+                        raise
                 category = (
                     exc.category
                     if isinstance(exc, ReviewUnavailable)

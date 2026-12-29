@@ -17,6 +17,31 @@ T = TypeVar("T")
 Op = Callable[[sqlite3.Connection], T]
 
 
+async def join_critical[T](worker: asyncio.Future[T]) -> T:
+    """Delay cancellation until a submitted operation has reached a safe boundary.
+
+    Args:
+        worker: An already scheduled task or executor future for the operation.
+
+    Returns:
+        The worker result if the caller was not cancelled.
+
+    Raises:
+        asyncio.CancelledError: Cancellation was requested while waiting. Any
+            failure of the worker itself takes precedence over caller cancellation.
+    """
+    cancelled = None
+    while not worker.done():
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    result = worker.result()
+    if cancelled is not None:
+        raise cancelled
+    return result
+
+
 def connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
     """Open one SQLite connection for a worker, with integrity constraints enabled."""
     conn = sqlite3.connect(
@@ -123,8 +148,10 @@ class Database:
             if self._closed:
                 raise RuntimeError("Database is closed")
             if not self._open:
-                self.fts = await asyncio.get_running_loop().run_in_executor(
-                    self._writer, initialize, self.path, extract_retries
+                self.fts = await join_critical(
+                    asyncio.get_running_loop().run_in_executor(
+                        self._writer, initialize, self.path, extract_retries
+                    )
                 )
                 self._open = True
                 self.version += 1
@@ -247,11 +274,7 @@ class Database:
                 return output
 
             future = asyncio.get_running_loop().run_in_executor(self._writer, run)
-            try:
-                return await asyncio.shield(future)
-            except asyncio.CancelledError:
-                await asyncio.shield(future)
-                raise
+            return await join_critical(future)
 
     async def close(self) -> None:
         """Join active SQLite calls before disposing of worker threads."""
@@ -259,10 +282,16 @@ class Database:
             if self._closed:
                 return
             self._closed = True
-            if self._pending:
-                await asyncio.gather(*self._pending, return_exceptions=True)
-            await asyncio.get_running_loop().run_in_executor(
-                self._writer, self._disconnect
-            )
-            for pool in (self._readers, self._writer, self._backup):
-                await asyncio.to_thread(pool.shutdown, wait=True, cancel_futures=True)
+
+            async def drain() -> None:
+                if self._pending:
+                    await asyncio.gather(*self._pending, return_exceptions=True)
+                await asyncio.get_running_loop().run_in_executor(
+                    self._writer, self._disconnect
+                )
+                for pool in (self._readers, self._writer, self._backup):
+                    await asyncio.to_thread(
+                        pool.shutdown, wait=True, cancel_futures=True
+                    )
+
+            await join_critical(asyncio.create_task(drain()))

@@ -43,8 +43,45 @@ _CANCEL = re.compile(
     r"取消|撤销|作废|放弃|不去|没去|不打算|不再|不做|不交|cancel(?:led|ed)?\b", re.I
 )
 _FINISH = re.compile(
-    r"已|完成|搞定|办妥|交了|交完|做完|写完|结束|done\b|finished\b|completed\b", re.I
+    r"已经?|完成|搞定|办妥|交了|交完|做完|写完|结束|\b(?:done|finished|completed)\b",
+    re.I,
 )
+_UNCONFIRMED = re.compile(
+    r"(?:没(?:有)?|未|不(?:会|想|打算|要|准备|必|能|用)?|别|是否|能否|要不要|"
+    r"打算|希望|预计|争取|将要|就能|明天|后天|如果|假如)"
+    r"(?:来得及|能|去|彻底|真正|直接|正式|确认|马上|先|再)?\s*$|"
+    r"\b(?:not|never|will|may|should|can|to)\s+$",
+    re.I,
+)
+
+
+def plan_resolution(source: str, status: str) -> bool | None:
+    """Check explicit state-change markers without inferring a missing decision.
+
+    Args:
+        source: The original speaker's statements supporting this plan.
+        status: Proposed completion or cancellation.
+
+    Returns:
+        True for a direct signal, False for only negated, questioned or
+        prospective signals, or None if there is no recognized marker.
+    """
+    marker = _CANCEL if status == "cancelled" else _FINISH
+    result = None
+    for m in marker.finditer(source):
+        result = False
+        lead = source[max(0, m.start() - 20) : m.start()]
+        tail = source[m.end() : m.end() + 48]
+        if _UNCONFIRMED.search(lead) or re.match(
+            r"[^，,。；;！!\n]{0,40}(?:[?？]|吗(?:$|[。！!\n]))", tail
+        ):
+            continue
+        if m[0] in ("已", "已经", "不打算", "不再") and re.match(
+            r"\s*(?:没|不|未|安排|计划|约好|打算|决定|准备|取消|放弃|撤销|作废)", tail
+        ):
+            continue
+        return True
+    return result
 
 
 def _normalize(text: str) -> str:
@@ -117,10 +154,7 @@ def _plan_decision(
             stamp = local_time(at, zone)
             if not same_day or ((stamp.hour or stamp.minute) and not same_time):
                 return "related"
-        marker = _CANCEL if latest == "cancelled" else _FINISH
-        if not marker.search(newest) or re.search(
-            r"(?:没(?:有)?|尚未|还没|未|不会|不打算)(?:取消|完成|撤销)", newest
-        ):
+        if not plan_resolution(newest, latest):
             return "related"
     return "historic" if delayed else "supersede"
 

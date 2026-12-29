@@ -12,6 +12,7 @@ from ..recall.text import estimate_info
 from ..records import Config, Row, present
 from ..write import KINDS
 from . import forms as f
+from .library import state_sql
 from .network import PEOPLE
 
 
@@ -108,6 +109,7 @@ def diagnostics(
         reasons = {
             "ReviewEvidence": "候选来源或格式异常",
             "ReviewProvider": "模型请求失败",
+            "ReviewContext": "提取上下文超限",
             "ReviewTimeout": "模型超时",
             "ReviewEmpty": "模型返回空正文",
             "ReviewJSON": "返回的 JSON 无法解析",
@@ -233,10 +235,11 @@ def overview(
             days[r["day"]].update(
                 {k: r[k] for k in ("recalls", "hits", "tokens", "latency_ms")}
             )
+    state, params = state_sql(config, now.timestamp())
     hist = dict(
         conn.execute(
-            f"SELECT state,count(*) FROM memories m WHERE {clause} GROUP BY state",
-            args,
+            f"SELECT {state} AS projected,count(*) FROM memories m WHERE {clause} GROUP BY projected",
+            [*params, *args],
         ).fetchall()
     )
     if people_count is None:
@@ -319,7 +322,13 @@ def lifecycle(
     clause, args = access.sql()
     now = time.time()
     at = now + days * 86400
-    counts: Counter[str] = Counter()
+    state, params = state_sql(config, at, forecast=days > 0)
+    counts = dict(
+        conn.execute(
+            f"SELECT {state} AS projected,count(*) FROM memories m WHERE {clause} GROUP BY projected",
+            [*params, *args],
+        ).fetchall()
+    )
     upcoming = []
     curves = []
     for kind in KINDS:
@@ -334,17 +343,6 @@ def lifecycle(
             }
         )
         lifetime = "max(1,min(stability,?))*?"
-        elapsed = f"(?-reinforced_at)/({lifetime})"
-        query = (
-            "SELECT CASE WHEN valid_to<=? THEN 'expired' WHEN manual_archive=1 THEN 'archived' "
-            f"WHEN pinned=1 THEN 'active' WHEN {elapsed}>=5 THEN 'archived' "
-            f"WHEN {elapsed}>=3 THEN 'dormant' WHEN {elapsed}>=1 THEN 'fading' ELSE 'active' END s, "
-            f"count(*) n FROM memories m WHERE {clause} AND kind=? "
-            "AND state NOT IN ('expired','superseded') GROUP BY s"
-        )
-        params = [at, config["max_stability"], base * 86400]
-        for state, n in conn.execute(query, [at, *(params * 3), *args, kind]):
-            counts[state] += n
         upcoming.extend(
             dict(r)
             for r in conn.execute(
@@ -361,8 +359,9 @@ def lifecycle(
         present(r, config)
         for r in conn.execute(
             f"SELECT m.* FROM memories m WHERE {clause} AND pinned=1 AND state NOT IN ('superseded','expired') "
+            "AND (valid_to IS NULL OR valid_to>?) "
             "ORDER BY updated_at DESC LIMIT 30",
-            args,
+            [*args, now],
         )
         if access.allows(r)
     ]
@@ -371,7 +370,9 @@ def lifecycle(
         "jobs": jobs(conn),
         "protected": protected,
         "upcoming": [present(r, config) for r in upcoming[:12]],
-        "forecast": {k: counts[k] for k in ("active", "fading", "dormant", "archived")},
+        "forecast": {
+            k: counts.get(k, 0) for k in ("active", "fading", "dormant", "archived")
+        },
     }
 
 

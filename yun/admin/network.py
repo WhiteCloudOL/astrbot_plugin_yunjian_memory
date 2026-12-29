@@ -8,20 +8,22 @@ from collections.abc import Sequence
 from itertools import combinations
 
 from ..access import BOUNDARY, IDENTITY, Access
+from ..config import DEFAULTS
 from ..recall import match_text
-from ..records import Row
+from ..records import Config, Row
 from . import forms as f
+from .library import state_sql
 
 # The first speaker owns the record, not the whole event. Window-wide
 # dependencies without cited turns serve erasure and ACLs only. In a
 # dialogue, the recipient of a reply need not be one of the speakers.
 PEOPLE = (
-    "SELECT id,owner_id,user_id FROM memories m WHERE group_id='' OR (source<>'window' "
+    "SELECT id,owner_id,user_id FROM memories m WHERE group_id='' OR (source NOT IN ('window','admin_window') "
     "AND (source<>'admin' OR NOT EXISTS (SELECT 1 FROM memories original "
     "WHERE original.family=m.family AND original.source='window'))) UNION ALL "
     "SELECT p.memory_id,p.owner_id,p.user_id FROM event_participants p "
     "JOIN memories v ON v.id=p.memory_id WHERE v.owner_id<>p.owner_id "
-    "AND v.subject NOT IN ('context','assistant') AND (v.source='summary' OR "
+    "AND v.subject NOT IN ('context','assistant') AND (v.source IN ('summary','admin_summary') OR "
     "(v.source='admin' AND EXISTS (SELECT 1 FROM memories original "
     "WHERE original.family=v.family AND original.source='summary'))) "
     "AND (v.subject<>'dialogue' OR EXISTS (SELECT 1 FROM memories original "
@@ -36,15 +38,13 @@ _EVENTS = ("summary", "episode", "important", "plan")
 
 
 def _records(
-    conn: sqlite3.Connection, access: Access, data: f.Graph, fts: bool
+    conn: sqlite3.Connection, access: Access, data: f.Graph, fts: bool, config: Config
 ) -> list[sqlite3.Row]:
     """Find matching events before limiting, including non-owning participants."""
     clause, args = access.sql()
-    clause += (
-        " AND m.state IN ('active','fading','dormant') "
-        "AND (m.valid_to IS NULL OR m.valid_to>?)"
-    )
-    args.append(time.time())
+    state, params = state_sql(config, time.time())
+    clause += f" AND {state} IN ('active','fading','dormant')"
+    args.extend(params)
     for field in ("persona_id", "group_id"):
         if value := getattr(data, field):
             clause += f" AND m.{field}=?"
@@ -154,7 +154,12 @@ def _records(
         if len(rows) <= data.limit * 2:
             return rows
         seed = next(
-            (r for r in rows if r["group_id"] and r["source"] != "window"), None
+            (
+                r
+                for r in rows
+                if r["group_id"] and r["source"] not in ("window", "admin_window")
+            ),
+            None,
         )
         if not seed:
             return rows
@@ -164,7 +169,7 @@ def _records(
     ids = [
         r["id"]
         for r in rows[: data.limit]
-        if r["source"] != "window"
+        if r["source"] not in ("window", "admin_window")
         and r["subject"] != "assistant"
         and all(r[k] == v for k, v in zip(_ROOM, room, strict=True))
     ]
@@ -222,6 +227,8 @@ def graph(
     data: f.Graph,
     fts: bool,
     labels: dict[str, str] | None = None,
+    *,
+    config: Config = DEFAULTS,
 ) -> Row:
     """Render a bounded graph with evidence for every derived association.
 
@@ -231,13 +238,14 @@ def graph(
         data: Search filters and optional focus ID.
         fts: Whether SQLite full-text search is available.
         labels: Current display names keyed by stable persona ID.
+        config: Effective decay policy for this snapshot.
 
     Returns:
         Display nodes, undirected links and a truncation indicator.
     """
     if not access.admin or not access.valid:
         raise PermissionError
-    rows = _records(conn, access, data, fts)
+    rows = _records(conn, access, data, fts, config)
     if not rows:
         return {"nodes": [], "edges": [], "truncated": False}
     ids = [r["id"] for r in rows]

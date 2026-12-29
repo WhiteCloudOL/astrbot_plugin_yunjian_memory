@@ -372,3 +372,64 @@ async def check_partners(
     print(
         "Plugin API: authenticated pagination, private consent, send deduplication and invalidations: OK"
     )
+
+
+async def check_onebot_followup(instance, caller, incoming, dispatch):
+    """Keep private delivery bound to both live messages and the current login."""
+    from astrbot.core.platform.platform_metadata import PlatformMetadata
+    from data.plugins.astrbot_plugin_yunjian_memory.yun.origin import onebot_address
+
+    context = instance.memory.context
+    ledger = instance.memory.ledger
+    contact = {"user": "12345", "bot": "45678", "platform": "aiocqhttp"}
+    adapter = SimpleNamespace(
+        meta=lambda: PlatformMetadata("aiocqhttp", "test", "demo"),
+        bot=SimpleNamespace(_wsr_api_clients={"45678": object()}),
+    )
+    original = context.platform_manager
+    context.platform_manager = SimpleNamespace(platform_insts=[adapter])
+    try:
+        event = incoming("云笺 记住 我喜欢陶艺", key="150", **contact)
+        event.role = "admin"
+        [saved] = [r async for r in instance.yunjian(event, "记住 我喜欢陶艺")]
+        assert "已记住" in saved.get_plain_text()
+        page = await instance.query_memories(
+            event,
+            caller=caller,
+            purpose="followup",
+            source={"user_id": contact["user"]},
+            filters={"query": "陶艺"},
+        )
+        now = time.time()
+        params = {
+            "caller": caller,
+            "purpose": "followup",
+            "audience": "private",
+            "refs": [page["items"][0]["ref"]],
+            "due_window": {"start": now - 5, "end": now + 600},
+        }
+        outcomes = {}
+        for index, reason in enumerate(("request", "confirmation", "login")):
+            first, second = str(151 + index), str(-152 - index)
+            request = incoming("请提醒我上陶艺课", key=first, **contact)
+            await dispatch(request)
+            prompt = await instance.bind_followup(request, **params)
+            reply = incoming(prompt["confirmation"], key=second, **contact)
+            await dispatch(reply)
+            result = await instance.bind_followup(reply, **params)
+            job = {"caller": caller, "job_id": first, "handle": result["handle"]}
+            generated = await instance.resolve_followup(**job, phase="generate")
+            assert generated["status"] == "ok"
+            if reason == "login":
+                adapter.bot._wsr_api_clients = {"99999": object()}
+            else:
+                source = first if reason == "request" else second
+                ledger.withdraw(onebot_address("demo", "45678", "", "12345", source))
+                if reason == "request":
+                    await ledger.flush()
+            outcome = await instance.resolve_followup(**job, phase="send")
+            outcomes[reason] = outcome["status"]
+        assert set(outcomes.values()) == {"unavailable"}, outcomes
+    finally:
+        context.platform_manager = original
+    print("OneBot follow-up withdrawal and live account binding: OK")

@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from functools import lru_cache
+from itertools import pairwise
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .types import Message
@@ -44,6 +45,7 @@ _DAY_OFFSETS = {
     "今早": 0,
     "今日": 0,
     "今晚": 0,
+    "今夜": 0,
     "明天": 1,
     "明早": 1,
     "昨早": -1,
@@ -52,6 +54,7 @@ _DAY_OFFSETS = {
     "昨晨": -1,
     "明日": 1,
     "明晚": 1,
+    "明夜": 1,
     "大后天": 3,
     "后天": 2,
     "yesterday": -1,
@@ -69,9 +72,10 @@ _RELATIVE_DAY = re.compile(
     rf"|(?=[\u3400-\u9fff])(?:{DAY_PATTERN})"
 )
 _DAY_PART = {"早": "早上", "晨": "早晨", "晚": "晚上", "夜": "夜里"}
+_NIGHT = {"晚上", "夜里", "今晚", "明晚", "昨晚", "今夜", "明夜", "昨夜", "晚"}
 _PERIOD_NAME = r"凌晨|早上|早晨|上午|中午|下午|傍晚|(?<![今昨明])晚上|夜里"
 _TIME = re.compile(
-    rf"(?P<part>{_PERIOD_NAME}|今晚|明晚|昨晚|昨夜|今早|明早|昨早|(?<=[天日])[早晚])?\s{{0,5}}"
+    rf"(?P<part>{_PERIOD_NAME}|[今明昨][早晚夜]|(?<=[天日])[早晚])?\s{{0,5}}"
     # In 周三十点 or 星期六15:00 the first numeral is the weekday.
     rf"(?<!\d)(?<!周)(?<!星期)(?<!礼拜)(?P<hour>{_NUMBER})\s{{0,3}}"
     rf"(?:[点时](?:\s{{0,3}}(?:(?P<quarter>半|一刻|三刻)|(?P<minute>{_NUMBER})分?|钟|整))?"
@@ -83,6 +87,10 @@ _DURATION = re.compile(
     rf"(?<![\d.])(?:(?P<count>\d{{1,3}}\.\d{{1,3}}|{_NUMBER})\s{{0,3}}"
     r"(?P<unit>个?半小时|个?小时半?|分钟|个月|个?星期|个?周|天|年)|半个?小时)"
     r"(?:[以之]?(?P<direction>后|前|内))?"
+)
+_DURATION_RANGE = re.compile(
+    rf"(?<![\d.]){_NUMBER}\s{{0,3}}[-~～–—至到]\s{{0,3}}{_NUMBER}\s{{0,3}}"
+    r"(?:个?小时|分钟|个月|个?星期|个?周|天|年)(?:[以之]?[前后内])?"
 )
 _PERIOD = re.compile(
     r"每(?:隔|个)?(?:周|天|月|年|晚|日|星期|礼拜)"
@@ -134,6 +142,7 @@ def time_spans(text: str) -> list[tuple[int, int]]:
             _YEAR,
             _OFFSET,
             _DURATION,
+            _DURATION_RANGE,
             _PERIOD,
             _TIME,
         )
@@ -220,7 +229,11 @@ def canonical_date(text: str, day: date) -> str:
     and unrecognized dates retain their original meaning.
     """
     match = _DATE.search(text)
-    if not match or _DATE.search(text, match.end()):
+    if (
+        not match
+        or _DATE.search(text, match.end())
+        or _DURATION_RANGE.match(text, match.start())
+    ):
         return text
     try:
         if (_int(match["month"]), _int(match["day"])) != (day.month, day.day):
@@ -375,7 +388,7 @@ def resolve_timing(
             # and the time of the message are not deadlines.
             if (
                 pending
-                and focus in text
+                and focus in dates
                 and "每" not in focus
                 and not _WEEKEND.search(focus)
                 and len({s.zone for s in matches}) == 1
@@ -391,10 +404,20 @@ def resolve_timing(
                 target = ("minute" if _TIME.search(focus) else "day", matches[0].zone)
     # A day and clock may have been provided in two adjacent turns.
     elif focus and not matches:
-        for s in sources:
-            if s.clock_known and any(t in focus for t in time_phrases(s.text)):
-                moment = event_time(focus, s.at, pending, zone=s.zone)
-                break
+        # Substrings such as 周三 inside 下周三 do not support a different
+        # date. Join complete consecutive source terms only.
+        terms = ((s, t) for s in sources for t in time_phrases(s.text))
+        instants = {
+            event_time(focus, a.at, pending, zone=a.zone)
+            for (a, left), (b, right) in pairwise(terms)
+            if a.clock_known
+            and b.clock_known
+            and a.zone == b.zone
+            and (not a.zone or calendar_zone(a.zone))
+            and (left + right).replace(" ", "") == focus.replace(" ", "")
+        }
+        if len(instants) == 1:
+            moment = instants.pop()
 
     def render(match: re.Match[str]) -> str:
         phrase = match[0]
@@ -427,7 +450,10 @@ def resolve_timing(
             days.add(day)
         if len(days) != 1:
             return phrase
-        return days.pop().isoformat() + _DAY_PART.get(phrase[-1], "")
+        suffix = _DAY_PART.get(phrase[-1], "")
+        if not suffix and text[match.end() : match.end() + 1].isdecimal():
+            suffix = " "
+        return days.pop().isoformat() + suffix
 
     dated = _RELATIVE_DAY.sub(render, text)
     return dated if len(dated) <= 280 else text, moment, target
@@ -451,6 +477,9 @@ def event_time(text: str, at: float, future: bool = False, *, zone: str = "") ->
     try:
         origin = datetime.fromtimestamp(at, calendar_zone(zone))
         day = origin.replace(hour=0, minute=0, second=0, microsecond=0)
+        # A delivery estimate such as 3-5天后 is neither March 5 nor a
+        # promise to deliver in exactly five days.
+        text = _DURATION_RANGE.sub(" ", text)
         clock = next((t for t in _TIME.finditer(text) if _is_clock(t)), None)
         if m := _DATE.search(text):
             year = int(m["year"] or day.year)
@@ -513,21 +542,14 @@ def event_time(text: str, at: float, future: bool = False, *, zone: str = "") ->
             return at
         if clock:
             hour = _int(clock["hour"])
-            if (
-                clock["part"]
-                in (
-                    "下午",
-                    "傍晚",
-                    "晚上",
-                    "夜里",
-                    "今晚",
-                    "明晚",
-                    "昨晚",
-                    "昨夜",
-                    "晚",
-                )
-                and hour < 12
-            ):
+            if clock["part"] in _NIGHT:
+                # The early hours of a named night follow its evening.
+                if hour == 12 or hour < 5:
+                    day += timedelta(days=1)
+                    hour %= 12
+                elif hour < 12:
+                    hour += 12
+            elif clock["part"] in ("下午", "傍晚") and 0 < hour < 12:
                 hour += 12
             elif clock["part"] == "中午" and 1 <= hour <= 3:
                 hour += 12
@@ -537,7 +559,16 @@ def event_time(text: str, at: float, future: bool = False, *, zone: str = "") ->
                 minutes = {"半": 30, "一刻": 15, "三刻": 45}[clock["quarter"]]
             else:
                 minutes = _int(clock["minute"] or clock["digital"] or "0")
+            if hour == 24 and not minutes:
+                day += timedelta(days=1)
+                hour = 0
             day = day.replace(hour=hour, minute=minutes)
+            # A wall clock inside a DST gap or repeat has no unique instant.
+            if (
+                day.tzinfo
+                and day.replace(fold=0).utcoffset() != day.replace(fold=1).utcoffset()
+            ):
+                return at
         return day.timestamp()
     except (ValueError, OSError, OverflowError):
         return at

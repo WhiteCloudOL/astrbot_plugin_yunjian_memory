@@ -402,7 +402,8 @@ class Intake:
 
     def start(self) -> None:
         """Begin consumption after storage and dashboard registration succeed."""
-        self.worker = asyncio.create_task(self._run(), name="yun-passive")
+        if not self.worker or self.worker.done():
+            self.worker = asyncio.create_task(self._run(), name="yun-passive")
 
     async def stop(self) -> None:
         """Detach the filter first, then join the current worker on unload."""
@@ -515,6 +516,7 @@ class Intake:
 
     async def _run(self) -> None:
         mem = self.memory
+        task = asyncio.current_task()
         while True:
             item, epoch = await self.pending.get()
             try:
@@ -543,12 +545,21 @@ class Intake:
                             provider = await mem.context.get_current_chat_provider_id(
                                 item.umo
                             )
-                        except Exception:
+                        except (Exception, asyncio.CancelledError) as exc:
+                            if isinstance(exc, asyncio.CancelledError) and (
+                                task is None or task.cancelling()
+                            ):
+                                raise
                             provider = ""
                     await item.collect(mem, access, provider=provider)
             except ValueError:
                 mem.activity.mark("filtered")
-            except Exception as exc:
+            except (Exception, asyncio.CancelledError) as exc:
+                # A cancelled host lookup is not necessarily a worker shutdown.
+                if isinstance(exc, asyncio.CancelledError) and (
+                    task is None or task.cancelling()
+                ):
+                    raise
                 mem.activity.mark("failed")
                 mem.provider.warn("passive", exc)
             finally:

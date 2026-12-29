@@ -1,7 +1,7 @@
 """Evidence admission, model extraction, conflict handling and lifecycle policy."""
 
 from .dates import event_time
-from .extract import extract
+from .extract import decode_response, extract
 from .lifecycle import activity, half_life, lifecycle, reinforce
 from .local import local_extract, manual
 from .quality import batch_size, clean, collectible, trigger
@@ -19,6 +19,7 @@ __all__ = [
     "clean",
     "collectible",
     "decide",
+    "decode_response",
     "dedup_key",
     "event_time",
     "extract",

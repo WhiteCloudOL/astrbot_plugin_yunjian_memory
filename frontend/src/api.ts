@@ -1,5 +1,5 @@
 import { onMounted, onScopeDispose, ref, shallowReactive } from 'vue'
-import type { Routes } from './types'
+import type { MemoryRow, Routes } from './types'
 import { invalidateReads, readPage } from './reads'
 
 interface Host {
@@ -62,6 +62,16 @@ export async function connect() {
   })
 }
 
+// Keep revisions in the exact selection order, including the merge destination.
+export function batchSelection(rows: readonly Pick<MemoryRow, 'id' | 'revision'>[]) {
+  const ids = rows.map((row) => row.id)
+  const revisions = rows.map((row) => row.revision)
+  if (revisions.every((revision) => revision == null)) return { ids }
+  if (!revisions.every((revision): revision is number => Number.isSafeInteger(revision)))
+    throw new Error('部分记忆缺少修订号，请刷新后重新选择')
+  return { ids, revisions }
+}
+
 export async function post<K extends keyof Routes>(
   endpoint: K,
   payload: Routes[K][0],
@@ -105,7 +115,7 @@ export async function post<K extends keyof Routes>(
       writing || usesModels || endpoint === 'lab' || endpoint === 'purge'
         ? await send(body)
         : await readPage(endpoint, body, signal, send)
-    if (writing) invalidateReads()
+    if (writing) invalidateReads(endpoint)
     return response as Routes[K][1]
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') throw error
@@ -144,8 +154,11 @@ export function useLoad<T>(load: (signal: AbortSignal) => Promise<T>, immediate 
         const next = await load(signal)
         if (id === sequence) result.value = next
       } catch (e) {
-        if (id === sequence && !(e instanceof DOMException && e.name === 'AbortError')) {
-          result.error = explain(e)
+        if (id === sequence && !signal.aborted) {
+          // An unrelated write can invalidate this read without replacing the
+          // current request. Never expose retained rows under a different filter.
+          result.error =
+            e instanceof DOMException && e.name === 'AbortError' ? '数据已变化，请刷新后重试' : explain(e)
           result.value = null
         }
       } finally {

@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 
 from ..access import IDENTITY, Access, Identity
+from ..config import DEFAULTS
 from ..recall import match_text
 from ..records import (
     Config,
@@ -21,19 +22,53 @@ from ..records import (
     remember,
     require_room,
     rescope,
+    retire_version,
     source,
     stage_erasure,
 )
-from ..write import Draft, clean, local_extract
+from ..write import KINDS, Draft, clean, lifecycle, local_extract
 from ..write.quality import speaker_label
 from . import forms as f
 
 
-def filters(access: Access, request: f.Filters) -> tuple[str, list]:
+def state_sql(config: Config, at: float, *, forecast: bool = False) -> tuple[str, list]:
+    """Project the same lifecycle state as the memory drawer before pagination.
+
+    Args:
+        config: Validated lifetime settings.
+        at: Observation or forecast time in seconds.
+        forecast: Reevaluate automatic archives as the next maintenance run would.
+
+    Returns:
+        A SQL expression for the memories alias m and its bound parameters.
+    """
+    archive = "m.manual_archive=1" if forecast else "m.state='archived'"
+    bases = " ".join(f"WHEN '{kind}' THEN ?" for kind in KINDS)
+    # The number of complete half-lives selects
+    # the state at 1, 3 and 5 without relying on SQLite math extensions.
+    return (
+        "CASE WHEN m.state IN ('expired','superseded','deleted') THEN m.state "
+        "WHEN m.valid_to<=? THEN 'expired' "
+        f"WHEN {archive} THEN 'archived' WHEN m.pinned=1 THEN 'active' "
+        "ELSE CASE CAST(max(0.0,?-m.reinforced_at)/86400.0/"
+        f"(max(1,min(m.stability,?))*(CASE m.kind {bases} END)) AS INTEGER) "
+        "WHEN 0 THEN 'active' WHEN 1 THEN 'fading' WHEN 2 THEN 'fading' "
+        "WHEN 3 THEN 'dormant' WHEN 4 THEN 'dormant' ELSE 'archived' END END",
+        [at, at, config["max_stability"], *(config["half_" + kind] for kind in KINDS)],
+    )
+
+
+def filters(
+    access: Access,
+    request: f.Filters,
+    config: Config = DEFAULTS,
+    *,
+    now: float | None = None,
+) -> tuple[str, list]:
     """Bind the same administrator filters before vector ranking and pagination."""
     clause, args = access.sql()
     conditions = [clause]
-    for key in (*IDENTITY, "kind", "state", "scope", "visibility"):
+    for key in (*IDENTITY, "kind", "scope", "visibility"):
         if value := getattr(request, key):
             if key == "user_id":
                 conditions.append(
@@ -56,6 +91,12 @@ def filters(access: Access, request: f.Filters) -> tuple[str, list]:
     if request.ids is not None:
         conditions.append(f"m.id IN ({','.join('?' for _ in request.ids) or 'NULL'})")
         args.extend(request.ids)
+    if request.state == "superseded":
+        conditions.append("m.state='superseded'")
+    elif request.state:
+        state, params = state_sql(config, time.time() if now is None else now)
+        conditions.append(f"({state})=?")
+        args.extend([*params, request.state])
     return " AND ".join(conditions), args
 
 
@@ -69,7 +110,8 @@ def listing(
     semantic_ids: list[int] | None = None,
 ) -> Row:
     """Reapply all filters to live rows, keeping exact hits during indexing."""
-    where, args = filters(access, request)
+    now = time.time()
+    where, args = filters(access, request, config, now=now)
     if request.q:
         match, params = match_text(request.q, fts)
         if semantic_ids:
@@ -94,7 +136,6 @@ def listing(
         f"SELECT m.* FROM memories m WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?",
         [*args, request.size, (request.page - 1) * request.size],
     )
-    now = time.time()
     items = [present(r, config, now) for r in rows if access.allows(r)]
     return {"items": items, "total": total, "size": request.size, "page": request.page}
 
@@ -355,7 +396,6 @@ def _merge(
         or row["owner_id"] != first["owner_id"]
         or Identity.from_row(row).principal != Identity.from_row(first).principal
         or row["source_session_id"] != first["source_session_id"]
-        or row["state"] in ("expired", "superseded")
         for row in rows
     ):
         raise ValueError("合并需要至少两条同身份、同说话方和同范围的当前记录")
@@ -373,6 +413,16 @@ def _merge(
         confirm=True,
     )
     new = save(conn, access, item, config, counts=counts)["memory"]["id"]
+    # A mixed merge cannot turn an unattributed window into a quoted event.
+    sources = {r["source"] for r in rows}
+    if sources & {"window", "admin_window"}:
+        conn.execute("UPDATE memories SET source='admin_window' WHERE id=?", (new,))
+    elif sources & {"summary", "admin_summary"}:
+        conn.execute("UPDATE memories SET source='admin_summary' WHERE id=?", (new,))
+    if not first["manual_archive"] and any(r["manual_archive"] for r in rows):
+        conn.execute(
+            "UPDATE memories SET state='archived',manual_archive=1 WHERE id=?", (new,)
+        )
     now = time.time()
     for record in rows:
         conn.execute(
@@ -393,10 +443,7 @@ def _merge(
                 "UPDATE memories SET family=? WHERE family=?",
                 (first["family"], record["family"]),
             )
-            conn.execute(
-                "UPDATE memories SET state='superseded',valid_to=?,updated_at=?,revision=revision+1 WHERE id=?",
-                (now, now, record["id"]),
-            )
+            retire_version(conn, record, now, now, replacement=new)
 
 
 def batch(
@@ -414,15 +461,22 @@ def batch(
         raise ValueError("该操作需要明确确认")
     ids = list(dict.fromkeys(data.ids))
     rows = [checked(conn, access, i) for i in ids]
+    if data.revisions is not None:
+        versions = {row["id"]: row["revision"] for row in rows}
+        if [versions[i] for i in data.ids] != data.revisions:
+            raise ValueError("所选记忆已变化，请刷新列表后重新确认")
     now = time.time()
     if data.action == "delete":
         erase(conn, ids)
+    elif any(
+        lifecycle(row, now, config) in {"superseded", "expired", "deleted"}
+        for row in rows
+    ):
+        raise ValueError("不能修改已失效的历史版本")
     elif data.action == "merge" and data.text:
         _merge(conn, access, rows, data.text, config, counts)
     else:
         for row in rows:
-            if row["state"] in {"superseded", "expired"}:
-                raise ValueError("不能修改已失效的历史版本")
             match data.action:
                 case "scope" if data.scope:
                     rescope(conn, row, data.scope, config)

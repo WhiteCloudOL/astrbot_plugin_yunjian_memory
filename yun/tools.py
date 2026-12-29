@@ -151,6 +151,7 @@ async def _invoke(
         start,
         end,
         excluded,
+        sorted(turn.role_seen) if exclude_seen else (),
     )
     if marker in turn.queries:
         return None

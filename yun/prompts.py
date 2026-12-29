@@ -102,7 +102,7 @@ def extraction_prompt(
         "我的回复只写自身实际做过或答应的事"
         if solo_reply
         else "本人资料和偏好仅引本人明确自述的一条。kind 只写 preference 或 profile，带点的全名放 attribute，value 摘原值。偏好用 preference.drink、preference.food、preference.tool、preference.color 或 preference.like，否定填 polarity=-1。profile 用 profile.name（姓名）、profile.address（希望的称呼）、profile.city（居住城市）、profile.job 或 profile.birthday。店址只记事件。笔名、艺名保留限定写 fact。计划用 plan，标 plan_status=pending/completed/cancelled，只有已完成才用 completed。",
-        "同句涉及本人和他人也分两项，个人偏好里不夹带他人喜好。转述用 episode，about=third_party，target 填原称呼，note 写清谁提到谁。其他事实用 fact。以上两类不填 attribute 或 value。"
+        "同句涉及本人和他人也分两项。先核对主语、否定和条件，假设不作本人资料，已改变的旧喜好标 historical=true。转述用 episode，about=third_party，target 填原称呼，note 写清谁提到谁。其他事实用 fact。以上两类不填 attribute 或 value。"
         if not solo_reply
         else "",
         guidance(config, "prompt_summary") if grouping else "",

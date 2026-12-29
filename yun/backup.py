@@ -6,10 +6,11 @@ import re
 import sqlite3
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
 
-from .db import Database, connect, initialize
+from .db import Database, connect, initialize, join_critical
 from .ledger import revoke
 from .maintenance import prune_retained_data
 from .records import Config, erase_staged, stage_erasure
@@ -18,6 +19,12 @@ from .schema import VERSION, install_windows
 
 _NAME = re.compile(r"yj-(\d{18,20})-([0-9a-f]{24})\.sqlite3")
 _MIB = 1024 * 1024
+
+
+async def _filesystem[T](operation: Callable[[], T]) -> T:
+    # asyncio cancellation cannot stop the underlying thread. Keep the
+    # enclosing backup lock until its filesystem operation has finished.
+    return await join_critical(asyncio.create_task(asyncio.to_thread(operation)))
 
 
 def _hash(path: Path) -> str:
@@ -72,7 +79,7 @@ class Backups:
     async def list(self) -> list[dict]:
         """List verified-format files in newest-first order."""
         async with self.lock:
-            return await asyncio.to_thread(self._list)
+            return await _filesystem(self._list)
 
     def _prune(self) -> None:
         cutoff = time.time() - self.config["backup_days"] * 86400
@@ -89,7 +96,7 @@ class Backups:
     async def prune(self) -> None:
         """Apply both retention policies even when automatic creation is off."""
         async with self.lock:
-            await asyncio.to_thread(self._prune)
+            await _filesystem(self._prune)
 
     def _copy(self, conn: sqlite3.Connection) -> str:
         self.folder.mkdir(mode=0o700, exist_ok=True)
@@ -115,10 +122,14 @@ class Backups:
 
     async def create(self) -> str:
         """Create and verify an online SQLite snapshot in a dedicated read lane."""
-        async with self.lock:
+
+        async def save() -> str:
             name = await self.db.snapshot(self._copy)
             await asyncio.to_thread(self._prune)
             return name
+
+        async with self.lock:
+            return await join_critical(asyncio.create_task(save()))
 
     async def remove(self, name: str) -> None:
         """Remove exactly one listed local backup after administrator confirmation."""
@@ -127,7 +138,7 @@ class Backups:
             self._path(name).unlink()
 
         async with self.lock:
-            await asyncio.to_thread(delete)
+            await _filesystem(delete)
 
     def _restore(self, path: Path, name: str) -> None:
         stored = self._path(name)
@@ -167,7 +178,8 @@ class Backups:
                     raise ValueError("备份不属于当前记忆库")
                 old.backup(out)
             with closing(connect(path)) as live:
-                live.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                if live.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                    raise ValueError("记忆库仍有其他连接占用，请稍后重试")
                 self._copy(live)
             with closing(connect(staging)) as db:
                 db.execute("PRAGMA journal_mode=DELETE")
@@ -220,11 +232,29 @@ class Backups:
                     "profiles",
                     "persona_bindings",
                     "quotas",
+                    "usage",
                     "activity_days",
                     "failure_counts",
                 ):
                     db.execute(f"DELETE FROM main.{table}")
                     db.execute(f"INSERT INTO main.{table} SELECT * FROM live.{table}")
+                db.execute(
+                    "INSERT OR REPLACE INTO main.maintenance SELECT * FROM live.maintenance "
+                    "WHERE key IN ('last_extract_start','next_backup')"
+                )
+                # A pre-restore browser tab can still hold IDs allocated after
+                # this snapshot. Never recycle those IDs for unrelated rows.
+                for table, highest in db.execute(
+                    "SELECT name,seq FROM live.sqlite_sequence WHERE name IN ('memories','evidence','jobs')"
+                ):
+                    if not db.execute(
+                        "UPDATE main.sqlite_sequence SET seq=max(seq,?) WHERE name=?",
+                        (highest, table),
+                    ).rowcount:
+                        db.execute(
+                            "INSERT INTO main.sqlite_sequence(name,seq) VALUES (?,?)",
+                            (table, highest),
+                        )
                 db.execute("DELETE FROM main.decisions")
                 db.execute("DELETE FROM main.jobs WHERE state<>'done'")
                 db.execute("DELETE FROM main.buffers")
@@ -252,4 +282,4 @@ class Backups:
         """Replace the live file only after validation and anti-resurrection replay."""
         async with self.lock:
             await self.db.exclusive(lambda path: self._restore(path, name))
-            await asyncio.to_thread(self._prune)
+            await _filesystem(self._prune)

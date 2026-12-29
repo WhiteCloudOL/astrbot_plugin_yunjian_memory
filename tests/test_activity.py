@@ -156,3 +156,52 @@ async def test_detailed_counts_merge_and_silent_mode_keeps_writing(observed):
         await memory.access(ORIGIN), "我喜欢喝什么？", tool=True
     )
     assert result["selected"] and not info and not debug
+
+
+async def test_cancelling_shutdown_does_not_cancel_a_registered_writer(db):
+    release = threading.Event()
+    started = threading.Event()
+    committed = []
+
+    def hold(conn):
+        started.set()
+        assert release.wait(timeout=4)
+        return conn.execute("SELECT 1").fetchone()[0]
+
+    write = asyncio.create_task(
+        db.write(hold, on_commit=lambda: committed.append(True))
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        closing = asyncio.create_task(db.close())
+        await asyncio.sleep(0)
+        closing.cancel()
+        await asyncio.sleep(0)
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert await write == 1 and committed == [True]
+    await db.close()
+
+
+async def test_repeated_cancellation_cannot_release_the_restore_barrier(db):
+    release = threading.Event()
+    started = threading.Event()
+
+    def hold(_):
+        started.set()
+        assert release.wait(timeout=4)
+
+    restore = asyncio.create_task(db.exclusive(hold))
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        for _ in range(2):
+            restore.cancel()
+            await asyncio.sleep(0)
+        assert not restore.done()
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await restore
+    assert await db.read(lambda c: c.execute("SELECT 1").fetchone()[0]) == 1

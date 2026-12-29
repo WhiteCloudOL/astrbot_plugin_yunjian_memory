@@ -20,7 +20,7 @@ import {
 import { post, useLoad } from '../api'
 import { bounds, calendar, bytes, chartDays, duration, inputDate, numberText, percent } from '../format'
 import { taskLabels, type Routes, type TokenUsage } from '../types'
-import { changed, refreshing, go, personaOptions } from '../workspace'
+import { changed, refreshing, go, personaName, personaOptions } from '../workspace'
 import MetricCard from '../ui/MetricCard.vue'
 import State from '../components/State.vue'
 import TrendChart from '../components/TrendChart.vue'
@@ -35,11 +35,13 @@ function firstDay(n: number) {
 const start = ref(firstDay(14))
 const end = ref(today.value)
 const dateReset = ref(0)
+const invalidDates = ref({ start: false, end: false })
 const activePeriod = computed(() =>
   end.value === today.value ? periods.find((n) => start.value === firstDay(n)) : undefined,
 )
 function choosePeriod(n: number) {
   dateReset.value++
+  invalidDates.value = { start: false, end: false }
   today.value = inputDate()
   start.value = firstDay(n)
   end.value = today.value
@@ -49,10 +51,34 @@ const persona = ref('')
 const model = ref('')
 const task = ref('')
 const selected = shallowRef<Routes['usage'][0]>(bounds(start.value, end.value))
-const usage = useLoad((signal) => post('usage', selected.value, signal))
-const data = computed(() => usage.value!)
-const modelList = computed(() => usage.value?.models ?? [])
-const tasks = computed(() => usage.value?.tasks ?? [])
+const usage = useLoad(async (signal) => {
+  const query = selected.value
+  return { query, stats: await post('usage', query, signal) }
+})
+const data = computed(() => usage.value!.stats)
+const modelList = computed(() => usage.value?.stats.models ?? [])
+const tasks = computed(() => usage.value?.stats.tasks ?? [])
+const displayed = computed(() => {
+  const query = usage.value?.query
+  if (!query) return null
+  const from = query.start == null ? '' : inputDate(query.start)
+  const to = query.end == null ? '' : inputDate(query.end - 1)
+  const pending =
+    invalidDates.value.start ||
+    invalidDates.value.end ||
+    start.value !== from ||
+    end.value !== to ||
+    persona.value !== (query.persona_id || '') ||
+    model.value !== (query.model || '') ||
+    task.value !== (query.task || '')
+  const label = [
+    (from || '最早') + ' 至 ' + (to || '最新'),
+    query.persona_id ? personaName(query.persona_id) : '全部角色',
+    query.model || '全部模型',
+    query.task ? taskLabels[query.task] || query.task : '全部任务',
+  ].join(' · ')
+  return { label, pending, filtered: !!(query.persona_id || query.model || query.task) }
+})
 const breakdown: { key: keyof TokenUsage; name: string; color: string }[] = [
   { key: 'extract', name: '记忆提取', color: 'var(--plot-blue)' },
   { key: 'embedding', name: '向量化', color: 'var(--plot-teal)' },
@@ -131,6 +157,7 @@ watch([changed, refreshing], () => void usage.run(true))
             v-model="start"
             :min="calendar.firstDay"
             :max="end || calendar.lastDay"
+            @invalid="invalidDates.start = $event"
         /></label>
         <label class="field"
           >至<UiDate
@@ -139,6 +166,7 @@ watch([changed, refreshing], () => void usage.run(true))
             v-model="end"
             :min="start || calendar.firstDay"
             :max="calendar.lastDay"
+            @invalid="invalidDates.end = $event"
         /></label>
         <label class="field"
           >人格<Choice aria-label="人格" v-model="persona" free :options="personaOptions()" />
@@ -166,6 +194,15 @@ watch([changed, refreshing], () => void usage.run(true))
           </UiButton>
         </div>
       </div>
+      <p
+        v-if="displayed && (displayed.pending || usage.busy || displayed.filtered)"
+        role="status"
+        class="hint usage-scope"
+      >
+        <span v-if="usage.busy">正在更新，</span>
+        <span v-else-if="displayed.pending">筛选条件尚未应用，</span>
+        下方数据来自 {{ displayed.label }}
+      </p>
     </form>
     <State v-if="!usage.value" :busy="usage.busy" :error="usage.error" @retry="usage.run()" />
     <template v-else>
@@ -364,6 +401,13 @@ watch([changed, refreshing], () => void usage.run(true))
 .usage-filter h2 {
   gap: 8px;
   font-size: 16px;
+}
+.usage-scope {
+  overflow-wrap: anywhere;
+}
+.usage-scope span {
+  color: var(--brand);
+  font-weight: 600;
 }
 .usage-filter .btn {
   padding: 8px 18px;

@@ -14,6 +14,26 @@ from yun.records import erase, remember, source
 from yun.write import Draft
 
 
+async def test_followup_rechecks_withdrawal_committed_while_read_returns(
+    db, monkeypatch
+):
+    ledger = Ledger(None, db, lambda: None)
+    read = db.read
+
+    async def stale_snapshot(fn):
+        snapshot = await read(fn)
+        monkeypatch.setattr(db, "read", read)
+        ledger.withdraw("request")
+        await ledger.flush()
+        return snapshot
+
+    monkeypatch.setattr(db, "read", stale_snapshot)
+    assert not await ledger.current("confirmation", "request")
+    restarted = Ledger(None, db, lambda: None)
+    assert not await restarted.current("confirmation", "request")
+    assert await restarted.current("confirmation", "unrelated")
+
+
 async def test_exact_source_and_dynamic_lifecycle_precede_keyset_pagination(
     db, monkeypatch
 ):

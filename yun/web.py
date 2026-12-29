@@ -418,7 +418,7 @@ class Dashboard:
             warnings = []
             if data.semantic and data.q:
                 ranked, warnings = await mem.engine.rank_library(
-                    access, data.q, library.filters(access, data)
+                    access, data.q, library.filters(access, data, cfg)
                 )
             result = await db.read(
                 lambda c: library.listing(
@@ -433,14 +433,14 @@ class Dashboard:
                 (access.key, db.version, data.model_dump_json()),
                 lambda: db.read(
                     lambda c: people.graph(
-                        c, access, data, db.fts, mem.directory.labels
+                        c, access, data, db.fts, mem.directory.labels, config=cfg
                     )
                 ),
                 {},
                 "图谱",
             )
         if isinstance(data, f.People):
-            return await db.read(lambda c: people.people(c, access, data))
+            return await db.read(lambda c: people.people(c, access, data, cfg))
         if isinstance(data, f.Person) and not isinstance(data, f.Profile):
             who = data.identity.identity_value()
             return await mem.profiles.resolve(

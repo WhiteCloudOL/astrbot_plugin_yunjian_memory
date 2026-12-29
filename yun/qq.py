@@ -57,6 +57,18 @@ class QQDirectory:
             return {}
         return self._groups.get((who.adapter_id, who.bot_id), {})
 
+    def _platform(self, adapter: str, account: str) -> Any:
+        platform = self.context.get_platform_inst(adapter)
+        if not platform:
+            return None
+        meta = platform.meta()
+        if meta.name != "aiocqhttp" or meta.id != adapter:
+            return None
+        clients = getattr(getattr(platform, "bot", None), "_wsr_api_clients", None)
+        if isinstance(clients, Mapping) and not any(str(k) == account for k in clients):
+            return None
+        return platform
+
     def warm(self, adapter: str, bot: str) -> None:
         """Refresh the bot's group list in the background, coalescing bursts."""
         key = adapter, bot
@@ -74,19 +86,16 @@ class QQDirectory:
 
         async def load() -> None:
             try:
-                platform = self.context.get_platform_inst(adapter)
-                if (
-                    not platform
-                    or platform.meta().name != "aiocqhttp"
-                    or platform.meta().id != adapter
-                ):
-                    return
                 async with self._slots, asyncio.timeout(3):
+                    platform = self._platform(adapter, account)
+                    if platform is None or epoch != self._groups.epoch:
+                        return
                     rows = await platform.get_client().call_action(
                         action="get_group_list", self_id=int(account)
                     )
                 if (
                     epoch != self._groups.epoch
+                    or self._platform(adapter, account) is not platform
                     or not isinstance(rows, list)
                     or len(rows) > 4096
                 ):
@@ -146,14 +155,6 @@ class QQDirectory:
 
         async def load() -> str:
             try:
-                platform = self.context.get_platform_inst(adapter)
-                if (
-                    not platform
-                    or platform.meta().name != "aiocqhttp"
-                    or platform.meta().id != adapter
-                ):
-                    return ""
-                client = platform.get_client()
                 action = (
                     "get_group_member_info"
                     if group and user
@@ -173,6 +174,10 @@ class QQDirectory:
                             return ""
                         if name := self._names.get(key):
                             return name
+                        platform = self._platform(adapter, account)
+                        if platform is None:
+                            return ""
+                        client = platform.get_client()
                         self._next = time.monotonic() + 0.3
                     async with asyncio.timeout(3):
                         info = await client.call_action(action=action, **params)
@@ -184,6 +189,7 @@ class QQDirectory:
                     )
                     or not access.valid
                     or epoch != self._names.epoch
+                    or self._platform(adapter, account) is not platform
                 ):
                     return ""
                 if user:
@@ -200,6 +206,9 @@ class QQDirectory:
                     else:
                         self._group(key, name)
                     return name
+            except asyncio.CancelledError:
+                if (task := asyncio.current_task()) and task.cancelling():
+                    raise
             except Exception:
                 # Offline adapters and unsupported actions degrade to the numeric ID.
                 pass

@@ -12,6 +12,9 @@ from yun.access import Access, Identity
 from yun.admin import forms, library, people
 from yun.backup import Backups, _hash
 from yun.config import DEFAULTS
+from yun.ledger import revoke
+from yun.maintenance import prune_retained_data
+from yun.origin import HostTurn
 from yun.records import erase, remember, source
 from yun.schema import VERSION
 from yun.write import Draft, local_extract
@@ -76,6 +79,179 @@ async def test_restore_refuses_foreign_formats_without_mutating_the_live_store(d
         await backups.restore(old.name)
     assert _hash(old) == digest
     assert not await db.read(lambda c: c.execute("SELECT 1 FROM memories").fetchone())
+
+
+@pytest.mark.parametrize("correct", [False, True])
+async def test_derived_notes_follow_facts_after_source_retention(db, correct):
+    """Short-lived evidence IDs cannot be required to retire a stale summary."""
+    config = {**DEFAULTS, "evidence_days": 1}
+    backups = Backups(db, config)
+
+    def seed(c):
+        old = _fact(c, ME, "我喜欢喝果汁", number=1)
+        other = _fact(c, ME, "我喜欢吃苹果", number=2)
+        refs = tuple(r[0] for r in c.execute("SELECT id FROM evidence ORDER BY id"))
+        for window in (False, True):
+            draft = Draft(
+                "聊到果汁和苹果",
+                "summary",
+                () if window else refs,
+                window_ids=refs if window else (),
+                subject="context",
+                model_reviewed=True,
+            )
+            remember(
+                c, ME, draft, config, source_kind="window" if window else "summary"
+            )
+        return old, other
+
+    old, other = await db.write(seed)
+    snapshot = await backups.create()
+
+    def retire(c):
+        prune_retained_data(c, NOW + 86500, config)
+        assert not c.execute("SELECT 1 FROM evidence").fetchone()
+        if correct:
+            _fact(c, ME, "我现在改喝咖啡", number=3)
+            assert [
+                r[0]
+                for r in c.execute("SELECT state FROM memories WHERE kind='summary'")
+            ] == ["superseded", "superseded"]
+        else:
+            assert erase(c, [old]) == 3
+        assert c.execute("SELECT 1 FROM memories WHERE id=?", (other,)).fetchone()
+
+    await db.write(retire)
+    if not correct:
+        await backups.restore(snapshot)
+        assert await db.read(
+            lambda c: [r[0] for r in c.execute("SELECT id FROM memories")]
+        ) == [other]
+
+
+async def test_erasing_last_claim_releases_only_unused_host_links(db):
+    def verify(c):
+        who = replace(ME, platform_id="aiocqhttp", bot_id="123@host", user_id="301")
+        linked = source(
+            c, ME, "w", "我会做甜品", NOW, link=HostTurn(1, "w", "hash"), processed=True
+        )
+        shared = source(c, who, "42", "我喝茶，也吃甜品", NOW, processed=True)
+        ids = [
+            remember(c, owner, Draft(text, "episode", (msg.id,)), DEFAULTS, now=NOW)
+            for owner, msg, text in (
+                (ME, linked, "会做甜品"),
+                (who, shared, "喝茶"),
+                (who, shared, "吃甜品"),
+            )
+        ]
+        assert erase(c, ids[:2]) == 2
+        assert not c.execute("SELECT 1 FROM turn_links").fetchone()
+        assert c.execute("SELECT 1 FROM onebot_links").fetchone()
+        assert not c.execute("SELECT 1 FROM evidence").fetchone()
+        assert erase(c, ids[2:]) == 1
+        assert not c.execute("SELECT 1 FROM onebot_links").fetchone()
+
+    await db.write(verify)
+
+
+async def test_editing_a_summary_does_not_retire_an_independent_overlapping_scene(db):
+    def verify(c):
+        refs = [
+            source(c, ME, str(i), text, NOW + i, processed=True).id
+            for i, text in enumerate(
+                ("我报名了画展", "和小何逛画展后喝茶", "茶馆的茶很好喝")
+            )
+        ]
+        scenes = [
+            remember(
+                c,
+                ME,
+                Draft(text, "summary", tuple(ids)),
+                DEFAULTS,
+                source_kind="summary",
+            )
+            for text, ids in (
+                ("报名后和小何去了画展", refs[:2]),
+                ("和小何喝茶，觉得茶馆不错", refs[1:]),
+            )
+        ]
+        change = forms.Save(
+            identity=forms.Origin(**asdict(ME)),
+            id=scenes[0],
+            revision=1,
+            kind="summary",
+            text="报名后和小何一起去了画展",
+        )
+        library.save(c, Access(ME, DEFAULTS, admin=True), change, DEFAULTS)
+        assert (
+            c.execute("SELECT state FROM memories WHERE id=?", (scenes[1],)).fetchone()[
+                0
+            ]
+            == "active"
+        )
+
+    await db.write(verify)
+
+
+@pytest.mark.parametrize("expired", [False, True])
+async def test_withdrawn_summary_sources_also_retire_edits_after_retention(db, expired):
+    def verify(c):
+        cfg = {**DEFAULTS, "evidence_days": 1}
+        refs = [
+            source(c, ME, str(i), text, NOW + i, processed=True).id
+            for i, text in enumerate(("我去看展了", "和小何喝茶"))
+        ]
+        key = c.execute("SELECT uid FROM evidence WHERE id=?", (refs[0],)).fetchone()[0]
+        sibling = remember(c, ME, Draft("和小何喝茶", "episode", (refs[1],)), cfg)
+        original = remember(
+            c,
+            ME,
+            Draft("看展和喝茶", "summary", tuple(refs)),
+            cfg,
+            source_kind="summary",
+        )
+        change = forms.Save(
+            identity=forms.Origin(**asdict(ME)),
+            id=original,
+            revision=1,
+            kind="summary",
+            text="看展后和小何一起喝茶",
+        )
+        library.save(c, Access(ME, cfg, admin=True), change, cfg)
+        if expired:
+            prune_retained_data(c, time.time() + 86405, cfg)
+        assert revoke(c, [key]) == 2
+        assert [r[0] for r in c.execute("SELECT id FROM memories")] == [sibling]
+
+    await db.write(verify)
+
+
+async def test_merging_facts_retires_derivatives_of_every_selected_fact(db):
+    def verify(c):
+        refs = [
+            source(c, ME, str(i), text, NOW + i, processed=True).id
+            for i, text in enumerate(("报名了画展", "准备坐地铁", "买了车票"))
+        ]
+        ids = [
+            remember(c, ME, Draft(text, "episode", (eid,)), DEFAULTS)
+            for text, eid in zip(("报名了画展", "准备坐地铁"), refs[:2], strict=True)
+        ]
+        remember(
+            c,
+            ME,
+            Draft("准备坐地铁去买票", "summary", tuple(refs[1:])),
+            DEFAULTS,
+            source_kind="summary",
+        )
+        merge = forms.Batch(
+            action="merge", ids=ids, text="报名画展后计划步行前往", confirm=True
+        )
+        library.batch(c, Access(ME, DEFAULTS, admin=True), merge, DEFAULTS)
+        assert [
+            r[0] for r in c.execute("SELECT text FROM memories WHERE state='active'")
+        ] == [merge.text]
+
+    await db.write(verify)
 
 
 async def test_late_historic_versions_erased_as_one_family(db):

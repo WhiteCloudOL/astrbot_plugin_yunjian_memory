@@ -53,7 +53,9 @@ DIMENSION = 128
 K = 5
 BUDGET = 480
 CONFIG = {**DEFAULTS, "vector_batch": 128, "max_tokens": BUDGET}
-OWNER = Identity("local", "bench", "b1", "p1", "u1", "", "window1", "private")
+OWNER = Identity(
+    "local", "bench", "b1", "p1", "u1", "", "window1", "bench:FriendMessage:u1"
+)
 METHODS = ("bm25", "dense", "rrf", "rrf_rerank", "default")
 
 
@@ -114,6 +116,7 @@ def insert_example(
     who: Identity = OWNER,
     kind: str = "episode",
     title: str = "",
+    scope: str | None = None,
     **fields,
 ) -> int:
     """Use production source and memory transactions for targets and distractors."""
@@ -130,7 +133,7 @@ def insert_example(
         entities=((title, "project", "涉及"),) if title else (),
         **fields,
     )
-    return remember(c, who, proposal, CONFIG, now=at)
+    return remember(c, who, proposal, CONFIG, now=at, scope=scope)
 
 
 def targets(c: sqlite3.Connection) -> list[Case]:
@@ -180,7 +183,9 @@ def targets(c: sqlite3.Connection) -> list[Case]:
             cases.append(
                 Case("time", f"12月{day}号我在{alias}参加了什么活动？", (doc,))
             )
-        person = replace(OWNER, user_id=f"pref{i}")
+        person = replace(
+            OWNER, user_id=f"pref{i}", source_session_id=f"bench:FriendMessage:pref{i}"
+        )
         for n, drink in enumerate(("奶茶", "咖啡")):
             claim = f"我喜欢喝{drink}。" if not n else f"我现在改喝{drink}。"
             doc = insert_example(
@@ -200,12 +205,23 @@ def targets(c: sqlite3.Connection) -> list[Case]:
             )[i % 3]
             cases.append(Case(("prior", "current")[n], question, (doc,), person))
         forbidden = (
-            replace(OWNER, user_id="other"),
+            replace(
+                OWNER, user_id="other", source_session_id="bench:FriendMessage:other"
+            ),
             replace(OWNER, persona_id="other"),
             replace(OWNER, bot_id="other"),
             OWNER,
         )[i % 4]
-        viewer = replace(OWNER, group_id="group") if i % 4 == 3 else OWNER
+        viewer = (
+            replace(
+                OWNER,
+                group_id="612345",
+                conversation_id="group-window",
+                source_session_id="bench:GroupMessage:612345",
+            )
+            if i % 4 == 3
+            else OWNER
+        )
         insert_example(
             c,
             f"blocked{i}",
@@ -213,6 +229,9 @@ def targets(c: sqlite3.Connection) -> list[Case]:
             15,
             who=forbidden,
             kind="fact",
+            # The default persona scope can span accounts and groups. Only
+            # the session-private samples require an explicit narrower grant.
+            scope="session" if i % 4 in (0, 3) else None,
         )
         cases.append(
             Case("privacy", f"我在「私有 Z{100 + i}」项目用了什么主题？", (), viewer)
@@ -261,7 +280,15 @@ def fill(c: sqlite3.Connection, start: int, stop: int) -> None:
         "记录了咖啡口味",
     )
     for i in range(start, stop):
-        person = OWNER if i % 4 else replace(OWNER, user_id=f"alt{i % 47}")
+        person = (
+            OWNER
+            if i % 4
+            else replace(
+                OWNER,
+                user_id=f"alt{i % 47}",
+                source_session_id=f"bench:FriendMessage:alt{i % 47}",
+            )
+        )
         subject = places[i % len(places)]
         body = f"今天我在{subject}{actions[i % len(actions)]}，编号 R{i:06}。"
         insert_example(c, str(i), body, (i % 4000 + 1) / 170, who=person, title=subject)

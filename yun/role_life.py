@@ -36,6 +36,11 @@ _ROUTINE = re.compile(
     r"|(?<![非正异日])常(?=去|做|吃|喝|泡|用|看|听|在|玩|画|写|练)"
 )
 _FORTNIGHT = re.compile(r"(?:最近|近|这|过去)(?:两|二|2)周")
+_GENERAL_QUESTION = re.compile(
+    r"(?:教程|攻略|教学|科普|原理|多少钱|什么价|区别|优缺点|注意事项)"
+    r"|(?:可以|能不能|可不可以|能否).{1,16}(?:吗|呢|[?？])"
+    r"|为什么|为何|怎么(?:做|用|选|制作|处理)|如何.{2,20}[?？]?$"
+)
 
 
 class Role(BaseModel):
@@ -481,7 +486,7 @@ def context(
         return ""
     who = access.identity
     binding = conn.execute(
-        "SELECT host_key FROM persona_bindings WHERE slot=?", (who.persona_id,)
+        "SELECT host_key,name FROM persona_bindings WHERE slot=?", (who.persona_id,)
     ).fetchone()
     if not binding or not binding[0]:
         return ""
@@ -495,12 +500,28 @@ def context(
             if _CALENDAR.search(prior)
             else period + prior
         )
+    # A host persona can be renamed while its storage slot remains stable.
+    # Strip only the active name and preserve an explicit third-party subject.
+    name = binding[1]
+    if name and query.startswith(name):
+        tail = query[len(name) :]
+        body = tail.lstrip(" ，,、：:")
+        if re.match(r"的|今天|昨天|前天|最近|上次|刚才|在忙|忙什么|都做", body):
+            query = "你" + body
+        elif body != tail:
+            query = body
     # A question about yesterday's setback and today's result spans both days.
     timeline = re.sub(
         r"昨天(?!\s*[至到~—])(?=.{1,48}(?:今天|后来|现在))",
         "昨天至今天",
         query,
         count=1,
+    )
+    timeline = re.sub(
+        r"\b(today|yesterday)\b",
+        lambda m: "今天" if m[0].lower() == "today" else "昨天",
+        timeline,
+        flags=re.I,
     )
 
     def local_plan(zone: str):
@@ -521,11 +542,13 @@ def context(
     suggested = re.search(
         r"我(?:之前|上次|上回|当时|昨天|前天)?(?:建议|提议|推荐|提过的|提的)", query
     )
+    addressed = bool(re.search(r"你|您|\b(?:you|your)\b", query, re.I))
     if (
         plan.speaker
         or plan.own_reply
         or plan.third_party
         or plan.named_subject
+        or (not addressed and _GENERAL_QUESTION.search(query))
         or (
             plan.first_person
             and not (
@@ -539,6 +562,8 @@ def context(
         )
         or re.search(
             r"(?:群主|群管理员|群友|他|她|对方)(?:的|在|今天|昨天|最近|做|写|画|去|自己)"
+            r"|群(?:聊)?(?:里|内|中|号).{0,32}(?:有人|谁|大家|提过|说过|聊过|讨论|讲过|发过)"
+            r"|(?:知道|告诉我|请问|教我|介绍一下)(?:怎么|如何)|(?:帮忙|帮我找).{0,12}(?:教程|攻略)"
             r"|(?:帮我|替我|给我)(?:写|画|做|生成|翻译|修改|整理|设计|分析|算|查)"
             r"|(?:下次|以后|不如你|^建议你)(?:你|再|可以|不妨|也|去){0,3}(?:试试|试一下|尝试|考虑)"
             r"|\b(?:his|her|their)\b",
@@ -614,10 +639,10 @@ def context(
             r"(?:今天|昨天|前天|最近|刚才|这几天|这两天|上次)?(?:你|您)(?:自己)?"
             r"(?:今天|昨天|前天|最近|刚才|这几天|这两天|上次|的|都|又|过得|在){0,4}"
             r"(?:(?:做|干|忙|忙些|完成|去)(?:了|过|些|了些)?(?:什么|啥|哪儿|哪里|哪些事)"
-            r"|怎么样|如何|好吗|好不好|忙吗|近况|有什么新鲜事|有什么趣事"
+            r"|怎么样|如何|好吗|好不好|忙吗|近况|有什么新鲜事|有什么趣事|(?:是)?怎么过的"
             r"|(?:做了|有|有什么|有哪些|做了哪些|写的|写了|画的|做的)?(?:日记|作品|活动)(?:里有什么|怎么样|有哪些)?)"
             r"(?:了|吗|呢|呀|啊|嘛|吧|来着){0,3}",
-            compact,
+            _CALENDAR.sub("今天", compact, count=1),
         )
         or re.fullmatch(
             r"(?:what (?:did you do|have you been up to)|how (?:are you|have you been))"
@@ -661,8 +686,15 @@ def context(
         sql = f"""SELECT r.* FROM role_life r JOIN role_life_terms t USING(receipt)
             WHERE {sql} AND t.term IN ({slots})
             GROUP BY r.receipt HAVING count(*)>=?
-            ORDER BY count(*) DESC,r.occurred_at DESC,r.receipt LIMIT 128"""
+            """
         args.extend((*sorted(features), minimum))
+        # A bare topic can refer to the role. Do not silently discard a
+        # different subject just because the trailing project terms match.
+        if not addressed:
+            leading = next(term for term in plan.words if term in features)
+            sql += " AND max(t.term=?)"
+            args.append(leading)
+        sql += " ORDER BY count(*) DESC,r.occurred_at DESC,r.receipt LIMIT 128"
     header = (
         "【角色自身生活事实（subject=assistant，owner_kind=role，source_kind=partner_role_life）】\n"
         f"{MEMORY_REFERENCE}\n"

@@ -6,25 +6,45 @@ import sqlite3
 import time
 from dataclasses import replace
 
-from ..access import IDENTITY, Access, Identity
+from ..access import IDENTITY, Access, Identity, digest
+from ..config import DEFAULTS
 from ..records import Config, Row, present
 from ..write import clean
 from . import forms as f
+from .library import state_sql
 from .network import PEOPLE, participants
 from .network import graph as graph
 
 
-def _card(conn: sqlite3.Connection, who: Identity, count: int, last: float) -> Row:
+def _profile_snapshot(
+    conn: sqlite3.Connection, who: Identity
+) -> tuple[sqlite3.Row | None, str]:
+    # Only persisted, editable fields affect this revision. Arriving messages
+    # or a profile's changing familiarity cannot invalidate a user's draft.
     profile = conn.execute(
-        "SELECT * FROM profiles WHERE owner_id=? AND persona_id=?",
+        "SELECT name,aliases,binding,link_revision FROM profiles WHERE owner_id=? AND persona_id=?",
         (who.owner, who.persona_id),
     ).fetchone()
+    return profile, digest(
+        who.owner, who.persona_id, tuple(profile) if profile else None
+    )
+
+
+def _card(
+    conn: sqlite3.Connection,
+    who: Identity,
+    count: int,
+    last: float,
+    projection: tuple[str, list],
+) -> Row:
+    state, params = projection
+    profile, version = _profile_snapshot(conn, who)
     recent = conn.execute(
-        "SELECT value FROM memories WHERE owner_id=? AND persona_id=? "
+        "SELECT value FROM memories m WHERE owner_id=? AND persona_id=? "
         "AND attribute IN ('profile.name','profile.address') AND polarity=1 "
-        "AND state IN ('active','fading') AND value<>'' AND valid_to IS NULL "
+        f"AND {state} IN ('active','fading') AND value<>'' AND valid_to IS NULL "
         "ORDER BY updated_at DESC LIMIT 1",
-        (who.owner, who.persona_id),
+        (who.owner, who.persona_id, *params),
     ).fetchone()
     signals = conn.execute(
         "SELECT count(*) days, max(last_at) last_at FROM activity_days WHERE owner_id=? AND persona_id=?",
@@ -34,9 +54,9 @@ def _card(conn: sqlite3.Connection, who: Identity, count: int, last: float) -> R
     occasions = conn.execute(
         f"SELECT count(*) FROM (SELECT 1 FROM ({PEOPLE}) a CROSS JOIN memories m ON m.id=a.id "
         "WHERE a.owner_id=? AND m.persona_id=? "
-        "AND state IN ('active','fading') AND kind IN ('important','relation','episode','plan','emotion','summary') "
+        f"AND {state} IN ('active','fading') AND kind IN ('important','relation','episode','plan','emotion','summary') "
         "AND confidence>=.7 LIMIT 12)",
-        (who.owner, who.persona_id),
+        (who.owner, who.persona_id, *params),
     ).fetchone()[0]
     # A hundred messages on one day have exactly the same day credit as one.
     familiar = 0.5 * (1 - math.exp(-min(30, signals["days"]) / 10)) + 0.45 * (
@@ -47,37 +67,46 @@ def _card(conn: sqlite3.Connection, who: Identity, count: int, last: float) -> R
         "name": (profile and profile["name"]) or (recent and recent[0]) or who.user_id,
         "aliases": json.loads(profile["aliases"]) if profile else [],
         "binding": profile["binding"] if profile else "",
+        "profile_version": version,
         "count": count,
         "last_at": signals["last_at"] or last,
         "familiarity": round(familiar, 4),
     }
 
 
-def people(conn: sqlite3.Connection, access: Access, data: f.People) -> Row:
+def people(
+    conn: sqlite3.Connection, access: Access, data: f.People, config: Config = DEFAULTS
+) -> Row:
     """Page by real identity, keeping same-nickname users and personas separate."""
     if not access.admin or not access.valid:
         raise PermissionError
     clause, args = access.sql()
+    now = time.time()
+    projection = state_sql(config, now)
     if data.persona_id:
         clause += " AND m.persona_id=?"
         args.append(data.persona_id)
-    if data.q:
-        clause += (
-            " AND (instr(a.user_id,?) OR instr(p.name,?) OR instr(p.aliases,?) OR "
-            "EXISTS (SELECT 1 FROM memories n WHERE n.owner_id=a.owner_id AND n.persona_id=m.persona_id "
-            "AND n.attribute IN ('profile.name','profile.address') AND n.state IN ('active','fading') "
-            "AND instr(n.value,?)))"
-        )
-        args.extend([data.q] * 4)
+    # Resolve names after grouping. An account may have thousands of
+    # memories, but its identity and aliases need checking only once.
     base = (
-        "SELECT max(m.id) id,a.user_id AS person_id,count(*) n,max(m.updated_at) last "
+        "SELECT max(m.id) id,a.owner_id,a.user_id AS person_id,m.persona_id,count(*) n,max(m.updated_at) last "
         f"FROM ({PEOPLE}) a JOIN memories m ON m.id=a.id "
-        "LEFT JOIN profiles p ON a.owner_id=p.owner_id AND m.persona_id=p.persona_id "
         f"WHERE {clause} GROUP BY a.owner_id,m.persona_id"
     )
+    search = ""
+    if data.q:
+        state, params = projection
+        search = (
+            "LEFT JOIN profiles p ON c.owner_id=p.owner_id AND c.persona_id=p.persona_id "
+            "WHERE instr(c.person_id,?) OR instr(p.name,?) OR instr(p.aliases,?) OR "
+            "(c.owner_id,c.persona_id) IN (SELECT m.owner_id,m.persona_id FROM memories m "
+            "WHERE m.attribute IN ('profile.name','profile.address') AND m.polarity=1 AND m.valid_to IS NULL "
+            f"AND instr(m.value,?) AND {state} IN ('active','fading')) "
+        )
+        args.extend([data.q] * 4 + params)
     rows = conn.execute(
         f"WITH cards AS ({base}) SELECT m.*,c.person_id,c.n,c.last,count(*) OVER() total FROM cards c "
-        "JOIN memories m ON c.id=m.id ORDER BY last DESC,c.id DESC,c.person_id LIMIT ? OFFSET ?",
+        f"JOIN memories m ON c.id=m.id {search}ORDER BY last DESC,c.id DESC,c.person_id LIMIT ? OFFSET ?",
         [*args, data.size, (data.page - 1) * data.size],
     ).fetchall()
     return {
@@ -87,6 +116,7 @@ def people(conn: sqlite3.Connection, access: Access, data: f.People) -> Row:
                 replace(Identity.from_row(r), user_id=r["person_id"]),
                 r["n"],
                 r["last"],
+                projection,
             )
             for r in rows
             if access.allows(r)
@@ -115,25 +145,26 @@ def person(
     if not rows:
         raise ValueError("未找到人物记录")
     source = replace(Identity.from_row(rows[0]), user_id=who.user_id)
+    now = time.time()
+    state, params = state_sql(config, now)
+    memories = [present(r, config, now) for r in rows]
     relations = [
         dict(r)
         for r in conn.execute(
             "SELECT e.* FROM entities e JOIN memories m ON m.id=e.memory_id "
             f"WHERE {clause} AND m.owner_id=? AND m.persona_id=? AND e.kind IN ('person','relation') "
-            "AND m.state IN ('active','fading') ORDER BY m.event_at DESC LIMIT 60",
-            [*args, who.owner, who.persona_id],
+            f"AND {state} IN ('active','fading') ORDER BY m.event_at DESC LIMIT 60",
+            [*args, who.owner, who.persona_id, *params],
         )
     ]
     # A joint event is readable from each profile. Never copy another
     # participant's personal facts or attach an account by its display name.
-    now = time.time()
     active = [
         r
-        for r in rows
+        for r in memories
         if r["state"] in ("active", "fading", "dormant")
-        and (r["valid_to"] is None or r["valid_to"] > now)
         and r["group_id"]
-        and r["source"] in {"summary", "admin"}
+        and r["source"] in {"summary", "admin", "admin_summary"}
     ]
     peers = participants(conn, [r["id"] for r in active])
     shared: dict[str, Row] = {}
@@ -162,9 +193,11 @@ def person(
         )
     ]
     return {
-        "person": _card(conn, source, rows[0]["n"], rows[0]["updated_at"]),
+        "person": _card(
+            conn, source, rows[0]["n"], rows[0]["updated_at"], (state, params)
+        ),
         "graph_focus": f"p:{who.owner}:{who.persona_id}",
-        "memories": [present(r, config) for r in rows],
+        "memories": memories,
         "relations": list(shared.values())[:24] + relations,
         "history": list(reversed(history)),
     }
@@ -181,6 +214,11 @@ def profile(
     ):
         raise ValueError("请核对人物信息与身份绑定")
     who = data.identity.identity_value()
+    if (
+        data.profile_version is not None
+        and _profile_snapshot(conn, who)[1] != data.profile_version
+    ):
+        raise ValueError("人物资料或绑定已变化，请刷新详情后重新确认")
     if (
         data.binding
         and conn.execute(

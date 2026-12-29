@@ -145,6 +145,50 @@ test('rebind requires a fresh selection, occupied target consent and final confi
   await expect(f.locator('button.columns').first()).toContainText('澄月')
 })
 
+test('rebind limits role-only sources to their original persona and counts occupied targets', async ({
+  host,
+  page,
+}) => {
+  const answer = host.answer.bind(host)
+  host.answer = (request) => {
+    const data = answer(request)
+    if (request.endpoint === 'personas' && data && 'items' in data && data.items) {
+      const [mixed, , roleOnly, unbound] = data.items
+      Object.assign(mixed, { role_facts: 7, role_targets: ['澄月'] })
+      Object.assign(roleOnly, { role_facts: 3, role_targets: ['澄月'] })
+      Object.assign(unbound, { memories: 0, evidence: 0, profiles: 0, role_facts: 5, role_targets: [] })
+    }
+    return data
+  }
+  await page.setViewportSize({ width: 390, height: 844 })
+  const f = await host.open()
+  await navigate(f, '记忆管理', '.entries')
+  await button(f, '记忆工具').click()
+  await button(f, '人格绑定').click()
+  const dialog = f.getByRole('dialog', { name: '人格绑定', exact: true })
+  const source = dialog.getByRole('combobox', { name: '记忆来源', exact: true })
+  const target = dialog.getByRole('combobox', { name: '目标人格', exact: true })
+  await source.click()
+  await expect(f.getByRole('option')).toHaveCount(3)
+  await page.keyboard.press('Escape')
+  await pick(source, '小星')
+  await target.click()
+  await expect(f.getByRole('option')).toHaveCount(1)
+  await f.getByRole('option').click()
+  await expect(dialog).toContainText('目标是原宿主人格')
+  await pick(source, '云朵')
+  await pick(target, '小星')
+  await expect(dialog).toContainText('3 条角色生活事实')
+  await expect(button(dialog, '重新绑定')).toBeDisabled()
+  await dialog.getByLabel('确认单独保留目标原有数据').check()
+  await button(dialog, '重新绑定').click()
+  const confirm = f.getByRole('dialog', { name: '确认重新绑定人格？' })
+  await expect(confirm).toContainText('7 条角色生活事实')
+  await expect(confirm).toContainText('角色生活事实不会转给目标人格')
+  await expect(confirm).toContainText('3 条角色生活事实')
+  expect(host.requests('rebind_persona')).toHaveLength(0)
+})
+
 test('an open window can populate an idle empty library without a manual refresh', async ({
   page,
   host,
@@ -273,6 +317,12 @@ test('slow list cannot overwrite a newer search, paid ranking is opt-in and neve
   await button(f, '继续搜索').click()
   await expect(f.getByText('按相关性')).toBeVisible()
   await expect(button(f, '时间线')).toBeDisabled()
+  await f.getByLabel('语义搜索').uncheck()
+  await expect(f.getByLabel('每页条数')).toBeDisabled()
+  await expect(f.getByLabel('跳转页码')).toBeDisabled()
+  await f.getByLabel('语义搜索').check()
+  await expect(f.getByLabel('每页条数')).toBeEnabled()
+  await expect(f.getByLabel('跳转页码')).toBeEnabled()
   await f.locator('button.columns').first().click()
   await button(f, '固定').click()
   await expect(button(f, '解除固定')).toBeVisible()
@@ -280,6 +330,8 @@ test('slow list cannot overwrite a newer search, paid ranking is opt-in and neve
   await expect(f.getByLabel('语义搜索')).not.toBeChecked()
   expect(host.requests('memories').filter((q) => q.semantic)).toHaveLength(1)
   await expect.poll(() => host.requests('memories').at(-1)?.semantic).toBe(false)
+  await expect(button(f, '导出')).toBeEnabled()
+  await expect(f.locator('.filter-hint')).toHaveCount(0)
 })
 
 test('mobile role filter survives a single card pin and never starts a semantic search', async ({
@@ -294,12 +346,16 @@ test('mobile role filter survives a single card pin and never starts a semantic 
   await expect(f.locator('.entry')).toHaveCount(12)
   await button(f, '固定保护 · 记忆 1').click()
   await expect(button(f, '解除固定 · 记忆 1')).toBeVisible()
-  expect(host.requests('batch').at(-1)).toEqual({ ids: [1], action: 'pin', confirm: false })
+  expect(host.requests('batch').at(-1)).toEqual({ ids: [1], revisions: [1], action: 'pin', confirm: false })
   expect(host.requests('memories').at(-1)?.persona_id).toBe('云朵')
   await expect(f.locator('.entry')).toHaveCount(12)
+  await f.getByLabel('选择记忆 1', { exact: true }).check()
+  await expect(f.getByLabel('批量操作')).toBeVisible()
   await f.getByLabel('语义搜索').check()
   await button(roles, '澄月').click()
   await expect(f.getByText(/角色筛选尚未应用/)).toBeVisible()
+  await expect(f.getByLabel('批量操作')).toHaveCount(0)
+  await expect(f.getByLabel('选择当前页')).toBeDisabled()
   expect(host.requests('memories').at(-1)?.persona_id).toBe('云朵')
   expect(host.requests('memories').some((q) => q.semantic)).toBe(false)
 })
@@ -438,12 +494,18 @@ test('manual write, escaped text, immutable identity, revision check and delete 
   await button(f, '彻底删除').click()
   await button(f.getByRole('dialog', { name: '彻底删除这条记忆？' }), '彻底删除').click()
   await expect(f.locator('dialog')).toHaveCount(0)
-  expect(host.requests('batch').at(-1)).toEqual({ ids: [5000], action: 'delete', confirm: true })
+  expect(host.requests('batch').at(-1)).toEqual({
+    ids: [5000],
+    revisions: [1],
+    action: 'delete',
+    confirm: true,
+  })
 })
 
 test('batch operations reject different owners, use selected IDs and require explicit scope confirmation', async ({
   host,
 }) => {
+  host.rows[12].revision = 7
   const f = await host.open()
   await navigate(f, '记忆管理', '.entries')
   const first = f.getByLabel('选择记忆 1', { exact: true })
@@ -464,10 +526,18 @@ test('batch operations reject different owners, use selected IDs and require exp
   await button(f.getByRole('dialog', { name: '舍弃合并内容？' }), '取消').click()
   await expect(f.getByLabel('合并后的正文')).toHaveValue('合并后的演示文本')
   await button(f, '合并记忆').click()
-  await button(f.getByRole('dialog', { name: '确认合并记忆？' }), '合并记忆').click()
+  const release = host.pauseResponses()
+  try {
+    await button(f.getByRole('dialog', { name: '确认合并记忆？' }), '合并记忆').click()
+    await expect.poll(() => host.requests('batch').length).toBe(1)
+    expect(await f.getByLabel('合并后的正文').isDisabled()).toBe(true)
+  } finally {
+    release()
+  }
   await expect(f.locator('dialog')).toHaveCount(0)
   expect(host.requests('batch').at(-1)).toEqual({
     ids: [1, 13],
+    revisions: [1, 7],
     action: 'merge',
     text: '合并后的演示文本',
     confirm: true,
@@ -484,7 +554,13 @@ test('batch operations reject different owners, use selected IDs and require exp
   expect(host.requests('batch')).toHaveLength(1)
   await button(f.getByRole('dialog', { name: '确认调整范围？' }), '调整范围').click()
   await expect(f.locator('dialog')).toHaveCount(0)
-  expect(host.requests('batch').at(-1)).toEqual({ ids: [1], action: 'scope', scope: 'bot', confirm: true })
+  expect(host.requests('batch').at(-1)).toEqual({
+    ids: [1],
+    revisions: [1],
+    action: 'scope',
+    scope: 'bot',
+    confirm: true,
+  })
   await f.getByLabel('选择当前页').check()
   await pick(select, 'delete')
   await button(f, '执行').click()
@@ -546,6 +622,7 @@ test('browser downloads, bounded import and explicit exclusion of archived, stal
 test('identity links are confirmed and irreversible cleanup uses exactly the reviewed snapshot', async ({
   host,
 }) => {
+  host.user.profile_version = 'opened-profile'
   const f = await host.open()
   await navigate(f, '人物', '.profile')
   await f.locator('.profile').first().click()
@@ -558,14 +635,26 @@ test('identity links are confirmed and irreversible cleanup uses exactly the rev
   await button(f, '保存档案').click()
   await expect(f.getByText(/请先核实均属于同一人/)).toBeVisible()
   expect(host.requests('profile')).toHaveLength(0)
-  await button(f.getByRole('dialog', { name: '保存人物档案？' }), '保存档案').click()
+  const release = host.pauseResponses()
+  try {
+    await button(f.getByRole('dialog', { name: '保存人物档案？' }), '保存档案').click()
+    await expect.poll(() => host.requests('profile').length).toBe(1)
+    expect(await f.getByLabel('跨平台绑定标识').isDisabled()).toBe(true)
+  } finally {
+    release()
+  }
   await expect(f.locator('dialog h2').last()).toHaveText('小林')
+  expect(host.requests('person')).toHaveLength(1)
+  await button(f, '编辑档案').click()
+  await expect(f.getByLabel('跨平台绑定标识')).toHaveValue('same-owner')
+  await button(f, '取消').click()
   expect(await preventsUnload(f)).toBe(false)
   expect(host.requests('profile')[0]).toMatchObject({
     identity: identityOf(sample(0)),
     name: '小林',
     aliases: ['树木', '林'],
     binding: 'same-owner',
+    profile_version: 'opened-profile',
     confirm: true,
   })
   await f.getByText('清理此人物的记忆').click()
@@ -708,7 +797,7 @@ test('profile graph traces joint events and both sides of a shared group connect
   await f.locator('.profile').first().click()
   await button(f, '查看关系图谱').click()
   await expect(f.locator('.node')).toHaveCount(6)
-  expect(host.requests('graph').at(-1)?.focus).toBe(alice)
+  expect(host.requests('graph').at(-1)).toMatchObject({ focus: alice, persona_id: host.user.persona_id })
   await button(f, '查看关联依据 · 雨').click()
   await f.locator('.sources').getByText('晴与雨讨论相机').click()
   await expect(f.locator('.body-text')).toHaveText(sample(0).text)
@@ -895,7 +984,11 @@ test('lifecycle simulation is read-only, usage separates estimates and sends loc
   await pick(f.getByLabel('人格', { exact: true }), '云朵')
   await pick(f.getByLabel('模型', { exact: true }), 'bge-text')
   await pick(f.getByLabel('任务类型'), 'embedding')
+  const range = f.locator('.usage-filter [role=status]')
+  await expect(range).toContainText('筛选条件尚未应用')
+  await expect(range).toContainText('全部角色')
   await button(f, '筛选').click()
+  await expect(range).toContainText('云朵 · bge-text')
   await button(f, '估算').click()
   await expect(f.getByText('估算输入')).toBeVisible()
   expect(host.requests('usage').at(-1)).toEqual({
@@ -1079,7 +1172,15 @@ test('window processing, prompt preview, per-field reset and undo stay in the dr
   await button(f, '记忆提示词').click()
   const input = setting('prompt_extract').locator('textarea')
   const custom = '优先保留我的阅读经历\n不要记录临时调试动作 {keep} <script>不会执行</script>'
-  await input.fill(custom)
+  const releasePreview = host.pauseResponses('preview_prompt')
+  try {
+    await input.fill('旧草稿')
+    await button(f, '预览批量提取提示词').click()
+    await expect.poll(() => host.requests('preview_prompt').length).toBe(1)
+    await input.fill(custom)
+  } finally {
+    releasePreview()
+  }
   await button(f, '预览批量提取提示词').click()
   await expect(f.locator('dialog pre')).toHaveText(custom + '\n示例材料')
   await expect(f.locator('dialog script')).toHaveCount(0)
@@ -1558,6 +1659,9 @@ test('stopping a long semantic search returns to local results and ignores late 
   await expect(f.locator('.entries')).toContainText('停止等待后的本地乌龙茶')
   await expect(f.locator('article.entry')).toHaveCount(1)
   await expect(f.getByLabel('语义搜索')).not.toBeChecked()
+  await expect(button(f, '导出')).toBeEnabled()
+  await f.getByLabel('搜索记忆').fill('未应用的条件')
+  await expect(button(f, '导出')).toBeDisabled()
 })
 
 test('role facts have a dedicated filtered and revocable management view', async ({ host, page }) => {
@@ -1604,6 +1708,8 @@ test('role facts have a dedicated filtered and revocable management view', async
   const dialog = f.getByRole('dialog', { name: '角色生活事实', exact: true })
   await expect(dialog.getByText('制作银色书签')).toBeVisible()
   await expect(button(dialog, '加载更多')).toBeEnabled()
+  await pick(dialog.getByLabel('角色事实人格'), 'rain')
+  await expect(dialog.getByLabel('角色事实人格')).toHaveAttribute('data-value', 'rain')
   await pick(dialog.getByLabel('角色事实人格'), '小星')
   await expect(button(dialog, '删除')).toBeDisabled()
   host.failure = '角色查询失败'
@@ -1623,6 +1729,8 @@ test('role facts have a dedicated filtered and revocable management view', async
   await expect(dialog.getByText('制作银色书签')).toBeVisible()
   await button(dialog, '限制为私聊').click()
   const confirm = f.getByRole('dialog', { name: '限制为私聊', exact: true })
+  await expect(confirm).toContainText('雨 · astrbot_plugin_yunqi')
+  await expect(confirm).toContainText('来源插件后续更新也会保留此限制')
   await button(confirm, '限制为私聊').click()
   await expect(dialog.getByText('私聊', { exact: true })).toBeVisible()
   expect(host.requests('role_fact_action')[0]).toMatchObject({
@@ -1634,6 +1742,34 @@ test('role facts have a dedicated filtered and revocable management view', async
   await expect(dialog.locator('select')).toHaveCount(0)
   await button(dialog, '关闭').click()
   await expect(dialog).toHaveCount(0)
+
+  // Editing a later fact must retain its page and not cancel the parent role change.
+  host.answer = answer
+  host.roleFacts = Array.from({ length: 25 }, (_, i) => ({
+    ...host.roleFacts[0],
+    receipt: 'fixture-' + i,
+    persona_id: '小星',
+    persona_name: '小星',
+    title: '书签 ' + i,
+  }))
+  const release = host.pauseResponses('memories')
+  try {
+    await pick(f.getByLabel('人格', { exact: true }), '小星')
+    await expect.poll(() => host.requests('memories').at(-1)?.persona_id).toBe('小星')
+    await button(f, '角色生活事实').click()
+    await button(dialog, '加载更多').click()
+    const last = dialog.locator('.role-fact').last()
+    await expect(last).toContainText('书签 24')
+    await button(last, '归档').click()
+    await button(f.getByRole('dialog', { name: '归档', exact: true }), '归档').click()
+    await expect(last).toContainText('已归档')
+    await expect(dialog.locator('.role-fact')).toHaveCount(25)
+    await button(dialog, '关闭').click()
+  } finally {
+    release()
+  }
+  await expect(f.locator('.entry')).toHaveCount(12)
+  await expect(f.locator('.entry').first()).toContainText('小星')
 })
 
 test('an exact persona ID beats a selected prefix during keyboard search and manual save', async ({

@@ -3,6 +3,7 @@
 import json
 import math
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
@@ -16,7 +17,16 @@ from .dates import local_time, resolve_timing, source_time, time_phrases
 from .local import manual
 from .quality import clean, collectible, explicit_body, speaker_label, statement_text
 from .synopsis import ACTOR, UnboundCandidate, synopsis
-from .types import KINDS, Draft, ExtractionStats, Message, OutputTruncated, Settings
+from .types import (
+    KINDS,
+    ContextLimit,
+    Draft,
+    ExtractionStats,
+    Message,
+    OutputTruncated,
+    Settings,
+)
+from .versions import plan_resolution
 
 
 class ReviewUnavailable(RuntimeError):
@@ -74,6 +84,19 @@ _SLOTS = {
     },
 }
 _SLOT_KINDS = {attr: kind for kind, attrs in _SLOTS.items() for attr in attrs}
+_PERSONAL_REPORT = re.compile(
+    r"\s*(?:的|平时|通常|最|还|也|很|比较|最近|现在|这阵子|已经|不再|不){0,4}"
+    r"(?:喜欢|讨厌|爱喝|爱吃|改喝|改吃|改用|住在|搬到|职业|生日|家乡|名字|偏好|口味|爱好)"
+)
+_OTHER_SUBJECT = re.compile(
+    r"你们?|您|他|她|对方|这位|那位|(?:我(?:的|家)?)?"
+    r"(?:爷爷|奶奶|外公|外婆|姥姥|姥爷|儿子|女儿|亲戚|表哥|表姐|表弟|表妹)"
+)
+_SLOT_DIRECTION = re.compile(
+    r"(?P<no>不(?:再|要再?|想再?|太|怎么)?|别再?|从未|从没)?"
+    r"(?:(?P<verb>喜欢|偏好|爱|偏爱|讨厌|反感|厌恶)(?:喝|吃|用|使用|玩|听|看|穿|读)?"
+    r"|喝|吃|使用|用|玩|听|看|穿|读|叫我|叫|住在|住|是)$"
+)
 _NODE_TYPES = {"person", "event", "place", "project", "topic"}
 _EXPERIENCES = {"working", "status", "emotion", "episode", "important"}
 _BOUNDARY = "，,。！!；;？?、.：: \n\t　"
@@ -315,24 +338,7 @@ def _candidate(item: dict[str, Any] | str) -> dict:
         | {"reply", "keywords", "sender_id", "group_id", "date", "role", "weekday"}
     ):
         raise ValueError("Invalid fact schema")
-    if row.get("evidence") in (None, "", "[]"):
-        row["evidence"] = []
-    else:
-        refs = row["evidence"]
-        if isinstance(refs, dict) and set(refs) == {"n"}:
-            refs = refs["n"]
-        if isinstance(refs, str) and re.fullmatch(
-            r"\s*\[?\s*#?\d{1,24}(?:[\s,，、]+#?\d{1,24})*\s*\]?\s*", refs
-        ):
-            refs = [int(v) for v in re.findall(r"\d+", refs)]
-        row["evidence"] = (
-            [
-                _ordinal(n["n"] if isinstance(n, dict) and set(n) == {"n"} else n)
-                for n in refs
-            ]
-            if isinstance(refs, list)
-            else _ordinal(refs)
-        )
+    row["evidence"] = _normalize_refs(row.get("evidence"))
     if not row.get("kind") and "note" in row:
         row["kind"] = (
             "summary"
@@ -342,14 +348,23 @@ def _candidate(item: dict[str, Any] | str) -> dict:
     return row
 
 
-def _decode(raw: str) -> dict[str, Any]:
-    """Normalize a single provider decision, keeping identity outside this protocol."""
-    event_count = 0
+def decode_response(raw: str) -> Any:
+    """Decode one model response without guessing its schema or merging decisions.
+
+    Args:
+        raw: Model completion, optionally enclosed in a Markdown JSON fence.
+
+    Returns:
+        The decoded value for validation by the caller's task-specific schema.
+
+    Raises:
+        ValueError: The response is ambiguous, oversized or malformed.
+    """
     if not isinstance(raw, str) or len(raw) > 65536:
         raise ValueError("Invalid model envelope")
     raw = raw.strip().removeprefix("\ufeff").strip()
     raw = re.sub(r"^<think>.*?</think>\s*", "", raw, count=1, flags=re.I | re.S)
-    if "```" in raw:
+    if "```" in raw and not raw.startswith(("{", "[", '"')):
         fence = re.fullmatch(
             r"[^{}`\[\]]{0,160}```(?:json)?\s*(.*?)\s*```[^{}`\[\]]{0,160}",
             raw,
@@ -365,15 +380,23 @@ def _decode(raw: str) -> dict[str, Any]:
     try:
         data = json.loads(raw, object_pairs_hook=_unique)
     except json.JSONDecodeError:
-        # Tolerate a trailing comma without changing text inside a quoted string.
+        # A comma can only trail a value. In particular, [,] does not mean
+        # an empty selection, and punctuation in a quoted string is literal.
         raw = re.sub(
-            r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])',
-            lambda m: "" if m[0] == "," else m[0],
+            r'"(?:[^"\\]|\\.)*"|(?<=[0-9el}\]"])\s*,(?=\s*[}\]])',
+            lambda m: m[0].removesuffix(","),
             raw,
         )
         data = json.loads(raw, object_pairs_hook=_unique)
     if isinstance(data, str) and data.strip().startswith(("{", "[")):
         data = json.loads(data, object_pairs_hook=_unique)
+    return data
+
+
+def _decode(raw: str) -> dict[str, Any]:
+    """Normalize a single provider decision, keeping identity outside this protocol."""
+    event_count = 0
+    data = decode_response(raw)
     for _ in range(2):
         if (
             not isinstance(data, dict)
@@ -399,7 +422,11 @@ def _decode(raw: str) -> dict[str, Any]:
             facts = data.get("facts", [])
             if facts is None and isinstance(events, (list, dict, str)):
                 facts = []
-            if events is None and isinstance(facts, (list, dict, str)):
+            if (
+                events is None
+                and "facts" in data
+                and isinstance(facts, (list, dict, str))
+            ):
                 events = []
             if isinstance(events, (dict, str)) and events:
                 events = [events]
@@ -489,9 +516,28 @@ def _decode(raw: str) -> dict[str, Any]:
             normalized.append(None)
     if authority_rejected and not any(item is not None for item in normalized):
         raise ValueError("Forbidden authority fields")
-    if isinstance(data.get("skip"), list):
-        data["skip"] = [_ordinal(n) for n in data["skip"]]
+    if "skip" in data:
+        skipped = _normalize_refs(data["skip"])
+        data["skip"] = skipped if isinstance(skipped, list) else [skipped]
     return {**data, "facts": normalized, "event_count": event_count}
+
+
+def _normalize_refs(refs: Any) -> Any:
+    """Interpret positive and excluded references using the same notation."""
+    if refs in (None, "", "[]"):
+        return []
+    if isinstance(refs, dict) and set(refs) == {"n"}:
+        refs = refs["n"]
+    if isinstance(refs, str) and re.fullmatch(
+        r"\s*\[?\s*#?\d{1,24}(?:[\s,，、]+#?\d{1,24})*\s*\]?\s*", refs
+    ):
+        return [int(v) for v in re.findall(r"\d+", refs)]
+    if isinstance(refs, list):
+        return [
+            _ordinal(n["n"] if isinstance(n, dict) and set(n) == {"n"} else n)
+            for n in refs
+        ]
+    return _ordinal(refs)
 
 
 def _ordinal(value: Any) -> Any:
@@ -593,6 +639,25 @@ def _source_span(message: Message, item: dict) -> tuple[int, int]:
             end = len(source) - len(suffix) + len(after)
             text = source[start:end]
     return start, end
+
+
+def _slot_text(text: str) -> str:
+    """Ignore display differences when comparing a slot with its source."""
+    return "".join(unicodedata.normalize("NFKC", text).casefold().split())
+
+
+def _slot_direction(text: str, key: str) -> int:
+    """Check an explicit predicate immediately before one unambiguous value."""
+    compact = _slot_text(text)
+    if not key or compact.count(key) != 1:
+        return 0
+    lead = compact.partition(key)[0]
+    match = _SLOT_DIRECTION.search(lead)
+    if not match or lead[: match.start()].endswith(("不是", "并非", "没有", "不")):
+        return 0
+    if match["no"] or match["verb"] in ("讨厌", "反感", "厌恶"):
+        return -1
+    return int(bool(match["verb"]))
 
 
 def _proposal(message: Message, item: dict, text: str) -> Draft:
@@ -976,6 +1041,19 @@ def _parse(
             item = _interaction(item, [evidence[r] for r in refs])
             kind = item.get("kind")
         if (
+            (status := item.get("plan_status")) in ("completed", "cancelled")
+            and references(refs, len(evidence))
+            and plan_resolution(
+                "\n".join(evidence[r].text for r in refs if evidence[r].role == "user"),
+                status,
+            )
+            is False
+        ):
+            # A denial or question is not a terminal plan update. Retrying
+            # the same evidence does not improve it, so keep other decisions.
+            stats.rejected[rank] = "state"
+            continue
+        if (
             scene
             and kind in (_EXPERIENCES | {"plan", "fact"})
             and not ({"attribute", "value"} & item.keys())
@@ -1042,9 +1120,9 @@ def _parse(
             and len(set(refs)) == len(refs)
             and any(ref not in evidence for ref in refs)
         ):
-            if len(skip) == len(evidence):
-                raise ValueError("Window explicitly skipped")
-            if any(ref in skip for ref in refs):
+            # An unbound note depends on the entire submitted window. A
+            # partial exclusion cannot safely be reassigned to someone else.
+            if skip:
                 if len(facts) > 1:
                     stats.reject(rank, "source")
                     continue
@@ -1190,22 +1268,86 @@ def _parse(
             ):
                 stats.rejected[rank] = "identity"
                 continue
+            asserted = statement_text(span)
+            value = item.get("value")
+            lead = (
+                span.partition(value)[0] if isinstance(value, str) and value else span
+            )
+            clause_start = len(lead) - len(re.split(r"[，,。！？!?；;\n]", lead)[-1])
+            clause = span[clause_start:].lstrip()
+            pronoun = _OTHER_SUBJECT.match(clause)
+            context = re.split(r"[。！？!?；;\n]", before)[-1]
             if (
                 msg.text[b : b + 1] in ("?", "？")
                 or (dotted and item["value"] not in span)
-                or not statement_text(span)
+                or not asserted
+                or (pronoun and _PERSONAL_REPORT.match(clause, pronoun.end()))
+                or re.search(
+                    r"假如|假设|假装|倘若|万一|(?<!主)要是|如果(?!你问|您问)",
+                    context,
+                )
+                or (
+                    context.rstrip().endswith(("：", ":"))
+                    and not statement_text(context + span)
+                )
+                or (
+                    kind == "profile"
+                    and attr != "profile.address"
+                    and re.search(
+                        r"(?:游戏(?:里|中|内|角色|昵称|名)|角色扮演|扮演的角色|剧本里|小说里)"
+                        r"(?:(?!现实|真名)[^。！？!?；;\n]){0,40}$",
+                        before + lead,
+                    )
+                )
+                or any(
+                    other.role == "user"
+                    and other.label
+                    and other.label != msg.label
+                    and other.sender_id != msg.sender_id
+                    and clause.startswith(other.label)
+                    and _PERSONAL_REPORT.match(clause, len(other.label))
+                    for other in evidence.values()
+                )
                 or re.search(
                     r'(?:说|表示|告诉我|转述|假如|假设|假装|如果|例如|比如)[：:，,\s“「"]+$',
                     before,
                 )
-                or re.match(
-                    r"^(?:你们?|您|他|她|对方|这位|那位)(?:的|平时|通常|最|还|也|很|比较){0,4}"
-                    r"(?:喜欢|爱喝|爱吃|住在|职业|生日|家乡|名字|偏好|口味|爱好)",
-                    span,
-                )
             ):
                 stats.rejected[rank] = "identity"
                 continue
+            # Only a value grounded in this speaker's selected statement can
+            # replace an earlier profile or preference. A correct observation
+            # can survive a stray, unrelated field from the same model result.
+            if isinstance(value, str) and value.strip() and len(value) <= 128:
+                key = _slot_text(value)
+                note = item.get("note")
+                if isinstance(note, str) and (
+                    (isinstance(attr, str) and attr in _SLOT_KINDS)
+                    or (kind == "preference" and not attr)
+                ):
+                    # A missing sign is safe to restore only when the source
+                    # and the model's own wording independently agree.
+                    source_sign = _slot_direction(asserted, key)
+                    note_sign = _slot_direction(note, key)
+                    if source_sign == note_sign == -1 and item.get("polarity", 1) == 1:
+                        item["polarity"] = -1
+                    elif source_sign and (
+                        note_sign == -source_sign
+                        or item.get("polarity", 1) != source_sign
+                    ):
+                        stats.rejected[rank] = "state"
+                        continue
+                if key not in _slot_text(asserted):
+                    birthday = attr == "profile.birthday" and source_time(
+                        value, [replace(msg, text=asserted)]
+                    )
+                    if birthday:
+                        item["value"] = birthday
+                    elif not isinstance(note, str) or key in _slot_text(note):
+                        stats.rejected[rank] = "identity"
+                        continue
+                    else:
+                        item.update(kind="episode", attribute="", value="", polarity=1)
         try:
             draft = _proposal(msg, item, msg.text[a:b])
         except ValueError as exc:
@@ -1701,6 +1843,9 @@ async def extract(
     stats.attempts += 1
     try:
         response = await llm(prompt)
+    except ContextLimit as exc:
+        stats.model_status = "context_limit"
+        raise ReviewUnavailable("ReviewContext") from exc
     except OutputTruncated as exc:
         stats.model_status = "truncated"
         raise ReviewUnavailable("ReviewTruncated") from exc

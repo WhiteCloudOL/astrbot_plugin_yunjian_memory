@@ -20,13 +20,14 @@ from .records import (
     require_room,
     source,
 )
-from .write import Draft, Message, batch_size, collectible, trigger
+from .write import Draft, Message, batch_size, clean, collectible, trigger
 from .write.quality import explicit_body, speaker_label
 from .write.types import ExtractionStats
 
 REVIEW_ERRORS = (
     "ReviewUnavailable",
     "ReviewTimeout",
+    "ReviewContext",
     "ReviewProvider",
     "ReviewEmpty",
     "ReviewJSON",
@@ -504,25 +505,45 @@ def capture(
         ).fetchone()
         if not config["capture_replies"] or not parent:
             return False
-    if pending_count(conn) >= config["queue_limit"]:
-        if progress is not None:
-            progress.full = True
-        return False
-    require_room(conn, config)
-    message = source(
-        conn,
-        who,
-        message_id,
-        text,
-        at,
-        role=role,
-        reply_to=reply_to,
-        provider=provider,
-        zone=zone,
-        clock_known=clock_known,
-        link=link,
-    )
+    full = pending_count(conn) >= config["queue_limit"]
+    message = None
+    if not full:
+        require_room(conn, config)
+        message = source(
+            conn,
+            who,
+            message_id,
+            text,
+            at,
+            role=role,
+            reply_to=reply_to,
+            provider=provider,
+            zone=zone,
+            clock_known=clock_known,
+            link=link,
+        )
     if message is None:
+        # Passive capture may precede provider selection. Complete only this
+        # exact source, never redirect a resolved provider or an active lease.
+        if role == "user" and provider and not config["extract_provider"]:
+            updated = conn.execute(
+                "UPDATE evidence SET provider=? WHERE uid=? AND message_id=? AND at=? "
+                "AND text=? AND timezone=? AND provider='' AND processed=0 AND role='user' "
+                "AND (job_id IS NULL OR EXISTS (SELECT 1 FROM jobs j "
+                "WHERE j.id=evidence.job_id AND j.state='pending'))",
+                (
+                    provider[:256],
+                    digest(who.thread, link.key if link else message_id, "user"),
+                    message_id,
+                    at,
+                    clean(text),
+                    zone,
+                ),
+            )
+            if updated.rowcount:
+                return False
+        if full and progress is not None:
+            progress.full = True
         return False
     bucket = _bucket(who, config)
     conn.execute(
@@ -623,12 +644,22 @@ def claim(
                 return None
         # Job IDs do not preserve source order after a batch split or a mode
         # change. Lease only the thread's earliest live evidence, skipping
-        # terminal failures and never overtaking a pending retry.
+        # terminal failures and never overtaking a pending retry. A sealed
+        # group window can survive a switch to individual jobs (or vice
+        # versa), so serialize overlapping actors across the two buckets too.
+        # Order by the indexed window key to stop on the first live row.
+        # CROSS JOIN keeps the second check local to these actors, instead
+        # of scanning all pending jobs for every eligible thread.
         which += (
             " AND NOT EXISTS (SELECT 1 FROM jobs prior WHERE prior.thread=jobs.thread AND prior.state='running') "
-            "AND jobs.id=(SELECT e.job_id FROM pending_window e LEFT JOIN jobs j ON e.job_id=j.id "
-            "WHERE e.bucket=jobs.thread AND (e.job_id IS NULL OR j.state!='failed') "
-            "ORDER BY e.id LIMIT 1)"
+            "AND jobs.id=(SELECT e.job_id FROM window_inputs w JOIN evidence e ON e.id=w.evidence_id "
+            "LEFT JOIN jobs j ON e.job_id=j.id "
+            "WHERE w.bucket=jobs.thread AND e.processed=0 AND (e.job_id IS NULL OR j.state!='failed') "
+            "ORDER BY w.evidence_id LIMIT 1) "
+            "AND NOT EXISTS (SELECT 1 FROM evidence older CROSS JOIN jobs j ON j.id=older.job_id "
+            "WHERE older.thread IN (SELECT thread FROM evidence WHERE job_id=jobs.id AND processed=0) "
+            "AND older.processed=0 AND j.thread<>jobs.thread AND (j.state='running' "
+            "OR (j.state='pending' AND older.id<(SELECT min(id) FROM evidence WHERE job_id=jobs.id))))"
         )
     row = conn.execute(
         f"SELECT * FROM jobs WHERE state='pending' AND {which} AND ready_at<=? "
@@ -655,12 +686,20 @@ def claim(
             return None
         if config and job["kind"] == "extract" and len(rows) > 1:
             # Old sealed windows can exceed a new limit or span two providers.
-            # Keep the tail sealed and retain attempts even when it splits again.
+            # Keep the retry budget and provider correction on both halves.
             size = batch_size([_message(r) for r in rows], config)
             if size < len(rows):
                 tail = conn.execute(
-                    "INSERT INTO jobs(kind,thread,attempts,created_at,updated_at,ready_at) VALUES ('extract',?,?,?,?,?)",
-                    (job["thread"], job["attempts"] - 1, job["created_at"], now, now),
+                    "INSERT INTO jobs(kind,thread,attempts,created_at,updated_at,ready_at,error) "
+                    "VALUES ('extract',?,?,?,?,?,?)",
+                    (
+                        job["thread"],
+                        job["attempts"] - 1,
+                        job["created_at"],
+                        now,
+                        now,
+                        job["error"],
+                    ),
                 ).lastrowid
                 conn.executemany(
                     "UPDATE evidence SET job_id=? WHERE id=?",
@@ -722,11 +761,11 @@ def finish(
         if job["kind"] in ("instant", "extract")
         else 3
     )
-    state = (
-        ("failed" if job["attempts"] >= max_attempts else "pending")
-        if error
-        else "done"
-    )
+    state = "done"
+    if error:
+        # Replaying identical evidence cannot fix a context overflow.
+        exhausted = error == "ReviewContext" or job["attempts"] >= max_attempts
+        state = "failed" if exhausted else "pending"
     now = time.time()
     if error:
         error = (
@@ -895,8 +934,18 @@ def commit_batch(
             or (draft.kind == "summary" and not config["auto_summary"])
         ):
             continue
+        # A missing optional quotation with one valid reference produces a
+        # context-only note for that speaker. Unlocated references still use
+        # the entire submitted window. Neither form can authorize a slot.
         if draft.window_ids and (
-            origin != window_ids
+            (
+                origin != window_ids
+                and not (
+                    len(origin) == 1
+                    and origin[0] in window_ids
+                    and draft.kind == "episode"
+                )
+            )
             or draft.evidence_ids
             or draft.pinned
             or draft.kind not in {"episode", "summary"}

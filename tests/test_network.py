@@ -3,14 +3,19 @@
 import json
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from yun import queue
 from yun.access import Access, Identity
 from yun.admin import forms, library, people, stats, views
+from yun.backup import Backups
 from yun.config import DEFAULTS
+from yun.ledger import revoke
+from yun.maintenance import _page, _reconcile, maintain
 from yun.records import erase, remember, source
+from yun.schema import install_windows
 from yun.write import Draft, extract
 
 NOW = int(time.time()) - 600
@@ -59,6 +64,93 @@ def _note(c, who, index):
     return remember(
         c, who, Draft(msg.text, "episode", (msg.id,)), DEFAULTS, now=NOW + index
     )
+
+
+async def test_batch_rejects_a_stale_selection_before_changing_any_rows(db):
+    def exercise(c):
+        mids = [_note(c, FIRST, i) for i in (1, 2)]
+        page = library.listing(
+            c, ADMIN, forms.Filters(sort="created_at", order="asc"), DEFAULTS, fts=True
+        )
+        items = views.compact("memories", page, "")["items"]
+        assert [row["id"] for row in items] == mids
+        revisions = [row["revision"] for row in items]
+        edit = forms.Batch(ids=[mids[1]], revisions=revisions[1:], action="pin")
+        library.batch(c, ADMIN, edit, DEFAULTS)
+        for stale in (revisions, revisions[:1]):
+            with pytest.raises(ValueError, match="已变化"):
+                library.batch(
+                    c,
+                    ADMIN,
+                    forms.Batch(
+                        ids=mids, revisions=stale, action="delete", confirm=True
+                    ),
+                    DEFAULTS,
+                )
+        assert list(
+            map(tuple, c.execute("SELECT id,pinned FROM memories ORDER BY id"))
+        ) == [(mids[0], 0), (mids[1], 1)]
+
+    await db.write(exercise)
+
+
+async def test_concurrent_profile_edits_cannot_restore_a_previous_binding(db):
+    def exercise(c):
+        _note(c, FIRST, 1)
+        origin = forms.Origin(
+            **{k: getattr(FIRST, k) for k in forms.Origin.model_fields}
+        )
+        viewed = people.person(c, ADMIN, FIRST, DEFAULTS)["person"]
+        draft = forms.Profile(
+            identity=origin,
+            profile_version=viewed["profile_version"],
+            name="小雨",
+            binding="rain",
+            confirm=True,
+        )
+        current = people.profile(c, ADMIN, draft, DEFAULTS)["person"]
+        stale = draft.model_copy(update={"profile_version": current["profile_version"]})
+        people.profile(c, ADMIN, stale.model_copy(update={"binding": ""}), DEFAULTS)
+        with pytest.raises(ValueError, match="已变化"):
+            people.profile(
+                c, ADMIN, stale.model_copy(update={"name": "大雨"}), DEFAULTS
+            )
+        saved = people.person(c, ADMIN, FIRST, DEFAULTS)["person"]
+        assert saved["name"] == "小雨" and not saved["binding"]
+
+    await db.write(exercise)
+
+
+async def test_maintenance_ignores_stale_similarity_and_expired_sources(db):
+    """Neighbor scores must still describe two current records at commit time."""
+    left, right = await db.write(lambda c: (_note(c, FIRST, 1), _note(c, FIRST, 2)))
+
+    async def neighbors(mid):
+        if mid != left:
+            return []
+        await db.write(
+            lambda c: (
+                c.execute(
+                    "UPDATE memories SET text='另一项活动',revision=revision+1 WHERE id=?",
+                    (right,),
+                ).rowcount
+            )
+        )
+        return [(right, 0.9)]
+
+    engine = SimpleNamespace(neighbors=neighbors, prune=lambda: None)
+    await maintain(db, engine, Backups(db, DEFAULTS), DEFAULTS)
+
+    def verify(c):
+        assert not c.execute("SELECT 1 FROM connections").fetchone()
+        c.execute("UPDATE memories SET valid_to=? WHERE id=?", (time.time() - 1, left))
+        _reconcile(c, [(left, right, 0.9)])
+        assert not c.execute("SELECT 1 FROM connections").fetchone()
+        c.execute("UPDATE memories SET valid_to=NULL WHERE id=?", (left,))
+        _reconcile(c, [(left, right, 0.9)])
+        assert c.execute("SELECT 1 FROM connections").fetchone()
+
+    await db.write(verify)
 
 
 def _graph(c, **kwargs):
@@ -290,6 +382,138 @@ async def test_edit_preserves_source_membership_but_not_withdrawn_versions(db, l
     await db.write(edit)
 
 
+@pytest.mark.parametrize("linked", [True, False])
+@pytest.mark.parametrize("kind", ["summary", "episode"])
+async def test_edited_event_retains_real_origins_when_the_old_summary_is_pruned(
+    db,
+    linked,
+    kind,
+):
+    mid = await _event(db, linked=linked)
+
+    def check(c):
+        old = c.execute("SELECT * FROM memories WHERE id=?", (mid,)).fetchone()
+        key = c.execute(
+            "SELECT uid FROM memory_sources WHERE memory_id=? LIMIT 1", (mid,)
+        ).fetchone()[0]
+        edit = forms.Save(
+            identity=forms.Origin(**{k: old[k] for k in forms.Origin.model_fields}),
+            id=mid,
+            revision=old["revision"],
+            kind=kind,
+            text="完成了打印机维修",
+        )
+        new = library.save(c, ADMIN, edit, DEFAULTS)["memory"]["id"]
+        c.execute(
+            "UPDATE memories SET created_at=? WHERE id=?",
+            (NOW - (DEFAULTS["summary_days"] + 1) * 86400, mid),
+        )
+        _page(c, 0, time.time(), DEFAULTS)
+        assert not c.execute("SELECT 1 FROM memories WHERE id=?", (mid,)).fetchone()
+        graph = _graph(c)
+        assert {n["memory_id"] for n in graph["nodes"] if n["memory_id"]} == {new}
+        assert {
+            n["identity"]["user_id"] for n in graph["nodes"] if n["kind"] == "person"
+        } == ({"alice", "bob"} if linked else set())
+        assert revoke(c, [key]) == 1
+        assert not _graph(c)["nodes"]
+
+    await db.write(check)
+
+
+async def test_upgrade_recovers_only_intact_event_revision_chains(db):
+    original = await _event(db)
+
+    def check(c):
+        first = c.execute("SELECT * FROM memories WHERE id=?", (original,)).fetchone()
+        key = c.execute(
+            "SELECT uid FROM memory_sources WHERE memory_id=? LIMIT 1", (original,)
+        ).fetchone()[0]
+        mid = original
+        revisions = []
+        for text in ("打印机已恢复", "打印机已修好并恢复使用"):
+            mid = library.save(
+                c,
+                ADMIN,
+                forms.Save(
+                    identity=forms.Origin(
+                        **{k: first[k] for k in forms.Origin.model_fields}
+                    ),
+                    id=mid,
+                    revision=1,
+                    kind="summary",
+                    text=text,
+                ),
+                DEFAULTS,
+            )["memory"]["id"]
+            revisions.append(mid)
+        # Earlier releases retained the predecessor but dropped its dependencies.
+        c.executemany(
+            "UPDATE memories SET source='admin' WHERE id=?", [(i,) for i in revisions]
+        )
+        c.executemany(
+            "DELETE FROM memory_sources WHERE memory_id=? AND uid IN "
+            "(SELECT uid FROM memory_sources WHERE memory_id=?)",
+            [(i, original) for i in revisions],
+        )
+        _note(c, THIRD, 52)
+        install_windows(c)
+        install_windows(c)
+        assert (
+            c.execute(
+                "SELECT count(*) FROM memory_sources WHERE uid=?", (key,)
+            ).fetchone()[0]
+            == 3
+        )
+        assert revoke(c, [key]) == 3
+        assert [r[0] for r in c.execute("SELECT user_id FROM memories")] == [
+            THIRD.user_id
+        ]
+
+    await db.write(check)
+
+
+async def test_stale_activity_cannot_supply_graph_links_names_or_familiarity(db):
+    mid = await _event(db)
+
+    def verify(c):
+        c.execute(
+            "UPDATE memories SET reinforced_at=?,confidence=0.9 WHERE id=?",
+            (NOW - DEFAULTS["half_summary"] * 6 * 86400, mid),
+        )
+        ident = source(c, FIRST, "nick", "我叫阿澈", NOW, processed=True)
+        nick = remember(
+            c,
+            FIRST,
+            Draft(
+                "名字是阿澈",
+                "profile",
+                (ident.id,),
+                attribute="profile.name",
+                value="阿澈",
+            ),
+            DEFAULTS,
+            now=NOW,
+        )
+        c.execute(
+            "UPDATE memories SET reinforced_at=? WHERE id=?",
+            (NOW - DEFAULTS["half_profile"] * 6 * 86400, nick),
+        )
+        assert not _graph(c, focus=f"m:memory:{mid}")["nodes"]
+        assert people.people(c, ADMIN, forms.People(q="阿澈"))["total"] == 0
+        stale = people.person(c, ADMIN, FIRST, DEFAULTS)
+        assert not stale["relations"] and stale["person"]["name"] == FIRST.user_id
+        assert {r["state"] for r in stale["memories"]} == {"archived"}
+        c.execute("UPDATE memories SET pinned=1")
+        assert _graph(c, focus=f"m:memory:{mid}")["nodes"]
+        fresh = people.person(c, ADMIN, FIRST, DEFAULTS)
+        assert fresh["relations"] and fresh["person"]["name"] == "阿澈"
+        assert fresh["person"]["familiarity"] > stale["person"]["familiarity"]
+        assert people.people(c, ADMIN, forms.People(q="阿澈"))["total"] == 1
+
+    await db.write(verify)
+
+
 async def test_manual_event_at_unix_epoch_remains_searchable_by_date(db):
     def verify(c):
         item = forms.Save(
@@ -307,6 +531,116 @@ async def test_manual_event_at_unix_epoch_remains_searchable_by_date(db):
         assert [entry["id"] for entry in result["items"]] == [row["id"]]
 
     await db.write(verify)
+
+
+async def test_dashboard_filters_use_current_decay_before_maintenance_and_pagination(
+    db,
+):
+    cfg = {**DEFAULTS, "half_episode": 2.5, "max_stability": 2}
+
+    def verify(c):
+        identity = forms.Origin(
+            **{k: getattr(FIRST, k) for k in forms.Origin.model_fields}
+        )
+        expected = {}
+        for i, (age, pinned, state) in enumerate(
+            (
+                (4, False, "active"),
+                (5, False, "fading"),
+                (16, False, "dormant"),
+                (26, False, "archived"),
+                (26, True, "active"),
+                (1, True, "expired"),
+            )
+        ):
+            item = forms.Save(
+                identity=identity, kind="episode", text=f"展览第{i}场", pinned=pinned
+            )
+            mid = library.save(c, ADMIN, item, cfg)["memory"]["id"]
+            c.execute(
+                "UPDATE memories SET reinforced_at=?,stability=8,valid_to=? WHERE id=?",
+                (NOW - age * 86400, NOW if state == "expired" else None, mid),
+            )
+            expected.setdefault(state, []).insert(0, mid)
+
+        summary = stats.overview(c, ADMIN, cfg)
+        forecast = stats.lifecycle(c, ADMIN, cfg, 0)
+        for state, ids in expected.items():
+            for page, mid in enumerate(ids, 1):
+                result = library.listing(
+                    c,
+                    ADMIN,
+                    forms.Filters(state=state, page=page, size=1),
+                    cfg,
+                    fts=False,
+                )
+                assert result["total"] == len(ids)
+                assert [(r["id"], r["state"]) for r in result["items"]] == [
+                    (mid, state)
+                ]
+            if state != "expired":
+                assert summary[state] == forecast["forecast"][state] == len(ids)
+        assert [m["id"] for m in forecast["protected"]] == expected["active"][:1]
+
+    await db.write(verify)
+
+
+async def test_edit_and_merge_keep_explicit_archive_until_restore(db):
+    def verify(c):
+        identity = forms.Origin(
+            **{k: getattr(FIRST, k) for k in forms.Origin.model_fields}
+        )
+        item = forms.Save(identity=identity, text="第一次画水彩")
+        mid = library.save(c, ADMIN, item, DEFAULTS)["memory"]["id"]
+        library.batch(c, ADMIN, forms.Batch(action="archive", ids=[mid]), DEFAULTS)
+        old = library.detail(c, ADMIN, mid, DEFAULTS)["memory"]
+        edit = item.model_copy(
+            update={"id": mid, "revision": old["revision"], "text": "第一次画水彩画"}
+        )
+        new = library.save(c, ADMIN, edit, DEFAULTS)["memory"]
+        assert new["state"] == "archived"
+        extra = library.save(
+            c, ADMIN, forms.Save(identity=identity, text="学画素描"), DEFAULTS
+        )["memory"]
+        merge = forms.Batch(
+            action="merge",
+            ids=[extra["id"], new["id"]],
+            text="学过素描和水彩",
+            confirm=True,
+        )
+        library.batch(c, ADMIN, merge, DEFAULTS)
+        row = c.execute(
+            "SELECT id,state,manual_archive FROM memories WHERE text=?", (merge.text,)
+        ).fetchone()
+        assert tuple(row)[1:] == ("archived", 1)
+        library.batch(
+            c, ADMIN, forms.Batch(action="restore", ids=[row["id"]]), DEFAULTS
+        )
+        assert (
+            library.detail(c, ADMIN, row["id"], DEFAULTS)["memory"]["state"] == "active"
+        )
+
+    await db.write(verify)
+
+
+async def test_elapsed_validity_prevents_edits_before_the_next_cleanup(db):
+    identity = forms.Origin(**{k: getattr(FIRST, k) for k in forms.Origin.model_fields})
+    item = forms.Save(identity=identity, text="临时展览安排")
+
+    def expire(c):
+        row = library.save(c, ADMIN, item, DEFAULTS)["memory"]
+        c.execute("UPDATE memories SET valid_to=? WHERE id=?", (NOW, row["id"]))
+        return item.model_copy(update={"id": row["id"], "revision": row["revision"]})
+
+    old = await db.write(expire)
+    with pytest.raises(ValueError, match="历史版本"):
+        await db.write(lambda c: library.save(c, ADMIN, old, DEFAULTS))
+    with pytest.raises(ValueError, match="历史版本"):
+        await db.write(
+            lambda c: library.batch(
+                c, ADMIN, forms.Batch(action="pin", ids=[old.id]), DEFAULTS
+            )
+        )
 
 
 async def test_edit_after_merge_keeps_all_entities_unless_explicitly_replaced(db):

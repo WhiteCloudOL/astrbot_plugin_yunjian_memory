@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 NAME = "astrbot_plugin_yunjian_memory"
@@ -302,7 +303,16 @@ async def check(
             conversation=conversation,
             system_prompt="Keep this prefix.",
         )
-        await instance.before_chat(ev, req)
+
+        async def replaced_provider(_):
+            pending = asyncio.get_running_loop().create_future()
+            pending.cancel()
+            return await pending
+
+        # A model switch can cancel just the registry lookup. Plain local
+        # recall must remain available and the host chat must survive.
+        with patch.object(context, "get_current_chat_provider_id", replaced_provider):
+            await instance.before_chat(ev, req)
         assert req.system_prompt == "Keep this prefix." and req.contexts == []
         assert len(req.extra_user_content_parts) == 1
         part = req.extra_user_content_parts[0]
@@ -435,9 +445,10 @@ async def check(
             and e["level"] == "DEBUG"
             and e["body"].startswith("YunJian model ")
         ]
-        assert sum("model started" in line for line in calls) == 7
+        assert sum("model started" in line for line in calls) == 8
         assert sum("outcome=ok" in line for line in calls) == 6
         assert sum("outcome=truncated" in line for line in calls) == 1
+        assert sum("outcome=context_limit" in line for line in calls) == 1
         assert "task=extract reason=quota" in calls[-1]
         LogManager.set_plugin_log_level(NAME, None)
         print(

@@ -36,6 +36,10 @@ def normalize_batch(values: list[list[float]], expected: int) -> list[bytes]:
 
     if not isinstance(values, (list, tuple)) or len(values) != expected or not values:
         raise ValueError("Invalid embedding batch length")
+    if not isinstance(values[0], (list, tuple, np.ndarray)) or (
+        isinstance(values[0], np.ndarray) and values[0].ndim != 1
+    ):
+        raise ValueError("Invalid embedding vector")
     dimension = len(values[0])
     if not 1 <= dimension <= 32768:
         raise ValueError("Invalid embedding dimension")
@@ -62,6 +66,21 @@ def normalize_batch(values: list[list[float]], expected: int) -> list[bytes]:
     matrix /= scale
     matrix /= np.linalg.norm(matrix, axis=1, keepdims=True)
     return [row.tobytes() for row in matrix.astype("<f4")]
+
+
+def unit_rows(matrix: np.ndarray) -> np.ndarray:
+    """Validate stored normalized vectors before treating a dot product as cosine.
+
+    Args:
+        matrix: Rows decoded from little-endian float32 vectors.
+
+    Returns:
+        A boolean mask excluding non-finite, zero and incorrectly scaled rows.
+    """
+    import numpy as np
+
+    with np.errstate(over="ignore", invalid="ignore"):
+        return np.abs(np.einsum("ij,ij->i", matrix, matrix) - 1) <= 0.0001
 
 
 @lru_cache(maxsize=2)
@@ -132,6 +151,15 @@ def neighbors(
     import numpy as np
 
     clause, args = where
+    if (
+        not isinstance(query, bytes)
+        or not 4 <= len(query) <= 32768 * 4
+        or len(query) % 4
+    ):
+        return []
+    vector = np.frombuffer(query, dtype="<f4")
+    if not unit_rows(vector[None, :])[0]:
+        return []
     # Preserve the small-scope guarantee even for unusually wide vectors.
     # For typical dimensions, avoid an early switch to approximate search
     # when an exact pass is still inexpensive. Each chunk is bounded below.
@@ -158,7 +186,6 @@ def neighbors(
             if len(counts) > 3 * _MAX_CANDIDATES:
                 break
         ids = [doc for doc, _ in counts.most_common(_MAX_CANDIDATES)]
-    vector = np.frombuffer(query, dtype="<f4")
     step = max(1, min(256, 4_194_304 // len(query)))
     scores: list[tuple[int, float]] = []
     for pos in range(0, len(ids), step):
@@ -166,7 +193,7 @@ def neighbors(
         marks = ",".join("?" for _ in chunk)
         rows = conn.execute(
             "SELECT memory_id,vector FROM recall_vectors WHERE generation=? "
-            f"AND memory_id IN ({marks}) AND length(vector)=?",
+            f"AND memory_id IN ({marks}) AND typeof(vector)='blob' AND length(vector)=?",
             (generation, *chunk, len(query)),
         ).fetchall()
         if not rows:
@@ -177,7 +204,7 @@ def neighbors(
         cosine = np.einsum("ij,j->i", matrix, vector)
         scores.extend(
             (row[0], min(1.0, max(-1.0, float(sim))))
-            for row, sim in zip(rows, cosine, strict=True)
-            if np.isfinite(sim) and -1.0001 <= sim <= 1.0001
+            for row, sim, valid in zip(rows, cosine, unit_rows(matrix), strict=True)
+            if valid and -1.0001 <= sim <= 1.0001
         )
     return heapq.nlargest(32, scores, key=lambda item: (item[1], item[0]))

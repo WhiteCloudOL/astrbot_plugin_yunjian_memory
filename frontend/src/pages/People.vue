@@ -40,7 +40,7 @@ import {
   personaName,
   showMemory,
 } from '../workspace'
-import type { Identity, MemoryKind, Person } from '../types'
+import { emptyIdentity, type Identity, type MemoryKind, type Person } from '../types'
 import DialogFrame from '../components/DialogFrame.vue'
 import MemoryLinks from '../components/MemoryLinks.vue'
 import PageNav from '../components/PageNav.vue'
@@ -90,7 +90,7 @@ onUnmounted(() => {
 const identity = shallowRef<Identity | null>(null)
 const profile = useLoad((signal) => post('person', { identity: identity.value! }, signal), false)
 const edit = ref(false)
-const form = ref({ name: '', aliases: '', binding: '' })
+const form = ref({ name: '', aliases: '', binding: '', profile_version: undefined as string | undefined })
 const original = ref('')
 const dirty = computed(() => edit.value && original.value !== JSON.stringify(form.value))
 guardDraft(dirty)
@@ -116,11 +116,16 @@ const memories = computed(() => {
     .filter((m) => !match || match.includes(m.kind))
     .sort((a, b) => b.event_at - a.event_at)
 })
-function search(n = 1) {
-  if (n === 1) filters.value = { q: q.value, persona_id: persona.value }
+function search() {
+  filters.value = { q: q.value, persona_id: persona.value }
+  void loadPage(1)
+}
+async function loadPage(n: number): Promise<void> {
   first = (n - 1) * size.value
   page.value = n
-  void list.run(true)
+  if (!(await list.run(true)) || !list.value || list.value.items.length || page.value === 1) return
+  const last = Math.max(1, Math.ceil(list.value.total / size.value))
+  if (last < page.value) await loadPage(last)
 }
 function open(p: Person) {
   identity.value = identityOf(p)
@@ -129,7 +134,12 @@ function open(p: Person) {
   void profile.run()
 }
 function begin(p: Person) {
-  form.value = { name: p.name, aliases: p.aliases.join('\n'), binding: p.binding }
+  form.value = {
+    name: p.name,
+    aliases: p.aliases.join('\n'),
+    binding: p.binding,
+    profile_version: p.profile_version,
+  }
   original.value = JSON.stringify(form.value)
   edit.value = true
 }
@@ -140,9 +150,11 @@ async function close(cancel = false) {
   edit.value = false
   if (!cancel) identity.value = null
 }
+let savedProfile = false
 async function save() {
-  const p = profile.value?.person
-  if (!p || !identity.value) return
+  const previous = profile.value
+  if (!previous || !identity.value || profile.busy) return
+  const p = previous.person
   const binding = form.value.binding.trim()
   const aliases = [
     ...new Set(
@@ -162,13 +174,17 @@ async function save() {
     : '将更新人物称呼和别名，不会更改平台身份'
   if (!(await confirmAction('保存人物档案？', text, '保存档案', changedBinding))) return
   await mutate(async () => {
-    await post('profile', {
+    const { person } = await post('profile', {
       identity: identity.value!,
+      profile_version: form.value.profile_version,
       name: form.value.name.trim(),
       binding,
       aliases,
       confirm: true,
     })
+    // The editor can reopen before the directory finishes refreshing.
+    profile.value = { ...previous, person }
+    savedProfile = true
     edit.value = false
     notify('人物档案已更新')
   })
@@ -187,10 +203,10 @@ function openAll() {
     },
   })
 }
-watch([changed, refreshing], async () => {
-  await list.run(true)
-  if (page.value > 1 && !list.value?.items.length) search(1)
-  if (identity.value) await profile.run(true)
+watch([changed, refreshing], () => {
+  void loadPage(page.value)
+  if (identity.value && !savedProfile && !edit.value) void profile.run(true)
+  savedProfile = false
 })
 </script>
 <template>
@@ -259,7 +275,15 @@ watch([changed, refreshing], async () => {
         <UiButton v-if="filters.q || filters.persona_id" class="btn" @click="clear(true)"
           >清除筛选</UiButton
         >
-        <UiButton class="btn primary" @click="createMemory()"><Plus />新建记忆</UiButton>
+        <UiButton
+          class="btn primary"
+          @click="
+            createMemory(
+              filters.persona_id ? { ...emptyIdentity, persona_id: filters.persona_id } : undefined,
+            )
+          "
+          ><Plus />新建记忆</UiButton
+        >
       </State>
       <template v-else>
         <UiButton
@@ -300,7 +324,7 @@ watch([changed, refreshing], async () => {
       :size="size"
       :total="list.value.total"
       :busy="list.busy"
-      @change="search"
+      @change="loadPage"
     />
     <DialogFrame
       v-if="identity"
@@ -314,7 +338,11 @@ watch([changed, refreshing], async () => {
         <section class="identity-card">
           <div class="row">
             <PersonPortrait :person="profile.value.person" detail />
-            <UiButton v-if="!edit" class="btn small" @click="begin(profile.value.person)"
+            <UiButton
+              v-if="!edit"
+              class="btn small"
+              :disabled="profile.busy"
+              @click="begin(profile.value.person)"
               ><Pencil />编辑档案</UiButton
             >
           </div>
@@ -367,20 +395,22 @@ watch([changed, refreshing], async () => {
           </details>
         </section>
         <form v-if="edit" id="person-form" class="stack" @submit.prevent="save">
-          <label class="field"
-            >姓名或称呼<UiInput type="text" v-model="form.name" maxlength="80" autocomplete="off"
-          /></label>
-          <label class="field"
-            >别名（每行一个，最多 20 个）<UiTextarea v-model="form.aliases" rows="3" maxlength="1500" />
-          </label>
-          <label class="field"
-            >跨平台绑定标识<UiInput
-              type="text"
-              v-model.trim="form.binding"
-              maxlength="80"
-              autocomplete="off"
-              placeholder="留空表示不绑定"
-          /></label>
+          <fieldset class="stack" :disabled="mutation">
+            <label class="field"
+              >姓名或称呼<UiInput type="text" v-model="form.name" maxlength="80" autocomplete="off"
+            /></label>
+            <label class="field"
+              >别名（每行一个，最多 20 个）<UiTextarea v-model="form.aliases" rows="3" maxlength="1500" />
+            </label>
+            <label class="field"
+              >跨平台绑定标识<UiInput
+                type="text"
+                v-model.trim="form.binding"
+                maxlength="80"
+                autocomplete="off"
+                placeholder="留空表示不绑定"
+            /></label>
+          </fieldset>
           <p class="notice warning">
             仅为同一个人的私人账号设置相同标识。绑定会影响同一人格下的记忆访问，不能凭昵称判断
           </p>
@@ -393,7 +423,12 @@ watch([changed, refreshing], async () => {
                 v-if="profile.value.graph_focus"
                 type="button"
                 class="link"
-                @click="go('graph', { graphFocus: profile.value.graph_focus })"
+                @click="
+                  go('graph', {
+                    graphFocus: profile.value.graph_focus,
+                    filters: { persona_id: identity.persona_id },
+                  })
+                "
               >
                 查看关系图谱<ChevronRight />
               </UiButton>

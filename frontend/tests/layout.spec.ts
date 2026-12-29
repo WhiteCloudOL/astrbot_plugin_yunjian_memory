@@ -93,6 +93,12 @@ test('profile pagination fills the grid and keeps the current person across resi
   await page.setViewportSize({ width: 1792, height: 960 })
   await expect(names.first()).toHaveText('档案 81')
   expect(host.requests('people').map((r) => r.size)).toEqual([20, 20, 20, 20, 20, 18, 20])
+  await frame.getByLabel('查找人物').fill('尚未提交')
+  const jump = frame.getByLabel('跳转页码')
+  await jump.fill('1')
+  await jump.press('Enter')
+  await expect(names.first()).toHaveText('档案 1')
+  expect(host.requests('people').at(-1)).toMatchObject({ page: 1, q: '' })
 })
 
 for (const [width, height] of sizes) {

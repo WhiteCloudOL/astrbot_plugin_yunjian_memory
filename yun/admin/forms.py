@@ -127,6 +127,7 @@ class Import(Form):
 
 class Batch(Form):
     ids: list[RecordID] = Field(min_length=1, max_length=100)
+    revisions: list[RecordID] | None = Field(default=None, min_length=1, max_length=100)
     action: Literal[
         "pin", "unpin", "archive", "restore", "delete", "merge", "scope", "importance"
     ]
@@ -224,6 +225,7 @@ class PersonView(Person, View):
 
 
 class Profile(Person):
+    profile_version: Annotated[str, Field(pattern="^[0-9a-f]{64}$")] | None = None
     name: Annotated[str, Field(max_length=80)] = ""
     aliases: list[Annotated[str, Field(max_length=80)]] = Field(
         default_factory=list, max_length=20

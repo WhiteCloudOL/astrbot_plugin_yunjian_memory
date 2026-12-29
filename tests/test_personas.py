@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from yun import queue
+from yun import queue, role_life
 from yun.access import Identity
 from yun.config import DEFAULTS, nested
 from yun.personas import Directory, catalog, options
@@ -213,6 +213,61 @@ async def test_manual_move_rechecks_both_sides_and_preserves_grants_across_resto
             assert not (
                 await mem.recall(await mem.access(wrong), "桂花乌龙", explicit=True)
             )["text"]
+    finally:
+        await mem.close()
+
+
+async def test_role_only_partition_requires_consent_and_can_only_rejoin_its_host(
+    tmp_path,
+):
+    """Moving a chat history must not silently orphan or reassign role facts."""
+    mem = _instance(tmp_path, "旧名", "新名", "无关")
+    await mem.open()
+    try:
+        await mem.note(await mem.access(ORIGIN), "我喜欢桂花乌龙", key="one")
+        role = role_life.Role(
+            persona_name="新名",
+            persona_key=role_life.host_key(mem.context, "新名"),
+            source_world="workshop",
+            scope="persona",
+        )
+        owner = role_life.verify_role(mem, role)
+        fact = role_life.Fact(
+            source_id="b" * 64,
+            revision=1,
+            kind="work",
+            visibility="public",
+            occurred_at=int(time.time()) - 60,
+            timezone="Asia/Shanghai",
+            title="画速写",
+            summary="我给茶杯画了一幅速写。",
+        )
+        await mem.db.write(
+            lambda c: role_life.write(c, mem, "astrbot_plugin_yunqi", role, fact, owner)
+        )
+
+        async def preview(source, target, keep=True):
+            rows = await mem.db.read(lambda c: options(c, mem.directory))
+            items = {r["slot"]: r for r in rows}
+            return dict(
+                source=source,
+                target=target,
+                source_version=items[source]["version"],
+                target_version=items[target]["version"],
+                confirm=True,
+                keep_separate=keep,
+            )
+
+        with pytest.raises(ValueError, match="单独保留"):
+            await mem.rebind_persona(await preview("旧名", "新名", False))
+        await mem.rebind_persona(await preview("旧名", "新名"))
+        rows = await mem.db.read(lambda c: options(c, mem.directory))
+        original = next(r for r in rows if r["slot"] == "新名")
+        assert original["role_targets"] == ["旧名"] and not original["active"]
+        with pytest.raises(ValueError, match="角色生活事实"):
+            await mem.rebind_persona(await preview("新名", "无关"))
+        await mem.rebind_persona(await preview("新名", "旧名"))
+        assert role_life.verify_role(mem, role) == owner
     finally:
         await mem.close()
 
