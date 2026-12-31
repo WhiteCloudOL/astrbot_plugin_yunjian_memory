@@ -27,35 +27,49 @@ from ..records import (
     stage_erasure,
 )
 from ..write import KINDS, Draft, clean, lifecycle, local_extract
+from ..write.lifecycle import deadline_sql, retained_sql
 from ..write.quality import speaker_label
 from . import forms as f
 
 
-def state_sql(config: Config, at: float, *, forecast: bool = False) -> tuple[str, list]:
+def state_sql(config: Config, at: float) -> tuple[str, list]:
     """Project the same lifecycle state as the memory drawer before pagination.
 
     Args:
         config: Validated lifetime settings.
         at: Observation or forecast time in seconds.
-        forecast: Reevaluate automatic archives as the next maintenance run would.
 
     Returns:
         A SQL expression for the memories alias m and its bound parameters.
     """
-    archive = "m.manual_archive=1" if forecast else "m.state='archived'"
+    deadline, args = deadline_sql(config)
     bases = " ".join(f"WHEN '{kind}' THEN ?" for kind in KINDS)
-    # The number of complete half-lives selects
-    # the state at 1, 3 and 5 without relying on SQLite math extensions.
+    # Integer half-lives avoid depending on optional SQLite math extensions.
     return (
-        "CASE WHEN m.state IN ('expired','superseded','deleted') THEN m.state "
+        f"CASE WHEN ({deadline})<=? THEN 'deleted' "
+        "WHEN m.state IN ('expired','superseded','deleted') THEN m.state "
         "WHEN m.valid_to<=? THEN 'expired' "
-        f"WHEN {archive} THEN 'archived' WHEN m.pinned=1 THEN 'active' "
+        "WHEN m.pinned=1 THEN 'active' "
         "ELSE CASE CAST(max(0.0,?-m.reinforced_at)/86400.0/"
         f"(max(1,min(m.stability,?))*(CASE m.kind {bases} END)) AS INTEGER) "
         "WHEN 0 THEN 'active' WHEN 1 THEN 'fading' WHEN 2 THEN 'fading' "
-        "WHEN 3 THEN 'dormant' WHEN 4 THEN 'dormant' ELSE 'archived' END END",
-        [at, at, config["max_stability"], *(config["half_" + kind] for kind in KINDS)],
+        "ELSE 'dormant' END END",
+        [
+            *args,
+            at,
+            at,
+            at,
+            config["max_stability"],
+            *(config["half_" + kind] for kind in KINDS),
+        ],
     )
+
+
+def visible_sql(access: Access, config: Config, now: float) -> tuple[str, list]:
+    """Intersect the dashboard grant with the live retention horizon."""
+    clause, args = access.sql()
+    retained, params = retained_sql(config, now)
+    return f"{clause} AND {retained}", [*args, *params]
 
 
 def filters(
@@ -91,12 +105,19 @@ def filters(
     if request.ids is not None:
         conditions.append(f"m.id IN ({','.join('?' for _ in request.ids) or 'NULL'})")
         args.extend(request.ids)
-    if request.state == "superseded":
-        conditions.append("m.state='superseded'")
+    at = time.time() if now is None else now
+    if request.state == "deleting":
+        deadline, params = deadline_sql(config)
+        conditions.append(f"({deadline})>? AND ({deadline})<=?")
+        args.extend([*params, at, *params, at + 30 * 86400])
     elif request.state:
-        state, params = state_sql(config, time.time() if now is None else now)
+        state, params = state_sql(config, at)
         conditions.append(f"({state})=?")
         args.extend([*params, request.state])
+    else:
+        retained, params = retained_sql(config, at)
+        conditions.append(retained)
+        args.extend(params)
     return " AND ".join(conditions), args
 
 
@@ -143,7 +164,10 @@ def listing(
 def detail(conn: sqlite3.Connection, access: Access, mid: int, config: Config) -> Row:
     """Collect linked memories and authorized version history for one drawer."""
     record = checked(conn, access, mid)
-    clause, args = access.sql()
+    now = time.time()
+    if lifecycle(record, now, config) == "deleted":
+        raise ValueError("记录已到清理期限")
+    clause, args = visible_sql(access, config, now)
     versions = [
         present(r, config)
         for r in conn.execute(
@@ -350,7 +374,7 @@ def load_items(
         raise ValueError("导入前需要确认")
     for portable in data.items:
         if portable.state not in {"active", "fading", "dormant"}:
-            raise ValueError("导入只接受当前有效且未归档的记录")
+            raise ValueError("导入只接受当前有效的记录")
         payload = portable.model_dump()
         identity = f.Origin(**{k: payload.pop(k) for k in IDENTITY})
         payload.pop("state")
@@ -419,10 +443,6 @@ def _merge(
         conn.execute("UPDATE memories SET source='admin_window' WHERE id=?", (new,))
     elif sources & {"summary", "admin_summary"}:
         conn.execute("UPDATE memories SET source='admin_summary' WHERE id=?", (new,))
-    if not first["manual_archive"] and any(r["manual_archive"] for r in rows):
-        conn.execute(
-            "UPDATE memories SET state='archived',manual_archive=1 WHERE id=?", (new,)
-        )
     now = time.time()
     for record in rows:
         conn.execute(
@@ -485,18 +505,6 @@ def batch(
                     fields, params = "importance=?", [data.importance]
                 case "pin" | "unpin":
                     fields, params = "pinned=?", [int(data.action == "pin")]
-                case "archive":
-                    fields, params = "state='archived',manual_archive=1", []
-                case "restore":
-                    if (
-                        row["state"] != "archived"
-                        and present(row, config, now)["state"] != "archived"
-                    ):
-                        raise ValueError("仅能恢复归档的记忆")
-                    fields, params = (
-                        "state='active',manual_archive=0,reinforced_at=?",
-                        [now],
-                    )
                 case _:
                     raise ValueError("缺少操作参数")
             conn.execute(

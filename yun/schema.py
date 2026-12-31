@@ -29,7 +29,7 @@ CREATE TABLE memories(
     source TEXT NOT NULL, supersedes INTEGER REFERENCES memories(id) ON DELETE SET NULL,
     revision INTEGER NOT NULL DEFAULT 1, dedup_key TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '', recalled_at REAL,
-    manual_archive INTEGER NOT NULL DEFAULT 0, subject_name TEXT NOT NULL DEFAULT ''
+    subject_name TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX memory_access ON memories(audience, state, event_at DESC);
 CREATE INDEX memory_slot ON memories(audience, owner_id, subject, attribute, valid_from DESC);

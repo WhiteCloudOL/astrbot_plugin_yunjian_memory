@@ -834,12 +834,36 @@
         "description": "摘要保留天数",
         "type": "int",
         "default": 180,
-        "hint": "普通情景摘要的最长保留时间，固定记录持续保留",
+        "hint": "从入库起计算，固定记忆和待完成的约定持续保留",
         "slider": {
           "min": 7,
           "max": 3650,
           "step": 1
         },
+        "_advanced": true
+      },
+      "transient_days": {
+        "description": "临时记忆与状态保留天数",
+        "type": "int",
+        "default": 30,
+        "hint": "从入库或最近一次有效强化起计算，固定记忆和待完成的约定持续保留",
+        "slider": { "min": 7, "max": 3650, "step": 1 },
+        "_advanced": true
+      },
+      "experience_days": {
+        "description": "经历、情绪与已结束约定保留天数",
+        "type": "int",
+        "default": 365,
+        "hint": "从入库或最近一次有效强化起计算，固定记忆和待完成的约定持续保留",
+        "slider": { "min": 7, "max": 3650, "step": 1 },
+        "_advanced": true
+      },
+      "knowledge_days": {
+        "description": "事实、偏好、关系与重要记忆保留天数",
+        "type": "int",
+        "default": 3650,
+        "hint": "从入库或最近一次有效强化起计算，固定记忆、核心记忆和人物资料持续保留",
+        "slider": { "min": 7, "max": 3650, "step": 1 },
         "_advanced": true
       },
       "usage_days": {

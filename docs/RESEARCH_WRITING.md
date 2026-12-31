@@ -22,7 +22,7 @@
 - [原子维护](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/managers/atom_lifecycle_manager.py#L65-L82) 分步处理超期、遗忘与清理。
 - [每日衰减](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/schedulers/decay_scheduler.py#L140-L244) 另外处理漏跑日期和备份。这里讨论的是原子记录，不应将该清理策略推论到所有父记忆。
 
-**云笺的处理**。每条事实单独保留版本和来源标识。按实际经过时间计算活跃度，停机后无需逐日回放。过期和淡化分别处理，长期未提及仅引起归档。群聊事件可以合并，个人偏好仍归实际发言者。
+**云笺的处理**。每条事实单独保留版本和来源标识。按实际经过时间计算活跃度，停机后无需逐日回放。过期和淡化分别处理，未强化的记忆逐渐淡化，按独立保留期清理。群聊事件可以合并，个人偏好仍归实际发言者。
 
 2026-12-18 复核 [窗口推进与空闲处理](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/blob/886465581db26e709052b68d81b0e7eb0aa079b4/core/event_handler_modules/memory_reflection.py#L397-L529)。云笺采用按来源分窗的思路，在被动和模型两个入口共用 SQLite 队列。模型每窗一次选择来源并归纳简述，旧任务通过票据校验。即时 LLM 也使用同一队列，避免另开无界请求。
 

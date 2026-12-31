@@ -22,7 +22,7 @@ def test_lifecycle_boundaries_are_measured_from_last_evidence_without_mutation()
         (0, 1, "active"),
         (10, 0.5, "fading"),
         (30, 0.125, "dormant"),
-        (50, 0.03125, "archived"),
+        (50, 0.03125, "dormant"),
     ):
         instant = anchor + days * DAY
         assert activity(row, instant, policy) == pytest.approx(strength)
@@ -36,15 +36,33 @@ def test_a_pin_prevents_decay_but_cannot_resurrect_an_invalid_or_archived_fact()
     assert math.isinf(half_life(pinned, {}))
     assert activity(pinned, future, {}) == 1
     assert lifecycle(pinned, future, {}) == "active"
-    assert lifecycle({**pinned, "state": "archived"}, future, {}) == "archived"
+    assert lifecycle({**pinned, "state": "archived"}, future, {}) == "deleted"
     assert lifecycle({**pinned, "valid_to": future}, future, {}) == "expired"
     old = {**pinned, "state": "superseded", "valid_to": AT + DAY}
     assert lifecycle(old, future, {}) == "superseded"
     assert not reinforce(old, future, "confirm", {})
-    archived = {**BASE, "state": "archived", "manual_archive": 0}
-    assert reinforce(archived, future, "mention", {})["state"] == "active"
-    manual = {**archived, "manual_archive": 1}
-    assert "state" not in reinforce(manual, future, "mention", {})
+    for manual in (0, 1):
+        archived = {**BASE, "state": "archived", "manual_archive": manual}
+        assert not reinforce(archived, future, "mention", {})
+
+
+def test_retention_is_independent_of_decay_and_uses_the_correct_clock():
+    policy = {"experience_days": 90, "summary_days": 90, "half_episode": 365}
+    row = {**BASE, "reinforced_at": AT + 10 * DAY}
+    assert lifecycle(row, AT + 99 * DAY, policy) == "active"
+    assert lifecycle(row, AT + 100 * DAY, policy) == "deleted"
+    assert not reinforce(row, AT + 100 * DAY, "confirm", policy)
+    assert lifecycle({**row, "kind": "summary"}, AT + 90 * DAY, policy) == "deleted"
+    for fields in (
+        {"kind": "core"},
+        {"kind": "profile"},
+        {"kind": "plan"},
+        {"plan_status": "pending"},
+        {"pinned": True},
+    ):
+        assert lifecycle({**row, **fields}, AT + 10000 * DAY, policy) != "deleted"
+    closed = {**row, "kind": "plan", "plan_status": "completed"}
+    assert lifecycle(closed, AT + 100 * DAY, policy) == "deleted"
 
 
 def test_passive_views_are_never_evidence_and_active_reinforcement_is_bounded():

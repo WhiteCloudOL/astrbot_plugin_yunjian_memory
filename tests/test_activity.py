@@ -3,6 +3,7 @@
 import asyncio
 import sqlite3
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -75,6 +76,34 @@ async def test_capture_is_not_a_write_and_one_batch_has_one_summary(observed):
     )
     assert len(result["selected"]) == 1
     assert info == ["YunJian recall source=command hits=1"]
+
+
+async def test_delayed_edit_cannot_renew_a_due_record_before_maintenance(observed):
+    memory, info, _, _ = observed
+    access = await memory.access(ORIGIN)
+    now = time.time()
+    created = now - (DEFAULTS["summary_days"] + 1) * 86400
+    mid = await memory.note(access, "我喜欢喝乌龙茶", key="original")
+    await memory.db.write(
+        lambda c: (
+            c.execute(
+                "UPDATE memories SET kind='summary',pinned=0,created_at=?,reinforced_at=?,valid_from=? WHERE id=?",
+                (created, created, created, mid),
+            ).rowcount
+        )
+    )
+    info.clear()
+    with pytest.raises(ValueError, match="历史版本"):
+        await memory.note(
+            access, "我喜欢喝绿茶", key="delayed", previous_id=mid, at=now - 2 * 86400
+        )
+    assert not info
+    assert (
+        await memory.db.read(
+            lambda c: c.execute("SELECT count(*) FROM memories").fetchone()[0]
+        )
+        == 1
+    )
 
 
 async def test_rolled_back_record_cannot_emit_success(observed):

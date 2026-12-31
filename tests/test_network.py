@@ -12,8 +12,9 @@ from yun.access import Access, Identity
 from yun.admin import forms, library, people, stats, views
 from yun.backup import Backups
 from yun.config import DEFAULTS
+from yun.db import initialize
 from yun.ledger import revoke
-from yun.maintenance import _page, _reconcile, maintain
+from yun.maintenance import _reconcile, maintain, retention_page
 from yun.records import erase, remember, source
 from yun.schema import install_windows
 from yun.write import Draft, extract
@@ -144,10 +145,16 @@ async def test_maintenance_ignores_stale_similarity_and_expired_sources(db):
     def verify(c):
         assert not c.execute("SELECT 1 FROM connections").fetchone()
         c.execute("UPDATE memories SET valid_to=? WHERE id=?", (time.time() - 1, left))
-        _reconcile(c, [(left, right, 0.9)])
+        _reconcile(c, [(left, right, 0.9)], DEFAULTS)
         assert not c.execute("SELECT 1 FROM connections").fetchone()
-        c.execute("UPDATE memories SET valid_to=NULL WHERE id=?", (left,))
-        _reconcile(c, [(left, right, 0.9)])
+        old = time.time() - 7 * 86400
+        c.execute(
+            "UPDATE memories SET valid_to=NULL,created_at=?,reinforced_at=? WHERE id=?",
+            (old, old, left),
+        )
+        _reconcile(c, [(left, right, 0.9)], {**DEFAULTS, "experience_days": 5})
+        assert not c.execute("SELECT 1 FROM connections").fetchone()
+        _reconcile(c, [(left, right, 0.9)], DEFAULTS)
         assert c.execute("SELECT 1 FROM connections").fetchone()
 
     await db.write(verify)
@@ -408,7 +415,7 @@ async def test_edited_event_retains_real_origins_when_the_old_summary_is_pruned(
             "UPDATE memories SET created_at=? WHERE id=?",
             (NOW - (DEFAULTS["summary_days"] + 1) * 86400, mid),
         )
-        _page(c, 0, time.time(), DEFAULTS)
+        retention_page(c, 0, time.time(), DEFAULTS)
         assert not c.execute("SELECT 1 FROM memories WHERE id=?", (mid,)).fetchone()
         graph = _graph(c)
         assert {n["memory_id"] for n in graph["nodes"] if n["memory_id"]} == {new}
@@ -478,7 +485,7 @@ async def test_stale_activity_cannot_supply_graph_links_names_or_familiarity(db)
 
     def verify(c):
         c.execute(
-            "UPDATE memories SET reinforced_at=?,confidence=0.9 WHERE id=?",
+            "UPDATE memories SET created_at=reinforced_at-365*86400,reinforced_at=?,confidence=0.9 WHERE id=?",
             (NOW - DEFAULTS["half_summary"] * 6 * 86400, mid),
         )
         ident = source(c, FIRST, "nick", "我叫阿澈", NOW, processed=True)
@@ -503,7 +510,8 @@ async def test_stale_activity_cannot_supply_graph_links_names_or_familiarity(db)
         assert people.people(c, ADMIN, forms.People(q="阿澈"))["total"] == 0
         stale = people.person(c, ADMIN, FIRST, DEFAULTS)
         assert not stale["relations"] and stale["person"]["name"] == FIRST.user_id
-        assert {r["state"] for r in stale["memories"]} == {"archived"}
+        assert {r["state"] for r in stale["memories"]} == {"dormant"}
+        assert not any(r["id"] == mid for r in stale["memories"])
         c.execute("UPDATE memories SET pinned=1")
         assert _graph(c, focus=f"m:memory:{mid}")["nodes"]
         fresh = people.person(c, ADMIN, FIRST, DEFAULTS)
@@ -548,7 +556,7 @@ async def test_dashboard_filters_use_current_decay_before_maintenance_and_pagina
                 (4, False, "active"),
                 (5, False, "fading"),
                 (16, False, "dormant"),
-                (26, False, "archived"),
+                (26, False, "dormant"),
                 (26, True, "active"),
                 (1, True, "expired"),
             )
@@ -565,6 +573,11 @@ async def test_dashboard_filters_use_current_decay_before_maintenance_and_pagina
 
         summary = stats.overview(c, ADMIN, cfg)
         forecast = stats.lifecycle(c, ADMIN, cfg, 0)
+        assert forecast["historical"] == len(expected["expired"])
+        assert (
+            sum(forecast["forecast"].values()) + forecast["historical"]
+            == summary["total"]
+        )
         for state, ids in expected.items():
             for page, mid in enumerate(ids, 1):
                 result = library.listing(
@@ -585,40 +598,86 @@ async def test_dashboard_filters_use_current_decay_before_maintenance_and_pagina
     await db.write(verify)
 
 
-async def test_edit_and_merge_keep_explicit_archive_until_restore(db):
-    def verify(c):
-        identity = forms.Origin(
-            **{k: getattr(FIRST, k) for k in forms.Origin.model_fields}
+async def test_upgrade_removes_only_archived_versions_even_on_restore(db):
+    def seed(c):
+        ids = [_note(c, FIRST, i) for i in (1, 2, 3)]
+        c.execute(
+            "ALTER TABLE memories ADD COLUMN manual_archive INTEGER NOT NULL DEFAULT 0"
         )
-        item = forms.Save(identity=identity, text="第一次画水彩")
-        mid = library.save(c, ADMIN, item, DEFAULTS)["memory"]["id"]
-        library.batch(c, ADMIN, forms.Batch(action="archive", ids=[mid]), DEFAULTS)
-        old = library.detail(c, ADMIN, mid, DEFAULTS)["memory"]
-        edit = item.model_copy(
-            update={"id": mid, "revision": old["revision"], "text": "第一次画水彩画"}
+        c.execute("UPDATE memories SET family='shared'")
+        c.execute(
+            "INSERT INTO memory_evidence SELECT ?, evidence_id FROM memory_evidence WHERE memory_id=?",
+            (ids[2], ids[0]),
         )
-        new = library.save(c, ADMIN, edit, DEFAULTS)["memory"]
-        assert new["state"] == "archived"
-        extra = library.save(
-            c, ADMIN, forms.Save(identity=identity, text="学画素描"), DEFAULTS
-        )["memory"]
-        merge = forms.Batch(
-            action="merge",
-            ids=[extra["id"], new["id"]],
-            text="学过素描和水彩",
-            confirm=True,
+        return ids
+
+    archived, manual, kept = await db.write(seed)
+    backups = Backups(db, DEFAULTS)
+    before = await backups.create()
+
+    def retire(c):
+        c.execute(
+            "UPDATE memories SET state='archived',manual_archive=(id=?) WHERE id<>?",
+            (manual, kept),
         )
-        library.batch(c, ADMIN, merge, DEFAULTS)
-        row = c.execute(
-            "SELECT id,state,manual_archive FROM memories WHERE text=?", (merge.text,)
-        ).fetchone()
-        assert tuple(row)[1:] == ("archived", 1)
-        library.batch(
-            c, ADMIN, forms.Batch(action="restore", ids=[row["id"]]), DEFAULTS
+
+    def check(c):
+        assert [r[0] for r in c.execute("SELECT id FROM memories")] == [kept]
+        assert (
+            c.execute(
+                "SELECT count(*) FROM memory_evidence WHERE memory_id=?", (kept,)
+            ).fetchone()[0]
+            == 2
         )
         assert (
-            library.detail(c, ADMIN, row["id"], DEFAULTS)["memory"]["state"] == "active"
+            c.execute(
+                "SELECT count(*) FROM erasures WHERE kind='retention'"
+            ).fetchone()[0]
+            == 2
         )
+        assert not c.execute("PRAGMA foreign_key_check").fetchone()
+        if db.fts:
+            assert not c.execute(
+                "SELECT rowid FROM recall_memory_fts WHERE rowid IN (?,?)",
+                (archived, manual),
+            ).fetchone()
+        assert c.execute("SELECT total FROM recall_state").fetchone()[0] == 1
+
+    await db.write(retire)
+    await db.exclusive(initialize)
+    await db.read(check)
+    await backups.restore(before)
+    await db.read(check)
+
+
+async def test_projection_includes_expiring_active_rows_and_protects_open_plans(db):
+    def verify(c):
+        due, held, pinned = [_note(c, FIRST, i) for i in (1, 2, 3)]
+        cfg = {**DEFAULTS, "summary_days": 20}
+        c.execute(
+            "UPDATE memories SET kind='summary',pinned=(id=?),plan_status=CASE WHEN id=? THEN 'pending' ELSE '' END",
+            (pinned, held),
+        )
+        overview = stats.overview(c, ADMIN, cfg)
+        assert overview["total"] == overview["active"] == 3
+        assert overview["deleting"] == 1
+        preview = stats.lifecycle(c, ADMIN, cfg, 30)
+        assert preview["forecast"] == {
+            "active": 2,
+            "fading": 0,
+            "dormant": 0,
+            "deleting": 1,
+        }
+        assert [r["id"] for r in preview["upcoming"]] == [due]
+        page = library.listing(
+            c, ADMIN, forms.Filters(state="deleting"), cfg, fts=False
+        )
+        assert [r["id"] for r in page["items"]] == [due]
+        deadline = page["items"][0]["deadline"]
+        retention_page(c, 0, deadline - 1, cfg)
+        assert c.execute("SELECT count(*) FROM memories").fetchone()[0] == 3
+        retention_page(c, 0, deadline, cfg)
+        assert {r[0] for r in c.execute("SELECT id FROM memories")} == {held, pinned}
 
     await db.write(verify)
 

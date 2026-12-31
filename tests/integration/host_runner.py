@@ -480,7 +480,11 @@ async def check(
             "id"
         ] == row["id"]
         await post("batch", {"ids": [revised["id"]], "action": "delete"}, expected=400)
-        for action in ("pin", "archive", "restore", "unpin"):
+        for action in ("archive", "restore"):
+            await post(
+                "batch", {"ids": [revised["id"]], "action": action}, expected=422
+            )
+        for action in ("pin", "unpin"):
             await post("batch", {"ids": [revised["id"]], "action": action})
         assert (await post("people"))["total"] == 1
         await post(

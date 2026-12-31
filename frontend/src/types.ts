@@ -16,7 +16,7 @@ export const states = {
   active: '活跃',
   fading: '淡化',
   dormant: '休眠',
-  archived: '归档',
+  deleting: '30 天内删除',
   superseded: '已替代',
   expired: '已失效',
 } as const
@@ -157,7 +157,7 @@ export interface Memory extends Identity {
   activity: number
   half_life: number | null
   revision: number
-  deadline?: number
+  deadline?: number | null
 }
 export type MemoryLink = Identity &
   Pick<
@@ -258,9 +258,11 @@ export interface Counts {
   active: number
   fading: number
   dormant: number
-  archived: number
+  deleting: number
 }
 export interface Overview extends Counts {
+  fading_30d: number
+  dormant_30d: number
   window_counts: Diagnostics['window_counts']
   default_scope: 'persona_user' | 'session' | 'user'
   commands_enabled: boolean
@@ -370,10 +372,11 @@ export interface Curve {
   half_life: number | null
   fading_days: number | null
   dormant_days: number | null
-  archive_days: number | null
+  retention_days: number | null
 }
 export interface Lifecycle {
   curves: Curve[]
+  historical: number
   upcoming: MemoryLink[]
   protected: MemoryLink[]
   jobs: Job[]
@@ -451,7 +454,7 @@ export interface Settings {
   bounds: Record<string, [number, number]>
 }
 export interface Diagnostics {
-  role_life?: Partial<Record<'active' | 'archived' | 'revoked' | 'deleted', number>>
+  role_life?: Partial<Record<'active' | 'revoked' | 'deleted', number>>
   counter: { source: string; hits: number; checks: number }
   activity: { state: string; at: number }[]
   pending_evidence: number
@@ -498,8 +501,7 @@ export type Maintenance =
   | 'retry'
   | 'retry_failed'
   | 'ignore_failed'
-export type BatchAction =
-  'pin' | 'unpin' | 'archive' | 'restore' | 'delete' | 'merge' | 'scope' | 'importance'
+export type BatchAction = 'pin' | 'unpin' | 'delete' | 'merge' | 'scope' | 'importance'
 export type SaveInput = Pick<
   Memory,
   'text' | 'kind' | 'scope' | 'importance' | 'pinned' | 'plan_status'
@@ -578,7 +580,7 @@ export type RoleFact = {
   title: string
   summary: string
   location: string
-  state: 'active' | 'archived'
+  state: 'active'
   updated_at: number
   subject: 'assistant'
   owner_kind: 'role'
@@ -594,7 +596,7 @@ export type Routes = {
       receipt: string
       revision: number
       updated_at: number
-      action: 'archive' | 'restore' | 'delete' | 'restrict'
+      action: 'delete' | 'restrict'
       confirm: true
     },
     { message: string },

@@ -125,13 +125,12 @@ const trend = computed(() => [
   { name: '有效召回', values: records.value.map((r) => r.hits), color: 'var(--plot-teal)' },
 ])
 const buckets = computed(() => {
-  const { active, fading, dormant, archived, total } = data.value
-  const rest = Math.max(0, total - active - fading - dormant - archived)
+  const { active, fading, dormant, total } = data.value
+  const rest = Math.max(0, total - active - fading - dormant)
   const entries: [string, number, string, MemoryState?][] = [
     ['活跃', active, 'var(--plot-teal)', 'active'],
     ['淡化', fading, 'var(--plot-gold)', 'fading'],
     ['休眠', dormant, 'var(--plot-purple)', 'dormant'],
-    ['归档', archived, 'var(--plot-sky)', 'archived'],
   ]
   if (rest) entries.push(['其他', rest, 'var(--plot-gray)'])
   let offset = 0
@@ -350,8 +349,23 @@ const providers = computed(() =>
                 ><ChevronRight
               /></UiButton>
             </div>
+            <UiButton
+              class="due-link row"
+              type="button"
+              aria-label="查看未来 30 天即将删除的记忆"
+              @click="go('memories', { filters: { state: 'deleting' } })"
+            >
+              <span class="grow">30 天内删除</span>
+              <strong>{{ numberText(data.deleting) }}</strong><ChevronRight class="soft" />
+            </UiButton>
           </div>
         </div>
+        <p v-if="data.total" class="state-outlook">
+          <Clock3 />30 天后预计有 {{ numberText(data.fading_30d) }} 条淡化、{{
+            numberText(data.dormant_30d)
+          }}
+          条休眠
+        </p>
         <UiButton class="people-link row" type="button" @click="go('people')">
           <span class="icon-tile teal"><UsersRound /></span><span class="grow">人物档案</span
           ><b>{{ numberText(data.people) }}</b
@@ -678,6 +692,31 @@ const providers = computed(() =>
 }
 .state-link:hover {
   background: var(--tint);
+  color: var(--primary);
+}
+.state-outlook {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 0 0 14px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.state-outlook svg {
+  width: 15px;
+  height: 15px;
+}
+.due-link {
+  padding: 9px 6px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  text-align: left;
+  color: var(--muted);
+}
+.due-link strong {
+  color: var(--text);
+}
+.due-link:hover {
   color: var(--primary);
 }
 .people-link {

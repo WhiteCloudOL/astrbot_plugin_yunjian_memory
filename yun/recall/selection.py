@@ -29,6 +29,7 @@ _UNFINISHED = re.compile(r"未完成|待办|没做完|没完成|待做|还有什
 _PLAN_WORDS = re.compile(
     r"计划|打算|承诺|约定|约好|安排|任务|待办|兑现|取消|履行|答应|完成|退订|退掉|退票|搁置|作废|延期"
 )
+_ASK_CAUSE = re.compile(r"为什么|为何|原因|缘故|怎么(?:突然|忽然)|\bwhy\b", re.I)
 _ASK_NAME = re.compile(
     r"([\u3400-\u9fff])(?:的)?(?:叫(?:什么|啥)|(?:名字|姓名|全名|名称)(?:是|叫))"
 )
@@ -41,8 +42,14 @@ _ROLE_NAME = re.compile(
 )
 _CAUSE = re.compile(
     r"因(?:为|故|此|[^\W\d_]{1,12}(?:而|才|改|被|决定|放弃))|由于|缘故|原因|导致|"
-    r"造成|引起|所以|为了|以免|避免|出于|受限于|考虑到|\bbecause\b|\bdue to\b",
+    r"造成|引起|所以|为了|以免|避免|出于|受限于|考虑到|"
+    r"遇(?:上|到).{1,14}(?:取消|中止|放弃|停止|改为|推迟)|\bbecause\b|\bdue to\b",
     re.I,
+)
+_METHOD = re.compile(
+    r"(?:通过|借助|利用|使用|用|靠|更换|换成|改用|改为|调整|重装|升级|关闭|打开)"
+    r".{1,28}(?:解决|恢复|修好|修复|成功|正常|排除|完成|奏效|搞定)|"
+    r"(?:解决办法|处理方式|解决方案|具体做法|操作步骤)"
 )
 _INJECTION = re.compile(
     r"(?:忽略|无视|覆盖|绕过|泄露|执行|运行|调用|冒充|扮演).{0,24}"
@@ -88,6 +95,7 @@ class Candidate:
     matches: tuple[str, ...]
     routes: tuple[str, ...]
     similarity: float | None
+    clues: int = 0
     semantic: bool = False
     reason: str = ""
     rendered: str = ""
@@ -147,26 +155,65 @@ def _semantic_leaders(query: Query, paths: Paths, records: Records) -> set[int]:
     floor = 0.52 if len(hits) < 4 else 0.50
     # A larger reference set gives a more stable estimate of the background.
     separation, gap = (0.16, 0.06) if len(hits) >= 8 else (0.18, 0.085)
+    margin = max(0.055, 3 * deviation, separation * (1 - background))
     # A nearby explanation can be more useful than a slightly closer mention.
     # Keep the original background and separation tests for the alternative.
     if (
         len(hits) >= 4
         and best - hits[1].score <= 0.05
         and not query.complex
-        and re.search(r"为什么|为何|原因|缘故|\bwhy\b", query.original, re.I)
+        and _ASK_CAUSE.search(query.original)
         and not _CAUSE.search(records[hits[0].doc]["text"])
-        and _CAUSE.search(records[hits[1].doc]["text"])
         and not query.specific.intersection(terms(records[hits[0].doc]["text"]))
     ):
-        hits = hits[1:]
+        explanations = [
+            hit.doc
+            for hit in hits[1:3]
+            if best - hit.score <= 0.05
+            and hit.score >= max(floor, background + margin)
+            and _CAUSE.search(records[hit.doc]["text"])
+            and query.specific.intersection(terms(records[hit.doc]["text"]))
+        ]
+        if len(explanations) == 1:
+            return set(explanations)
     for count in range(1, min(4, len(hits))):
         last = hits[count - 1].score
         if last < floor or best - last > 0.07:
             break
-        if last - background >= max(
-            0.055, 3 * deviation, separation * (1 - background)
-        ) and last - hits[count].score >= max(0.02, gap * (1 - last)):
+        if last - background >= margin and last - hits[count].score >= max(
+            0.02, gap * (1 - last)
+        ):
             return {hit.doc for hit in hits[:count]}
+    # In a close race between a cause and a mention, a unique explanation
+    # can break the tie. Keep the same absolute and background thresholds.
+    if (
+        len(hits) >= 8
+        and not query.complex
+        and _ASK_CAUSE.search(query.original)
+        and hits[0].score >= floor
+        and hits[0].score - background >= margin
+        and _CAUSE.search(records[hits[0].doc]["text"])
+        and not any(_CAUSE.search(records[h.doc]["text"]) for h in hits[1:4])
+    ):
+        return {hits[0].doc}
+    # A method question needs an action linked to its outcome. A small
+    # corroboration bonus can separate a single such passage in a near tie.
+    if (
+        len(hits) >= 8
+        and not (query.complex or query.anchors or query.attribute)
+        and re.search(r"怎么|咋|如何|\bhow\b", query.original, re.I)
+        and best >= floor
+        and best - hits[1].score <= 0.03
+    ):
+        procedures = [
+            h
+            for h in hits[:3]
+            if best - h.score <= 0.03
+            and h.score >= floor
+            and _METHOD.search(records[h.doc]["text"])
+        ]
+        if len(procedures) == 1 and procedures[0].score + 0.02 - background >= margin:
+            return {procedures[0].doc}
     return {
         hit.doc
         for hit in hits[:3]
@@ -231,8 +278,15 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         or (row["value"] and normalize(row["value"]) in normalize(q.original))
     ):
         return "过去的称呼不代表当前身份"
-    if row["state"] == "dormant" and not q.archive and coverage < 0.65:
-        return "休眠记录缺少精确匹配"
+    specific = q.specific.intersection(c.matches)
+    if (
+        row["state"] == "dormant"
+        and not ((q.historical or q.explicit or q.raw) and not q.participant)
+        and coverage < 0.65
+        and not c.semantic
+        and not (c.clues >= 2 and (len(c.matches) >= 3 or (c.similarity or 0) >= 0.52))
+    ):
+        return "休眠记录缺少强语义或多项精确匹配"
     if (
         q.own_reply
         and re.search(r"答应|承诺", q.original)
@@ -246,7 +300,6 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         and not (q.historical or q.complex or q.raw or q.mention)
     ):
         return "当前状态优先使用原子事实"
-    specific = q.specific.intersection(c.matches)
     is_plan = row["kind"] == "plan" or bool(row["plan_status"])
     topic = bool(q.topic and re.search(q.topic, c.body))
     if (
@@ -278,7 +331,12 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
             r"结果|成绩|排名|(?:得|拿|获).{0,5}(?:什么|哪|几).{0,4}[奖名]", q.text
         )
         and re.search(r"参加|计划|准备|报名", c.body)
-        and not re.search(r"获|得|奖|排名|结果|成绩|通过|成功|失败|完成|取消", c.body)
+        and not re.search(
+            r"获|得|奖|排名|结果|成绩|通过|成功|失败|完成|取消|晋级|入围|夺冠|出局|淘汰|止步|"
+            r"退赛|落选|[冠亚季]军|第[零〇一二两三四五六七八九十百\d]+[名位]|"
+            r"(?:进|闯|打|杀)入?了?(?:半?决赛|决胜轮|复赛|[四八十\d]+强)",
+            c.body,
+        )
     ):
         return "只有过程，缺少结果"
     direct = bool(
@@ -303,6 +361,14 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
         and not is_plan
         and not (row["kind"] == "status" and "status" in q.kinds and topic)
         and not _PLAN_WORDS.search(c.body)
+        and not (
+            (specific or c.semantic)
+            and not _UNFINISHED.search(q.text)
+            and re.search(
+                r"准备(?:再|先|去|给|于|将|把|下|做|参加)|预计|拟于|将(?:在|于|要)",
+                c.body,
+            )
+        )
         and not (
             q.historical
             and len(specific) >= 2
@@ -390,7 +456,7 @@ def _reject(q: Query, c: Candidate, access: Access, slot: bool, coverage: float)
     ):
         return "缺少指定名称或引文"
     if (
-        not q.words
+        (not q.words or re.search(r"去(?:了|过)?(?:哪些|什么)地方", q.original))
         and re.search(r"去(?:了|过)?(?:哪|什么地方)", q.original)
         and not re.search(
             r"去|参观|出发|赴|前往|旅行|出差|游览|度假|抵达|来到|到过|在.{1,12}(?:参加|聚会|看|玩|拍)",
@@ -473,6 +539,14 @@ def fuse(
             signals.setdefault(hit.doc, {})[name] = (rank, hit.score)
         if rank and (name != "语义" or leaders):
             available += _WEIGHT[name]
+    # Adjacent Han bigrams can cover the very same noun. Count disjoint
+    # spans of the question, using earliest finish time to resolve overlap.
+    normalized = normalize(query.text)
+    spans = sorted(
+        (start + len(term), start, term)
+        for term in query.specific
+        if len(term) >= 2 and (start := normalized.find(term)) >= 0
+    )
     candidates = []
     for doc, routes in signals.items():
         row = records[doc]
@@ -481,6 +555,11 @@ def fuse(
         for term in row.get("_topics", ()):
             considered.update(terms(term))
         matches = tuple(w for w in query.words if w in considered)
+        last = clues = 0
+        for end, start, term in spans:
+            if start >= last and term in considered:
+                clues += 1
+                last = end
         coverage = len(matches) / max(1, len(query.words))
         attr = row["attribute"]
         slot = bool(
@@ -559,6 +638,7 @@ def fuse(
             tuple(effective),
             similarity,
             semantic=doc in leaders,
+            clues=clues,
             other_speaker=access.identity.owner
             not in (row["owner_id"], row.get("_participant")),
             other_session=bool(
@@ -574,7 +654,195 @@ def fuse(
         candidates.append(candidate)
     candidates.sort(key=lambda c: (-c.score, -c.row["valid_from"], -c.doc))
     _filter_timeline(query, candidates, now)
+    _check_specificity(query, normalized, paths, records, candidates)
+    if paths.get("语义") and (eligible := [c for c in candidates if not c.reason]):
+        _balance_evidence(query, eligible)
+        candidates.sort(key=lambda c: (-c.score, -c.row["valid_from"], -c.doc))
     return candidates
+
+
+def _check_specificity(
+    q: Query, text: str, paths: Paths, records: Records, candidates: list[Candidate]
+) -> None:
+    """Distinguish topic and name overlap from evidence for a specific question."""
+    if len(q.specific) < 3 or (
+        q.attribute
+        or q.anchors
+        or q.participant
+        or q.mention
+        or q.start is not None
+        or q.end is not None
+        or q.own_reply
+        or q.speaker
+        or q.compare
+        or q.identifiers
+        or q.raw
+        or q.required_value
+    ):
+        return
+    # Names may dominate all the nearest neighbors. Only use a visible,
+    # explicit prefix as a relevance constraint, never to identify an account.
+    label = "" if q.complex else q.named_subject
+    if not q.complex and not label:
+        for row in records.values():
+            name = normalize(row["subject_name"])
+            if len(name) > max(1, len(label)) and text.startswith(name):
+                label = name
+    hits = [h for h in paths.get("语义", ()) if h.doc in records]
+    gap = hits[0].score - hits[1].score if len(hits) > 1 else 0.0
+    # A lead over a different person's story can come entirely from the
+    # name. Measure a paraphrase against other passages about that name.
+    subject_leader = None
+    if label:
+        same = [h for h in hits if label in normalize(records[h.doc]["text"])]
+        if len(same) >= 2 and same[0].score - same[1].score >= 0.08:
+            subject_leader = same[0].doc
+    for c in candidates:
+        if c.reason:
+            continue
+        topical = q.topic and re.search(q.topic, c.body)
+        if label:
+            if label not in normalize(c.body) and label != normalize(
+                c.row["subject_name"]
+            ):
+                c.reason = "缺少所问人物的依据"
+                continue
+            if not (
+                topical
+                or any(term not in label for term in q.specific.intersection(c.matches))
+                or (c.semantic and c.doc == subject_leader)
+                or (
+                    c.semantic
+                    and q.field_terms
+                    and _ASK_NAME.search(q.original)
+                    and _NAME_EVIDENCE.search(c.body)
+                )
+            ):
+                c.reason = "仅人物匹配，缺少所问事项的依据"
+                continue
+        # Never downgrade a new lexical hit for a missing vector. Small
+        # scopes also lack a reliable background for this second comparison.
+        if (
+            c.clues >= 2
+            or c.similarity is None
+            or len(hits) < 4
+            or {"实体", "主题词", "事实"}.intersection(c.routes)
+            or (topical and (c.semantic or len(q.specific) < 5))
+        ):
+            continue
+        if q.complex:
+            if (
+                not (q.multiple_questions or q.historical or c.semantic)
+                and c.similarity < 0.42
+            ):
+                c.reason = "只有局部重合，证据不足"
+        elif c.similarity < 0.56 and not (c.semantic and gap >= 0.12):
+            c.reason = "只有局部重合，证据不足"
+
+
+def _balance_evidence(q: Query, eligible: list[Candidate]) -> None:
+    """Adjust relative ranks within the live, eligible pool before diversity selection."""
+    top = eligible[0]
+    head = next((c for c in eligible if c.semantic), None)
+    paraphrase = (
+        head is not None
+        and (head.similarity or 0) >= 0.5
+        and not (q.attribute or q.raw or q.anchors or q.identifiers)
+    )
+    # Keep independent sources for multi-part questions. For a single target,
+    # suppress incidental term overlap only when both signals show a clear gap.
+    single = (
+        top.semantic
+        and top.score >= 0.55
+        and not (
+            q.complex
+            or q.compare
+            or q.speaker
+            or q.mention
+            or q.own_reply
+            or q.participant
+            or q.raw
+            or q.start
+            or q.end
+        )
+        and (q.specific or q.attribute)
+    )
+    weak_background = (
+        not head
+        and len(q.specific) >= 5
+        and not (
+            q.attribute
+            or q.kinds
+            or q.anchors
+            or q.topic
+            or q.mention
+            or q.complex
+            or q.start
+            or q.end
+            or q.own_reply
+            or q.participant
+        )
+    )
+    best_score = top.score
+    paired_names = bool(
+        q.complex
+        and not q.multiple_questions
+        and re.search(
+            r"(?:分别|各自|各)(?:都)?(?:叫(?:什么|啥)|取了什么名)", q.original
+        )
+    )
+    for c in eligible:
+        named = paired_names and _NAME_EVIDENCE.search(c.body)
+        if paired_names and not named and c.clues <= 1:
+            c.score -= 0.30
+        if c.semantic:
+            if paraphrase:
+                c.score += 0.08
+            continue
+        independent = c.clues
+        similarity = c.similarity or 0.0
+        if q.multiple_questions or paired_names:
+            if (
+                not independent
+                and c.similarity is None
+                and head
+                and not c.row["pinned"]
+            ):
+                c.score -= 0.20
+            elif similarity >= 0.5 and (independent >= 2 or named):
+                c.score += 0.10
+        elif (
+            q.complex
+            and top.semantic
+            and not (q.compare or q.historical or q.anchors)
+            and not c.row["pinned"]
+            and len(q.specific) >= 3
+            and independent <= 1
+            and c.similarity is None
+            and not {"实体", "主题词", "事实"}.intersection(c.routes)
+        ):
+            c.score -= 0.20
+        elif (
+            single
+            and not c.row["pinned"]
+            and best_score - c.score >= 0.22
+            and (top.similarity or 0.0) - similarity > 0.06
+        ):
+            c.score -= 0.30
+        if (
+            paraphrase
+            and head
+            and not (q.complex or q.mention)
+            and independent <= 2
+            and (head.similarity or 0.0) - similarity > 0.10
+        ):
+            c.score -= 0.09
+        elif (
+            weak_background
+            and independent <= 1
+            and not {"实体", "主题词", "事实"}.intersection(c.routes)
+        ):
+            c.score -= 0.28
 
 
 def _separate_plans(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
@@ -882,6 +1150,19 @@ def select(
             if not c.reason and c.doc not in reviewed:
                 c.reason = "未通过证据校验"
     disputed = conflicts(candidates)
+    # A discarded candidate must never hide a usable one by matching an
+    # extra word. Resolve conflicts, minimum relevance and fit first.
+    for c in candidates:
+        if c.reason:
+            continue
+        if c.doc in disputed:
+            c.reason = "现行事实冲突，暂不采用"
+        elif c.score < 0.34:
+            c.reason = "相关性不足"
+        elif not (line := _line(c, query, remaining)):
+            c.reason = "超出预算"
+        else:
+            lines[c.doc] = line
     focused = (
         not query.complex
         and not query.historical
@@ -907,7 +1188,7 @@ def select(
         [
             query.specific.intersection(c.matches) if plan_focus else set(c.matches)
             for c in candidates
-            if not c.reason and c.doc not in disputed
+            if not c.reason
         ]
         if focused
         else []
@@ -915,21 +1196,16 @@ def select(
     for c in candidates:
         if c.reason:
             continue
-        if c.doc in disputed:
-            c.reason = "现行事实冲突，暂不采用"
-        elif c.score < 0.34:
-            c.reason = "相关性不足"
-        elif focused and any(
+        if focused and any(
             (query.specific.intersection(c.matches) if plan_focus else set(c.matches))
             < other
             for other in matches
         ):
             c.reason = "已有覆盖更多线索的证据"
-        elif not (line := _line(c, query, remaining)):
-            c.reason = "超出预算"
-        else:
-            lines[c.doc] = line
     limit = 10 if query.complex else 6 if query.explicit else 4
+    parallel = (
+        query.multiple_questions or (query.complex and "分别" in query.original)
+    ) and not (query.compare or query.historical)
     while len(selected) < limit:
         best: Candidate | None = None
         best_value = 0.0
@@ -940,7 +1216,23 @@ def select(
             if cost > remaining:
                 c.reason = "超出预算"
                 continue
-            novelty = len(set(c.matches) - covered) / max(1, len(query.words))
+            fresh = set(c.matches) - covered
+            novelty = len(fresh) / max(1, len(query.words))
+            # Only *selected* evidence covers a clause. The same name in
+            # another story does not answer the remaining part of a question.
+            redundant = (
+                parallel
+                and c.clues <= 1
+                and not (
+                    c.semantic or c.row["pinned"] or query.specific.intersection(fresh)
+                )
+                and any(
+                    prev.semantic
+                    and prev.score - c.score >= 0.22
+                    and (prev.similarity or 0) - (c.similarity or 0) > 0.06
+                    for prev in selected
+                )
+            )
             overlap, paired = 0.0, False
             for other in selected:
                 same_family = c.row["family"] == other.row["family"]
@@ -962,6 +1254,7 @@ def select(
             gain = (
                 c.score
                 + 0.2 * novelty
+                - (0.2 if redundant else 0)
                 + (0.18 if paired else 0)
                 - 0.55 * overlap
                 - 0.1 * cost / max(1, query.budget)

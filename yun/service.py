@@ -34,7 +34,7 @@ from .records import (
     strengthen,
 )
 from .scheduler import Scheduler
-from .write import clean, collectible, manual
+from .write import clean, collectible, lifecycle, manual
 
 
 class Memory:
@@ -559,7 +559,7 @@ class Memory:
         if not access.valid or not text or len(text) > 2000:
             raise ValueError("内容为空、过长、包含敏感信息或已暂停记忆")
         who = access.identity
-        now = time.time() if at is None else at
+        sent_at = time.time() if at is None else at
         if not await self.ledger.current(link):
             raise ValueError("来源轮次已撤销")
         counts = WriteCounts()
@@ -577,7 +577,7 @@ class Memory:
                 existing = conn.execute(
                     "SELECT m.id FROM evidence e JOIN memory_evidence l ON e.id=l.evidence_id "
                     "JOIN memories m ON m.id=l.memory_id WHERE e.uid=? AND e.role='manual' "
-                    "AND m.pinned=1 AND m.state NOT IN ('superseded','expired','archived') "
+                    "AND m.pinned=1 AND m.state IN ('active','fading','dormant') "
                     "AND m.text=? LIMIT 1",
                     (digest(who.thread, link.key if link else key, "user"), text),
                 ).fetchone()
@@ -606,7 +606,7 @@ class Memory:
                 who,
                 key or uuid.uuid4().hex,
                 text,
-                now,
+                sent_at,
                 role="manual",
                 zone=access.zone,
                 processed=True,
@@ -627,7 +627,6 @@ class Memory:
                 scope=prior["scope"] if prior else "default",
                 turn=digest(who.thread, message.id),
                 previous=prior,
-                now=now,
                 counts=counts,
             )
 
@@ -761,8 +760,16 @@ class Memory:
         def update(conn: sqlite3.Connection) -> bool:
             if not access.valid or self.db.version != found_version:
                 return False
-            for item in selected:
-                row = checked(conn, access, item["id"])
+            # An explicit recall can wait for the writer across a deadline.
+            rows = [(item, checked(conn, access, item["id"])) for item in selected]
+            committed_at = time.time()
+            if any(
+                row["revision"] != item["revision"]
+                or lifecycle(row, committed_at, self.config) == "deleted"
+                for item, row in rows
+            ):
+                return False
+            for item, row in rows:
                 if active_recall and turn and row["owner_id"] == access.identity.owner:
                     strengthen(conn, row, now, turn, "recall", self.config)
                 conn.execute(

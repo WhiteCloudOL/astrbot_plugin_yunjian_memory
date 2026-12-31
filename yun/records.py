@@ -25,6 +25,7 @@ from .write import (
     lifecycle,
     reinforce,
 )
+from .write.lifecycle import deletion_at
 
 type Config = Mapping[str, Any]
 type Row = dict[str, Any]
@@ -210,6 +211,7 @@ def present(row: Mapping[str, Any], config: Config, now: float | None = None) ->
         record.pop(key, None)
     record["pinned"] = bool(record["pinned"])
     record["state"] = lifecycle(record, now, config)
+    record["deadline"] = deletion_at(record, config)
     record["activity"] = activity(record, now, config)
     record["half_life"] = None if record["pinned"] else half_life(record, config)
     return record
@@ -513,6 +515,8 @@ def remember(
             else None
         )
         for old in _candidates(conn, who, audience, draft, key):
+            if lifecycle(old, now, config) == "deleted":
+                continue
             if old["source"] in ("admin_summary", "admin_window"):
                 continue
             if (old["source"] == "window") != bool(draft.window_ids):
@@ -578,10 +582,6 @@ def remember(
         state = "expired" if end is not None and end <= now else "active"
         if historic:
             state = "superseded"
-        # A human correction is not consent to unarchive a hidden record.
-        manual_archive = bool(previous and previous.get("manual_archive"))
-        if manual_archive and state == "active":
-            state = "archived"
         # The original summary may be pruned while a human revision survives.
         # Keep the kind of attribution separate from the editable category.
         if previous and source_kind == "admin":
@@ -609,7 +609,6 @@ def remember(
                 "polarity": draft.polarity,
                 "plan_status": draft.plan_status,
                 "state": state,
-                "manual_archive": int(manual_archive),
                 "pinned": int(draft.pinned),
                 "importance": draft.importance,
                 "confidence": draft.confidence,

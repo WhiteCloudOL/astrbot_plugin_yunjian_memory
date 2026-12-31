@@ -206,6 +206,80 @@ async def test_calendar_value_in_profile_question_never_selects_superseded_birth
     assert history.mention and history.historical
 
 
+async def test_short_resolution_question_reuses_the_topic_but_not_a_new_question(db):
+    target = await db.write(
+        lambda c: save(c, "music", "音乐播放总是卡顿，换掉声卡驱动后恢复了")
+    )
+    await db.write(lambda c: save(c, "door", "门锁故障最后解决了，重新换了锁芯"))
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    try:
+        prior = ["音乐播放时卡顿"]
+        follow = await engine.search(OWN, "最后怎么解决的？", recent=prior, now=NOW)
+        assert follow["query"] == prior[-1] + " 最后怎么解决的？"
+        assert [hit["id"] for hit in follow["selected"]] == [target]
+        changed = await engine.search(OWN, "怎么换门锁？", recent=prior, now=NOW)
+        assert changed["query"] == "怎么换门锁？"
+        assert all(hit["id"] != target for hit in changed["selected"])
+        dated = await engine.search(OWN, "昨天怎么处理的？", recent=prior, now=NOW)
+        assert dated["query"] == "昨天怎么处理的？"
+        for topic, question in (
+            ("摄影社例会改期", "改到几点了？"),
+            ("新书封面设计", "什么风格的？"),
+        ):
+            more = await engine.search(OWN, question, recent=[topic], now=NOW)
+            assert more["query"] == topic + " " + question
+        switched = await engine.search(OWN, "改到哪家店了？", recent=prior, now=NOW)
+        assert switched["query"] == "改到哪家店了？"
+    finally:
+        await engine.stop()
+
+
+async def test_routines_and_intentions_in_event_summaries_are_not_task_lists(db):
+    def seed(c):
+        return [
+            save(c, key, body, kind="summary", subject="interaction")
+            for key, body in (
+                ("schedule", "青竹分享了日程表，专注工作都放在上午"),
+                ("future", "林叶把旅行照片存在硬盘上，准备再上传一份到网盘"),
+            )
+        ]
+
+    work, backup = await db.write(seed)
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    try:
+        for question, target in (
+            ("青竹平时什么时候安排专注工作？", work),
+            ("林叶打算怎么备份旅行照片？", backup),
+        ):
+            result = await engine.search(OWN, question, now=NOW)
+            assert [r["id"] for r in result["selected"]] == [target]
+        pending = await engine.search(OWN, "我有哪些待办没完成？", now=NOW)
+        assert not pending["selected"]
+    finally:
+        await engine.stop()
+
+
+async def test_progress_spans_topics_and_overdue_rows_cannot_return_in_history(db):
+    early = await db.write(
+        lambda c: save(c, "park", "野餐地点选在了湖边公园", kind="episode")
+    )
+    late = await db.write(
+        lambda c: save(c, "basket", "野餐餐具已经备齐", kind="episode")
+    )
+    engine = RecallEngine(db, Review(), DEFAULTS)
+    try:
+        question = "野餐地点和餐具分别有什么进展？"
+        result = await engine.search(OWN, question, now=NOW)
+        assert {hit["id"] for hit in result["selected"]} == {early, late}
+        due = NOW + (DEFAULTS["experience_days"] - 1) * DAY
+        expired = await engine.search(
+            OWN, "以前的野餐地点在哪里？", now=due, explicit=True
+        )
+        assert not expired["selected"] and not expired["candidates"]
+    finally:
+        await engine.stop()
+
+
 async def test_current_history_comparison_followup_and_read_only_lab(db):
     before = await db.write(
         lambda c: save(
@@ -676,11 +750,13 @@ async def test_named_subjects_cannot_be_answered_by_the_wrong_person_or_object(d
         )
         save(c, "d", "我发布了晨读项目。", kind="episode")
         save(c, "e", "我收到了纸质证书。", kind="episode")
+        save(c, "f", "小安的相机用的是尼康", kind="fact")
 
     await db.write(seed)
     for question in (
         "我喜欢喝红茶吗？",
         "小林的生日是哪天？",
+        "林晓的相机是什么牌子？",
         "你平时最喜欢喝什么？",
         "你的生日是哪天？",
         "我有没有参加过北山越野赛？",

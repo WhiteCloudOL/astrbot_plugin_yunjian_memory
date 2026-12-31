@@ -77,8 +77,7 @@ async function load(event: Event) {
     }
     const eligible = data.filter((row) => ['active', 'fading', 'dormant'].includes(row.state))
     omitted.value = data.length - eligible.length
-    if (!eligible.length)
-      throw new Error('没有可导入的当前记录，请排除已替代、已失效、归档和缺少状态的记录')
+    if (!eligible.length) throw new Error('没有可导入的当前记录，请排除已替代、已失效和缺少状态的记录')
     picked.value = eligible.map((row: Imported) => ({
       ...identityOf(row),
       subject: row.subject || 'self',

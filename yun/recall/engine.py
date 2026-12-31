@@ -285,7 +285,6 @@ class RecallEngine:
                 and target
                 and target == access.identity.group_id
                 else 0,
-                archive=False,
             )
         if (
             (q.speaker or q.own_reply or q.other_sessions or q.mention or q.group_only)
@@ -384,7 +383,6 @@ class RecallEngine:
             q.third_party,
             q.start,
             q.end,
-            q.archive,
             q.historical,
             q.explicit,
             q.speaker,
@@ -401,7 +399,7 @@ class RecallEngine:
             q.mention,
             now if fixed_clock else int(now // 15),
         )
-        where = q.where(access, now)
+        where = q.where(access, now, self.config)
         mark = time.perf_counter()
 
         def stamp(stage: str) -> None:
@@ -712,7 +710,7 @@ class RecallEngine:
                 if (
                     row["valid_from"] > finished
                     or (state == "expired" and not q.historical)
-                    or (state == "archived" and not q.archive)
+                    or state == "deleted"
                 ):
                     hidden.add(doc)
             if hidden:

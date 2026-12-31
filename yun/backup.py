@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .db import Database, connect, initialize, join_critical
 from .ledger import revoke
-from .maintenance import prune_retained_data
+from .maintenance import prune_retained_data, retention_page
 from .records import Config, erase_staged, stage_erasure
 from .role_life import install as install_role_life
 from .schema import VERSION, install_windows
@@ -197,6 +197,10 @@ class Backups:
                 db.execute(
                     "INSERT OR REPLACE INTO main.erasures SELECT * FROM live.erasures"
                 )
+                db.execute(
+                    "DELETE FROM main.memories WHERE uid IN "
+                    "(SELECT key FROM main.erasures WHERE kind='retention')"
+                )
                 revoked = [
                     row[0]
                     for row in db.execute(
@@ -260,10 +264,9 @@ class Backups:
                 db.execute("DELETE FROM main.buffers")
                 db.execute("DELETE FROM main.evidence WHERE processed=0")
                 now = time.time()
-                db.execute(
-                    "DELETE FROM main.memories WHERE kind='summary' AND pinned=0 AND created_at<?",
-                    (now - self.config["summary_days"] * 86400,),
-                )
+                last = 0
+                while last := retention_page(db, last, now, self.config):
+                    continue
                 while prune_retained_data(db, now, self.config):
                     continue
                 db.commit()

@@ -484,9 +484,8 @@ test('manual write, escaped text, immutable identity, revision check and delete 
   await expect(f.locator('.body-text')).toHaveText('日落后散步')
   expect(await preventsUnload(f)).toBe(false)
   expect(host.requests('save')[1]).toMatchObject({ id: 5000, revision: 1, identity: saved.identity })
-  await button(f, '归档').click()
-  await button(f, '恢复').click()
-  await expect(button(f, '归档')).toBeVisible()
+  await expect(button(f, '归档')).toHaveCount(0)
+  await expect(f.getByText('预计删除', { exact: true })).toBeVisible()
   await button(f, '彻底删除').click()
   await expect(f.getByText(/整条历史版本链/)).toBeVisible()
   await button(f, '取消').click()
@@ -951,6 +950,15 @@ test('leaving a slow comparison stops the pending second paid call', async ({ ho
   expect(host.requests('lab')[0].allow_models).toBe(false)
 })
 
+test('deletion preview opens the due subset without changing the memory state', async ({ host }) => {
+  const f = await host.open()
+  await button(f, '查看未来 30 天即将删除的记忆').click()
+  await expect.poll(() => host.requests('memories').at(-1)?.state).toBe('deleting')
+  await expect(f.locator('.entry')).toHaveCount(host.rows.filter((row) => row.kind === 'working').length)
+  await expect(f.locator('.entry').first()).toContainText('活跃')
+  expect(host.requests('batch')).toHaveLength(0)
+})
+
 test('lifecycle simulation is read-only, usage separates estimates and sends local date boundaries', async ({
   page,
   host,
@@ -959,6 +967,8 @@ test('lifecycle simulation is read-only, usage separates estimates and sends loc
   await navigate(f, '生命周期', '.forecast')
   await button(f, '365 天').click()
   await expect(f.getByText('未来 365 天')).toBeVisible()
+  await expect(f.locator('.forecast .deleting')).toContainText('预计删除')
+  await expect(f.locator('.stage-item.deleting')).toContainText('365 天')
   const multiplier = f.getByLabel('模拟半衰期倍数')
   await multiplier.press('ArrowRight')
   await expect(multiplier).toHaveValue('2.25')
@@ -1760,10 +1770,10 @@ test('role facts have a dedicated filtered and revocable management view', async
     await button(dialog, '加载更多').click()
     const last = dialog.locator('.role-fact').last()
     await expect(last).toContainText('书签 24')
-    await button(last, '归档').click()
-    await button(f.getByRole('dialog', { name: '归档', exact: true }), '归档').click()
-    await expect(last).toContainText('已归档')
-    await expect(dialog.locator('.role-fact')).toHaveCount(25)
+    await button(last, '删除').click()
+    await button(f.getByRole('dialog', { name: '彻底删除', exact: true }), '彻底删除').click()
+    await expect(dialog.locator('.role-fact')).toHaveCount(24)
+    await expect(last).toContainText('书签 23')
     await button(dialog, '关闭').click()
   } finally {
     release()

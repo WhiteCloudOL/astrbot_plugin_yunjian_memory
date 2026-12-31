@@ -1,6 +1,6 @@
 """Report committed memory writes and completed retrievals through AstrBot."""
 
-from collections import deque
+from collections import Counter, deque
 from time import time
 from typing import Literal
 
@@ -17,6 +17,23 @@ _STAGES = {
     "重排序": "rerank",
     "模型校验": "verification",
     "联合选择": "selection",
+}
+_REJECTIONS = {
+    "语义与其他候选区分度不足": "semantic_tie",
+    "只有相关话题，未提供所问的值": "missing_value",
+    "主题相关，未覆盖所问属性": "missing_attribute",
+    "未覆盖关键线索": "missing_terms",
+    "只有局部重合，证据不足": "partial_match",
+    "缺少所问人物的依据": "missing_subject",
+    "仅人物匹配，缺少所问事项的依据": "subject_only",
+    "休眠记录缺少强语义或多项精确匹配": "dormant",
+    "相关性不足": "weak",
+    "超出预算": "budget",
+    "现行事实冲突，暂不采用": "conflict",
+    "未通过证据校验": "review",
+    "已有覆盖更多线索的证据": "covered",
+    "重复或同一版本链": "duplicate",
+    "新增信息不足": "redundant",
 }
 
 
@@ -105,6 +122,15 @@ class ActivityLog:
                 f" elapsed_ms={result['elapsed_ms']:.1f}"
                 f" vector_candidates={len(result.get('paths', {}).get('语义', ()))}"
             )
+            rejects = Counter(
+                _REJECTIONS.get(c.get("reason", ""), "other")
+                for c in result["candidates"]
+                if not c.get("reason", "").endswith("命中")
+            )
+            if rejects:
+                summary += " filtered=" + ",".join(
+                    f"{k}:{n}" for k, n in rejects.most_common()
+                )
         logger.info(summary)
         stages, cache = result["stages"], result["cache"]
         if len(stages) == 1 and not result["degraded"]:

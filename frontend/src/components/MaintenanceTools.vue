@@ -206,10 +206,7 @@ function locate(key: string) {
             <dd>{{ data.schema_version }}</dd>
             <template v-if="data.role_life"
               ><dt>角色生活事实</dt>
-              <dd>
-                {{ numberText(data.role_life.active ?? 0) }} 条 · 归档
-                {{ numberText(data.role_life.archived ?? 0) }} 条
-              </dd></template
+              <dd>{{ numberText(data.role_life.active ?? 0) }} 条</dd></template
             >
             <dt>完整性检查</dt>
             <dd>

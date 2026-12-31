@@ -66,6 +66,7 @@ def connect(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
 
 def initialize(path: Path, extract_retries: int = DEFAULTS["extract_retries"]) -> bool:
     """Check a current database or atomically initialize an empty store."""
+    from .maintenance import purge_archives
     from .queue import recover
     from .recall.schema import install
     from .role_life import install as install_role_life
@@ -107,6 +108,7 @@ def initialize(path: Path, extract_retries: int = DEFAULTS["extract_retries"]) -
                 "CREATE INDEX IF NOT EXISTS jobs_recent ON jobs(updated_at DESC,id DESC)"
             )
             fts = install(db)
+            purge_archives(db, time.time())
             recover(db, time.time(), extract_retries)
             db.execute("DELETE FROM decisions")
             db.commit()

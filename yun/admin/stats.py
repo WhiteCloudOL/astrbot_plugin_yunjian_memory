@@ -11,8 +11,9 @@ from ..providers import TASKS
 from ..recall.text import estimate_info
 from ..records import Config, Row, present
 from ..write import KINDS
+from ..write.lifecycle import deadline_sql, retention_days
 from . import forms as f
-from .library import state_sql
+from .library import state_sql, visible_sql
 from .network import PEOPLE
 
 
@@ -205,8 +206,8 @@ def overview(
     """
     if not access.admin or not access.valid:
         raise PermissionError
-    clause, args = access.sql()
     now = datetime.now()
+    clause, args = visible_sql(access, config, now.timestamp())
     today = now.replace(hour=0, minute=0, second=0, microsecond=0)
     start = today - timedelta(days=13)
     days = {
@@ -236,12 +237,16 @@ def overview(
                 {k: r[k] for k in ("recalls", "hits", "tokens", "latency_ms")}
             )
     state, params = state_sql(config, now.timestamp())
-    hist = dict(
-        conn.execute(
-            f"SELECT {state} AS projected,count(*) FROM memories m WHERE {clause} GROUP BY projected",
-            [*params, *args],
-        ).fetchall()
-    )
+    future, forecast_args = state_sql(config, now.timestamp() + 30 * 86400)
+    hist: Counter[str] = Counter()
+    forecast: Counter[str] = Counter()
+    for current, later, count in conn.execute(
+        f"SELECT {state} AS projected, {future} AS later, count(*) "
+        f"FROM memories m WHERE {clause} GROUP BY projected,later",
+        [*params, *forecast_args, *args],
+    ):
+        hist[current] += count
+        forecast[later] += count
     if people_count is None:
         people_count = conn.execute(
             f"SELECT count(*) FROM (SELECT 1 FROM ({PEOPLE}) a JOIN memories m ON m.id=a.id "
@@ -283,7 +288,10 @@ def overview(
     latest = days[today.date().isoformat()]
     return {
         **diagnostics(conn, config, brief=brief),
-        **{k: hist.get(k, 0) for k in ("active", "fading", "dormant", "archived")},
+        **{k: hist.get(k, 0) for k in ("active", "fading", "dormant")},
+        "deleting": forecast["deleted"],
+        "fading_30d": forecast["fading"],
+        "dormant_30d": forecast["dormant"],
         "total": sum(hist.values()),
         "people": people_count,
         "today_new": latest["new"],
@@ -319,17 +327,26 @@ def lifecycle(
     """Simulate future thresholds using the same half-life and cap as the writer."""
     if not access.valid or not access.admin:
         raise PermissionError
-    clause, args = access.sql()
     now = time.time()
+    clause, args = visible_sql(access, config, now)
     at = now + days * 86400
-    state, params = state_sql(config, at, forecast=days > 0)
+    state, params = state_sql(config, at)
     counts = dict(
         conn.execute(
             f"SELECT {state} AS projected,count(*) FROM memories m WHERE {clause} GROUP BY projected",
             [*params, *args],
         ).fetchall()
     )
-    upcoming = []
+    deadline, durations = deadline_sql(config)
+    upcoming = [
+        present(r, config, now)
+        for r in conn.execute(
+            f"SELECT m.*,({deadline}) AS deadline FROM memories m WHERE {clause} "
+            "AND deadline<=? ORDER BY deadline,m.id LIMIT 12",
+            [*durations, *args, at],
+        )
+        if access.allows(r)
+    ]
     curves = []
     for kind in KINDS:
         base = config["half_" + kind]
@@ -339,22 +356,9 @@ def lifecycle(
                 "half_life": base,
                 "fading_days": base,
                 "dormant_days": base * 3,
-                "archive_days": base * 5,
+                "retention_days": retention_days(kind, config),
             }
         )
-        lifetime = "max(1,min(stability,?))*?"
-        upcoming.extend(
-            dict(r)
-            for r in conn.execute(
-                f"SELECT m.*,reinforced_at+{lifetime} AS deadline FROM memories m WHERE {clause} "
-                "AND kind=? AND pinned=0 AND state IN ('active','fading','dormant') "
-                "AND deadline>? AND deadline<=? AND (valid_to IS NULL OR valid_to>deadline) "
-                "ORDER BY deadline LIMIT 12",
-                [config["max_stability"], 5 * base * 86400, *args, kind, now, at],
-            )
-            if access.allows(r)
-        )
-    upcoming.sort(key=lambda r: r["deadline"])
     protected = [
         present(r, config)
         for r in conn.execute(
@@ -369,9 +373,11 @@ def lifecycle(
         "curves": curves,
         "jobs": jobs(conn),
         "protected": protected,
-        "upcoming": [present(r, config) for r in upcoming[:12]],
+        "upcoming": upcoming,
+        "historical": counts.get("expired", 0) + counts.get("superseded", 0),
         "forecast": {
-            k: counts.get(k, 0) for k in ("active", "fading", "dormant", "archived")
+            **{k: counts.get(k, 0) for k in ("active", "fading", "dormant")},
+            "deleting": counts.get("deleted", 0),
         },
     }
 

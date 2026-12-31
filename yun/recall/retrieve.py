@@ -358,7 +358,7 @@ def hydrate(
     docs = {h.doc for hits in paths.values() for h in hits}
     if not docs or not access.valid:
         return {}
-    clause, args = query.where(access, now)
+    clause, args = query.where(access, now, config)
     marks = ",".join("?" for _ in docs)
     # NOT INDEXED keeps rowid lookups available and prevents an audience
     # range scan for a large IN list of already bounded candidate IDs.
@@ -373,8 +373,6 @@ def hydrate(
             continue
         state = lifecycle(item, now, config)
         if state in {"superseded", "expired"} and not query.historical:
-            continue
-        if state == "archived" and not query.archive:
             continue
         if state == "deleted" or not (body := clean(item["text"])):
             continue

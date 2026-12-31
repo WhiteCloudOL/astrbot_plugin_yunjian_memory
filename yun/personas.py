@@ -155,8 +155,8 @@ def options(
         ("profiles", "count(*) profiles, sum(binding<>'') linked"),
         (
             "role_life",
-            "sum(state IN ('active','archived')) role_facts, max(updated_at) role_modified, "
-            "group_concat(DISTINCT CASE WHEN state IN ('active','archived') THEN host_key END) role_hosts",
+            "sum(state='active') role_facts, max(updated_at) role_modified, "
+            "group_concat(DISTINCT CASE WHEN state='active' THEN host_key END) role_hosts",
         ),
     ):
         for row in conn.execute(

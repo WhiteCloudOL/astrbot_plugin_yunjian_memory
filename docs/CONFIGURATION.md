@@ -126,7 +126,7 @@ AstrBot 原生配置、云笺[配置向导](zh/webui.md#配置向导)和参数�
 | --- | --- |
 | 关闭 | 不记录写入或召回活动。后台处理照常运行，启动、警告和错误日志仍由宿主管理 |
 | 标准（默认） | 每次成功提交的写入操作或批次一行，每次实际召回一行。包括零命中，不包括跳过的闲聊 |
-| 详细 | 写入增加新增、修订、重复合并计数。召回增加候选数、预算与检索耗时 |
+| 详细 | 写入增加新增、修订、重复合并计数。召回增加候选数、预算、耗时与过滤原因计数 |
 
 在 AstrBot 日志中筛选 `YunJian write` 或 `YunJian recall`。下面是两条例子。
 
@@ -181,7 +181,7 @@ YunJian recall source=chat hits=1 injected_est_tokens=85
 
 ## 数据保留与备份
 
-调整后请核对下一轮清理的影响。**立即备份** 和 **恢复** 在 **设置 → 维护与备份**，模型和名单需要另行[导出配置](BACKUP_AND_RESTORE.md)。
+固定记忆、人物资料、核心记忆和待完成的约定持续保留。摘要按入库时间计时，其他普通记忆按入库与最近一次有效强化中较晚的时间计时。缩短期限后，到期记录会退出检索并在下一轮维护时删除。请在[生命周期](FORGETTING.md)核对影响。**立即备份** 和 **恢复** 在 **设置 → 维护与备份**，模型和名单需要另行[导出配置](BACKUP_AND_RESTORE.md)。
 
 | 参数 | 默认值与范围 | 效果 |
 | --- | --- | --- |
@@ -189,7 +189,10 @@ YunJian recall source=chat hits=1 injected_est_tokens=85
 | `retention.evidence_days` | 60 天，1–3,650 | 已处理消息用于去重和撤回的来源标识 |
 | `retention.evidence_limit` | 50,000 条，100–1,000,000 | 来源标识和暂存消息合计，优先清理较早的已处理标识 |
 | `retention.pending_days` | 7 天，1–30 | 从发言起计算，仍受来源保留期和数量限制。终态失败最多 128 个且不超过 `queue_limit` |
-| `retention.summary_days` | 180 天，7–3,650 | 普通情景摘要保留期，固定记录例外 |
+| `retention.summary_days` | 180 天，7–3,650 | 按入库时间计算普通摘要保留期 |
+| `retention.transient_days` | 30 天，7–3,650 | 临时记忆和状态 |
+| `retention.experience_days` | 365 天，7–3,650 | 经历、情绪和已结束的约定 |
+| `retention.knowledge_days` | 3,650 天，7–3,650 | 事实、偏好、关系和重要记忆 |
 | `retention.usage_days` | 30 天，1–365 | 任务用量统计保留期 |
 | `retention.maintenance_hours` | 6 小时，1–168 | 常规维护执行间隔 |
 | `retention.backup_hours` | 24 小时，0–720 | 自动备份间隔，0 停用 |

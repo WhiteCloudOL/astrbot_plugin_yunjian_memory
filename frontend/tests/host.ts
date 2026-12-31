@@ -3,7 +3,7 @@ import { extname, resolve, sep } from 'node:path'
 import { expect, type Page, type Frame, type Locator } from '@playwright/test'
 import { identityOf } from '../src/format'
 import type { Detail, Memory, Model, Routes } from '../src/types'
-import { demoSettings, exampleGraph, jobs, labResult, models, person, sample, trend } from './examples'
+import { demoSettings, exampleGraph, jobs, labResult, models, now, person, sample, trend } from './examples'
 
 export async function pick(trigger: Locator, value: string) {
   await trigger.click()
@@ -180,7 +180,9 @@ export class Sandbox {
           active: this.rows.length ? (this.large ? 99496 : 486) : 0,
           fading: this.rows.length ? 172 : 0,
           dormant: this.rows.length ? 126 : 0,
-          archived: this.rows.length ? 68 : 0,
+          deleting: this.rows.length ? 16 : 0,
+          fading_30d: this.rows.length ? 185 : 0,
+          dormant_30d: this.rows.length ? 159 : 0,
           people: this.rows.length ? 12 : 0,
           today_new: this.rows.length ? 15 : 0,
           today_hits: this.rows.length ? 32 : 0,
@@ -286,8 +288,6 @@ export class Sandbox {
         if (row) {
           if (request.body.action === 'delete')
             this.roleFacts = this.roleFacts.filter((item) => item !== row)
-          else if (request.body.action === 'archive') row.state = 'archived'
-          else if (request.body.action === 'restore') row.state = 'active'
           else row.visibility = 'character'
         }
         return { message: '角色事实已更新' }
@@ -302,7 +302,10 @@ export class Sandbox {
           (m) =>
             (!f.q || m.text.includes(f.q)) &&
             (!f.kind || f.kind === m.kind) &&
-            (!f.state || m.state === f.state) &&
+            (!f.state ||
+              (f.state === 'deleting'
+                ? m.deadline != null && m.deadline > now && m.deadline <= now + 30 * 86400
+                : m.state === f.state)) &&
             (!f.persona_id || f.persona_id === m.persona_id) &&
             (!f.ids || f.ids.includes(m.id)),
         )
@@ -343,8 +346,6 @@ export class Sandbox {
         if (action === 'delete') this.rows = this.rows.filter((row) => !ids.includes(row.id))
         else
           for (const m of this.rows.filter((row) => ids.includes(row.id))) {
-            if (action === 'archive') m.state = 'archived'
-            if (action === 'restore') m.state = 'active'
             if (action === 'pin' || action === 'unpin') m.pinned = action === 'pin'
           }
         return { count: ids.length }
@@ -444,12 +445,13 @@ export class Sandbox {
               half_life: h,
               fading_days: h,
               dormant_days: Number(h) * 3,
-              archive_days: Number(h) * 5,
+              retention_days: k === 'half_summary' ? 180 : 365,
             })),
           upcoming: recent.slice(0, 2).map((m) => ({ ...m, deadline: m.event_at + 12 * 86400 })),
           protected: recent.slice(3, 4),
           jobs,
-          forecast: { active: 408, fading: 185, dormant: 159, archived: 100 },
+          historical: 84,
+          forecast: { active: 408, fading: 185, dormant: 159, deleting: 16 },
         }
       case 'usage': {
         const sum = (k: keyof Omit<(typeof trend)[number], 'day'>) =>

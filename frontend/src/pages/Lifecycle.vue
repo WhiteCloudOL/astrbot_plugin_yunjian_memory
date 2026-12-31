@@ -3,7 +3,7 @@ import Choice from '../components/Choice.vue'
 
 import { computed, ref, watch } from 'vue'
 import {
-  Archive,
+  CalendarMinus,
   CalendarClock,
   ChartSpline,
   Clock3,
@@ -32,7 +32,8 @@ const curve = computed(
 const simulation = computed(() => {
   const half = curve.value?.half_life
   if (!half) return null
-  const t = Array.from({ length: 61 }, (_, i) => (days.value * i) / 60)
+  const span = Math.min(days.value, curve.value?.retention_days ?? days.value)
+  const t = Array.from({ length: 61 }, (_, i) => (span * i) / 60)
   const base = t.map((n) => 100 * 2 ** (-n / half))
   const boost = t.map((n) => 100 * 2 ** (-n / (half * multiplier.value)))
   return {
@@ -46,12 +47,16 @@ const simulation = computed(() => {
         dashed: true,
       },
     ],
+    span,
     remaining: base[60] / 100,
     reinforced: boost[60] / 100,
   }
 })
 const total = computed(() =>
-  Object.values(lifecycle.value?.forecast || {}).reduce((a: number, b: number) => a + b, 0),
+  Object.values(lifecycle.value?.forecast || {}).reduce(
+    (a: number, b: number) => a + b,
+    lifecycle.value?.historical ?? 0,
+  ),
 )
 const milestones = computed(
   () =>
@@ -59,10 +64,14 @@ const milestones = computed(
       { state: 'active', time: 0 },
       { state: 'fading', time: curve.value?.fading_days ?? null },
       { state: 'dormant', time: curve.value?.dormant_days ?? null },
-      { state: 'archived', time: curve.value?.archive_days ?? null },
     ] as const,
 )
 const jobs = computed(() => lifecycle.value?.jobs ?? [])
+function threshold(base: number | null, factor: number) {
+  if (!base) return '现在'
+  const ttl = curve.value?.retention_days
+  return ttl && base * factor >= ttl ? '已到保留期' : dayText(base * factor)
+}
 function setDay(n: number) {
   if (n === days.value) return
   days.value = n
@@ -75,7 +84,7 @@ watch([changed, refreshing], () => void lifecycle.run(true))
     <header class="page-head">
       <div>
         <h1>遗忘与生命周期</h1>
-        <p>模拟自然衰减，检查哪些记忆即将归档。模拟不会更新实际数据</p>
+        <p>查看记忆如何随时间淡化，提前确认即将删除的内容</p>
       </div>
       <UiButton class="btn" type="button" @click="go('settings', { setting: 'half_' + kind })">
         <SlidersHorizontal />调整半衰期
@@ -103,14 +112,20 @@ watch([changed, refreshing], () => void lifecycle.run(true))
         </header>
         <dl class="counts" :aria-busy="lifecycle.busy">
           <div v-for="(n, state) of lifecycle.value.forecast" :key="state" :class="state">
-            <dt><i class="dot" />{{ states[state] }}</dt>
+            <dt><i class="dot" />{{ state === 'deleting' ? '预计删除' : states[state] }}</dt>
             <dd>
               <b>{{ lifecycle.busy ? '…' : numberText(n) }}</b>
               <span v-if="total && !lifecycle.busy">{{ percent(n / total, 1) }}</span>
             </dd>
           </div>
         </dl>
-        <p class="hint">按全库当前记忆预测，不含届时已失效的记录。下方模拟不改变预测结果。</p>
+        <p class="hint">
+          按当前 {{ numberText(total) }} 条记忆推算第
+          {{ days }} 天的状态。预计删除包括这段时间内到期的记忆。<template v-if="lifecycle.value.historical"
+            >另有
+            {{ numberText(lifecycle.value.historical) }} 条已失效或已替代的记忆仍在保留期内。</template
+          >实际结果会随新增、强化和固定变化
+        </p>
       </section>
       <div class="grid top">
         <section class="panel stack simulator">
@@ -158,9 +173,13 @@ watch([changed, refreshing], () => void lifecycle.run(true))
                 :aria-valuetext="numberText(multiplier, 2) + ' 倍'"
               />
               <p>
-                第 {{ days }} 天的基础活跃度为
+                {{
+                  simulation.span >= (curve?.retention_days ?? Infinity)
+                    ? '到期前'
+                    : '第 ' + simulation.span + ' 天'
+                }}的基础活跃度为
                 <strong class="accent">{{ percent(simulation.remaining) }}</strong>，模拟强化后为
-                <strong class="success">{{ percent(simulation.reinforced) }}</strong>。
+                <strong class="success">{{ percent(simulation.reinforced) }}</strong>
               </p>
             </div>
           </template>
@@ -175,23 +194,44 @@ watch([changed, refreshing], () => void lifecycle.run(true))
             <div class="stage-title"><span>记忆状态</span><span>基础时间</span><span>模拟强化后</span></div>
             <div class="stage-item" v-for="row in milestones" :key="row.state" :class="row.state">
               <b><i class="dot" />{{ states[row.state] }}</b>
-              <span>{{ row.time === 0 ? '现在' : dayText(row.time) }}</span>
-              <strong>{{ row.time === 0 ? '现在' : dayText(row.time && row.time * multiplier) }}</strong>
+              <span>{{ threshold(row.time, 1) }}</span>
+              <strong>{{ threshold(row.time, multiplier) }}</strong>
+            </div>
+            <div class="stage-item deleting">
+              <b><i class="dot" />到期删除</b>
+              <span>{{ curve.retention_days ? dayText(curve.retention_days) : '持续保留' }}</span>
+              <strong>{{ curve.retention_days ? dayText(curve.retention_days) : '持续保留' }}</strong>
             </div>
           </div>
           <p class="hint">
-            从上一次有效强化开始估算，假设之后不再互动。实际时间还取决于稳定性上限、有效期与固定状态。
+            半衰期倍数只影响淡化和休眠。摘要从入库时起算保留期，其他类型从入库或最近一次有效强化起算。固定记忆、待完成的约定、核心记忆与人物资料持续保留
           </p>
         </section>
       </div>
       <div class="grid two">
         <section class="panel">
           <header class="panel-head">
-            <h2><Archive />即将归档</h2>
-            <UiButton class="link" type="button" @click="go('memories', { filters: { state: 'dormant' } })">
-              查看休眠记录
+            <h2><CalendarMinus />即将删除</h2>
+            <UiButton
+              v-if="days === 30"
+              class="link"
+              type="button"
+              @click="go('memories', { filters: { state: 'deleting' } })"
+            >
+              查看 30 天内全部
+            </UiButton>
+            <UiButton
+              v-else
+              class="link"
+              type="button"
+              @click="go('settings', { setting: 'summary_days' })"
+            >
+              调整保留期
             </UiButton>
           </header>
+          <p v-if="lifecycle.value.upcoming.length" class="hint">
+            按删除时间列出最早的 {{ lifecycle.value.upcoming.length }} 条，打开详情可固定需要保留的记忆
+          </p>
           <MemoryLinks
             v-if="lifecycle.value.upcoming.length"
             :items="lifecycle.value.upcoming"
@@ -199,7 +239,12 @@ watch([changed, refreshing], () => void lifecycle.run(true))
             owner
             deadline
           />
-          <State v-else compact title="暂无即将归档的记忆" hint="归档后仍可在明确回忆过去时查找" />
+          <State
+            v-else
+            compact
+            title="暂无即将删除的记忆"
+            :hint="'未来 ' + days + ' 天内没有记忆到达保留期限'"
+          />
         </section>
         <section class="panel">
           <header class="panel-head">
@@ -279,9 +324,9 @@ watch([changed, refreshing], () => void lifecycle.run(true))
   --ink: var(--purple);
   --paper: var(--purple-bg);
 }
-.archived {
-  --ink: var(--blue);
-  --paper: var(--blue-bg);
+.deleting {
+  --ink: var(--red);
+  --paper: var(--red-bg);
 }
 .counts > div {
   background: color-mix(in srgb, var(--paper) 82%, var(--surface));

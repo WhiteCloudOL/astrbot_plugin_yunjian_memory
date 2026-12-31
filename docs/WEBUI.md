@@ -28,7 +28,7 @@
 | 人物 | 核对账号和共同经历 | [人物档案](images/people.webp) |
 | 图谱 | 查人物、群聊与事件的联系 | [浅色](images/graph.webp) · [深色](images/graph-dark.webp) |
 | 召回实验室 | 模拟提问，查看回答前可用的线索 | [实验结果](images/lab.webp) |
-| 生命周期 | 预测淡化和归档时间 | [衰减模拟](images/lifecycle-dark.webp) |
+| 生命周期 | 预测淡化、休眠和到期删除时间 | [衰减模拟](images/lifecycle-dark.webp) |
 | 用量 | 看模型调用、延迟和缓存 | [用量与性能](images/usage-dark.webp) · [供应商缓存](images/cache.webp) |
 | 设置 | 选策略、核对改动、备份 | [策略预设](images/settings-dark.webp) · [保存前检查](images/settings-review.webp) · [维护](images/maintenance.webp) |
 

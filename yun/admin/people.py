@@ -11,7 +11,7 @@ from ..config import DEFAULTS
 from ..records import Config, Row, present
 from ..write import clean
 from . import forms as f
-from .library import state_sql
+from .library import state_sql, visible_sql
 from .network import PEOPLE, participants
 from .network import graph as graph
 
@@ -80,8 +80,8 @@ def people(
     """Page by real identity, keeping same-nickname users and personas separate."""
     if not access.admin or not access.valid:
         raise PermissionError
-    clause, args = access.sql()
     now = time.time()
+    clause, args = visible_sql(access, config, now)
     projection = state_sql(config, now)
     if data.persona_id:
         clause += " AND m.persona_id=?"
@@ -131,7 +131,8 @@ def person(
     """Project facts, relationships and activity from the profile's verified sources."""
     if not access.admin or not access.valid:
         raise PermissionError
-    clause, args = access.sql()
+    now = time.time()
+    clause, args = visible_sql(access, config, now)
     rows = [
         r
         for r in conn.execute(
@@ -145,7 +146,6 @@ def person(
     if not rows:
         raise ValueError("未找到人物记录")
     source = replace(Identity.from_row(rows[0]), user_id=who.user_id)
-    now = time.time()
     state, params = state_sql(config, now)
     memories = [present(r, config, now) for r in rows]
     relations = [

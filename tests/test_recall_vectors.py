@@ -243,6 +243,41 @@ async def test_all_presets_combine_local_and_semantic_recall_without_reindexing(
     ("question", "nearby", "answer"),
     [
         (
+            "摄影社一共有多少成员？",
+            "摄影社的成员下午三点集合",
+            "摄影社有二十五名成员",
+        ),
+        (
+            "一共有几位嘉宾？",
+            "嘉宾们在三点讨论了三个话题",
+            "本次有七位嘉宾",
+        ),
+        (
+            "小雨租了几顶帐篷？",
+            "小雨计划去山里租帐篷",
+            "小雨租了三顶帐篷",
+        ),
+        (
+            "小雨给围巾缝过几针？",
+            "小雨喜欢缝围巾",
+            "小雨给围巾补了六针",
+        ),
+        (
+            "河畔的照片用哪款相机拍的？",
+            "河畔的照片拍到了秋天的晚霞",
+            "河畔的照片用青竹 X200 拍摄",
+        ),
+        (
+            "林晓的相机是什么牌子？",
+            "林晓的相机刚刚换了电池",
+            "林晓的相机用的是佳能",
+        ),
+        (
+            "乔木的鼠标是什么牌子？",
+            "乔木的鼠标没电了",
+            "乔木一直用雷蛇鼠标",
+        ),
+        (
             "修相机的师傅叫什么名字？",
             "小云去修相机，师傅清洁了传感器",
             "修相机的师傅叫林川",
@@ -285,6 +320,84 @@ async def test_light_requires_the_requested_detail_even_with_a_perfect_vector_ma
         await engine.index_batch()
         hit = await engine.search(access, question, excluded=(first,))
         assert [item["id"] for item in hit["selected"]] == [second]
+    finally:
+        await engine.stop()
+
+
+async def test_matching_a_name_cannot_substitute_for_the_requested_event(db):
+    pytest.importorskip("numpy")
+    engine = RecallEngine(db, AxisModel(), {**DEFAULTS, "embedding_provider": "test"})
+    try:
+
+        def store(c, actor, text):
+            message = source(c, ME, text, text, time.time() - 1, processed=True)
+            return remember(
+                c,
+                ME,
+                Draft(text, "episode", (message.id,), subject_name=actor),
+                DEFAULTS,
+            )
+
+        await db.write(lambda c: store(c, "青竹", "青竹常在周末去书店看小说"))
+        await db.write(lambda c: store(c, "林叶", "林叶在市里的游泳比赛中获得亚军"))
+        await engine.index_batch()
+        query = "青竹的游泳比赛成绩怎么样？"
+        assert not (await engine.search(OWN, query, mode="hybrid"))["selected"]
+        actual = await db.write(
+            lambda c: store(c, "青竹", "青竹参加游泳比赛，最后进入了决赛")
+        )
+        hit = await engine.search(OWN, query, mode="hybrid")
+        assert [m["id"] for m in hit["selected"]] == [actual]
+    finally:
+        await engine.stop()
+
+
+async def test_parallel_names_exclude_other_titles_by_the_same_author(db):
+    pytest.importorskip("numpy")
+    works = (
+        "青竹的短篇叫《北风》",
+        "斜月的新书定名为《春雨》",
+        "斜月写的小工具叫《蓝叶》",
+    )
+
+    class Titles(AxisModel):
+        async def embed(self, texts, *, query, **kwargs):
+            if query:
+                return [[1, 0] for _ in texts]
+            similarities = dict(zip(works, (0.83, 0.65, 0.48), strict=True))
+            scores = (similarities[text] for text in texts)
+            return [[x, (1 - x * x) ** 0.5] for x in scores]
+
+    engine = RecallEngine(db, Titles(), {**DEFAULTS, "embedding_provider": "test"})
+    try:
+        ids = await db.write(lambda c: [add(c, str(i), s) for i, s in enumerate(works)])
+        await engine.index_batch()
+        result = await engine.search(
+            OWN, "青竹的短篇和斜月的小说分别叫什么？", mode="hybrid"
+        )
+        assert {r["id"] for r in result["selected"]} == set(ids[:2])
+    finally:
+        await engine.stop()
+
+
+async def test_dormant_matches_need_independent_clues_when_vectors_are_tied(db):
+    pytest.importorskip("numpy")
+
+    class Tied(AxisModel):
+        async def embed(self, texts, *, query, **kwargs):
+            return [[1, 0] if query else [0.6, 0.8] for _ in texts]
+
+    engine = RecallEngine(db, Tied(), {**DEFAULTS, "embedding_provider": "test"})
+    try:
+        expected = await db.write(lambda c: add(c, "pass", "展馆在北门出售周末套票"))
+        await db.write(lambda c: add(c, "name", "博物馆对外征集藏品"))
+        await db.write(lambda c: add(c, "other", "周六中午练习手写字"))
+        await engine.index_batch()
+        now = time.time() + DEFAULTS["half_fact"] * 3.1 * 86400
+        result = await engine.search(
+            OWN, "博物馆附近的展馆怎么买套票？", mode="hybrid", now=now
+        )
+        assert [x["id"] for x in result["selected"]] == [expected]
     finally:
         await engine.stop()
 

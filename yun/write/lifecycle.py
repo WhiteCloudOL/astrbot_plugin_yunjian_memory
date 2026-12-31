@@ -5,11 +5,24 @@ from collections.abc import Mapping
 from datetime import date
 from typing import Any
 
+from ..config import DEFAULTS
 from .types import HALF_LIVES, Settings
 
 _DAY = 86_400
 _CREDIT = {"mention": 0.8, "confirm": 1.2, "recall": 0.45, "remember": 1.5, "use": 0.65}
 _FINAL = {"superseded", "expired", "deleted"}
+_RETENTION = {
+    "summary": "summary_days",
+    "working": "transient_days",
+    "status": "transient_days",
+    "episode": "experience_days",
+    "emotion": "experience_days",
+    "plan": "experience_days",
+    "preference": "knowledge_days",
+    "relation": "knowledge_days",
+    "important": "knowledge_days",
+    "fact": "knowledge_days",
+}
 
 
 def _number(value: Any, default: float) -> float:
@@ -60,18 +73,71 @@ def activity(row: Mapping[str, Any], now: float, config: Settings) -> float:
     return 2.0 ** (-age_days / half_life(row, config))
 
 
+def retention_days(kind: str, config: Settings) -> int | None:
+    """Return the retention period for an unprotected record of this type."""
+    if key := _RETENTION.get(kind):
+        return int(config.get(key, DEFAULTS[key]))
+    return None
+
+
+def deletion_at(row: Mapping[str, Any], config: Settings) -> float | None:
+    """Calculate when a record leaves both current and historical searches.
+
+    Args:
+        row: A memory with its stored creation and reinforcement times.
+        config: Validated retention durations in days.
+
+    Returns:
+        Unix deadline or None for protected records. The summary clock runs
+        from creation. Ordinary access never renews any clock.
+    """
+    kind = str(row.get("kind", ""))
+    days = retention_days(kind, config)
+    status = row.get("plan_status", "")
+    if (
+        not days
+        or row.get("pinned")
+        or row.get("created_at") is None
+        or (
+            row.get("state") != "superseded"
+            and (status in ("pending", "unknown") or (kind == "plan" and not status))
+        )
+    ):
+        return None
+    created = float(row["created_at"])
+    start = created if kind == "summary" else max(created, _anchor(row))
+    return start + days * _DAY
+
+
+def deadline_sql(config: Settings) -> tuple[str, list]:
+    """Return the SQL equivalent of deletion_at for the memories alias m."""
+    durations = " ".join(f"WHEN '{kind}' THEN ?" for kind in _RETENTION)
+    return (
+        "CASE WHEN m.pinned=1 OR (m.state<>'superseded' AND "
+        "(m.plan_status IN ('pending','unknown') OR (m.kind='plan' AND m.plan_status=''))) THEN NULL ELSE "
+        "(CASE WHEN m.kind='summary' THEN m.created_at ELSE max(m.created_at,m.reinforced_at) END)"
+        f"+(CASE m.kind {durations} END)*86400 END",
+        [retention_days(kind, config) for kind in _RETENTION],
+    )
+
+
+def retained_sql(config: Settings, now: float) -> tuple[str, list]:
+    """Filter due rows before applying any candidate or pagination limit."""
+    deadline, args = deadline_sql(config)
+    return f"coalesce(({deadline})>?,1)", [*args, now]
+
+
 def lifecycle(row: Mapping[str, Any], now: float, config: Settings) -> str:
-    """Project a lifecycle state without writing it or reviving archived data."""
+    """Project availability before the next maintenance pass runs."""
     state = str(row.get("state", "active"))
+    deadline = deletion_at(row, config)
+    if state == "archived" or (deadline is not None and deadline <= now):
+        return "deleted"
     if state in _FINAL:
         return state
     if _number(row.get("valid_to"), math.inf) <= now:
         return "expired"
-    if state == "archived":
-        return state
     retained = activity(row, now, config)
-    if retained <= 0.03125:
-        return "archived"
     if retained <= 0.125:
         return "dormant"
     if retained <= 0.5:
@@ -123,11 +189,9 @@ def reinforce(
     gain = weight * (0.2 + 0.8 * spacing) * (1.0 if crossed_day else 0.5)
     stability = min(maximum, current + gain * room / math.sqrt(1.0 + count))
     result: dict[str, Any] = {
+        "state": "active",
         "reinforced_at": now,
         "stability": stability,
         "reinforcements": count + 1,
     }
-    # An explicit archive is a visibility choice. Recovery is a separate action.
-    if row.get("state") != "archived" or row.get("manual_archive") == 0:
-        result["state"] = "active"
     return result

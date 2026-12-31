@@ -215,7 +215,7 @@ async def test_role_output_never_cuts_off_the_actual_outcome(timeline):
     assert not await recall("你试烧陶瓷的结果呢？", budget=count_tokens(full) - 40)
 
 
-async def test_role_revision_ownership_archive_restore_and_tombstone(tmp_path):
+async def test_role_revision_ownership_restore_and_tombstone(tmp_path):
     db = Database(tmp_path)
     await db.open()
     record, adapter, mem, role, fact = await fixture(db)
@@ -298,17 +298,13 @@ async def test_role_revision_ownership_archive_restore_and_tombstone(tmp_path):
         backups = Backups(db, mem.config)
         old = await backups.create()
         [item] = (await db.read(lambda c: role_life.listing(c)))["items"]
-        await db.write(
-            lambda c: role_life.administer(c, receipt, 3, item["updated_at"], "archive")
-        )
-        assert not await recall()
-        assert not await db.read(
-            lambda c: c.execute("SELECT 1 FROM role_life_terms").fetchone()
-        )
-        [item] = (await db.read(lambda c: role_life.listing(c)))["items"]
-        await db.write(
-            lambda c: role_life.administer(c, receipt, 3, item["updated_at"], "restore")
-        )
+        for obsolete in ("archive", "restore"):
+            with pytest.raises(ValueError):
+                await db.write(
+                    lambda c, action=obsolete: role_life.administer(
+                        c, receipt, 3, item["updated_at"], action
+                    )
+                )
         assert "玻璃杯" in await recall()
         # Same name rebuilt: no access and no new record using the historical key.
         record.created_at += timedelta(seconds=1)
@@ -333,6 +329,9 @@ async def test_role_revision_ownership_archive_restore_and_tombstone(tmp_path):
             == result
         )
         await backups.restore(old)
+        assert not await db.read(
+            lambda c: c.execute("SELECT 1 FROM role_life_terms").fetchone()
+        )
         assert not (await db.read(lambda c: role_life.listing(c)))["items"]
         assert await db.read(
             lambda c: tuple(

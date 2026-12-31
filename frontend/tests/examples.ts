@@ -15,7 +15,7 @@ import {
   type Values,
 } from '../src/types'
 
-const now = Date.parse('2026-12-18T10:20:00+08:00') / 1000
+export const now = Date.parse('2026-12-18T10:20:00+08:00') / 1000
 const owners = [
   'mori',
   'ayun',
@@ -83,14 +83,13 @@ export function sample(i: number): Memory {
     kind,
     scope: 'default',
     visibility: 'default',
-    state:
-      i > 6 && i % 6 === 0
-        ? 'archived'
-        : i > 5 && i % 4 === 0
-          ? 'dormant'
-          : i % 4 === 2
-            ? 'fading'
-            : 'active',
+    deadline:
+      kind === 'working'
+        ? at + 30 * 86400
+        : kind === 'preference' && i % 8 !== 3
+          ? at + 3650 * 86400
+          : null,
+    state: i > 5 && i % 4 === 0 ? 'dormant' : i % 4 === 2 ? 'fading' : 'active',
     attribute: i === 0 ? 'preference.drink' : '',
     subject: 'self',
     value: i === 0 ? '无糖乌龙茶' : '',

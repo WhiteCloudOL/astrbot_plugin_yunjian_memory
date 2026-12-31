@@ -18,29 +18,49 @@ if TYPE_CHECKING:
 _DAY = 86400
 
 
-def _page(conn: sqlite3.Connection, last: int, now: float, config: Config) -> int:
+def _expire(conn: sqlite3.Connection, ids: list[int], now: float) -> None:
+    if not ids:
+        return
+    # Retention applies to this version alone. Family erasure would cascade
+    # through unrelated facts that happened to share a source window.
+    marks = ",".join("?" for _ in ids)
+    conn.execute(
+        "INSERT OR IGNORE INTO erasures SELECT 'retention',uid,? FROM memories "
+        f"WHERE id IN ({marks})",
+        (now, *ids),
+    )
+    conn.execute(f"DELETE FROM memories WHERE id IN ({marks})", ids)
+
+
+def purge_archives(conn: sqlite3.Connection, now: float) -> None:
+    """Retire legacy archives atomically with index installation on startup."""
+    while ids := [
+        r[0]
+        for r in conn.execute(
+            "SELECT id FROM memories WHERE state='archived' LIMIT 384"
+        )
+    ]:
+        _expire(conn, ids, now)
+
+
+def retention_page(
+    conn: sqlite3.Connection, last: int, now: float, config: Config
+) -> int:
+    """Project a bounded page and remove due rows, returning the resume ID."""
     rows = conn.execute(
-        "SELECT id,kind,state,valid_to,reinforced_at,stability,pinned,manual_archive,created_at "
+        "SELECT id,kind,state,valid_to,reinforced_at,stability,pinned,plan_status,created_at "
         "FROM memories WHERE id>? ORDER BY id LIMIT 384",
         (last,),
     ).fetchall()
-    updates, summaries = [], []
+    updates, removed = [], []
     for record in rows:
-        row = dict(record)
-        if (
-            not row["pinned"]
-            and row["kind"] == "summary"
-            and row["created_at"] < now - config["summary_days"] * _DAY
-        ):
-            summaries.append((row["id"],))
-            continue
-        if row["state"] == "archived" and not row["manual_archive"]:
-            row["state"] = "active"
-        state = lifecycle(row, now, config)
-        if state != record["state"]:
-            updates.append((state, row["id"]))
+        state = lifecycle(dict(record), now, config)
+        if state == "deleted":
+            removed.append(record["id"])
+        elif state != record["state"]:
+            updates.append((state, record["id"]))
     conn.executemany("UPDATE memories SET state=? WHERE id=?", updates)
-    conn.executemany("DELETE FROM memories WHERE id=?", summaries)
+    _expire(conn, removed, now)
     return rows[-1]["id"] if len(rows) == 384 else 0
 
 
@@ -106,7 +126,9 @@ def prune_retained_data(conn: sqlite3.Connection, now: float, config: Config) ->
     return False
 
 
-def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) -> None:
+def _reconcile(
+    conn: sqlite3.Connection, pairs: list[tuple[int, int, float]], config: Config
+) -> None:
     # A high cosine alone can create a related-record link, never a merge.
     now = time.time()
     for i, j, score in pairs:
@@ -118,7 +140,9 @@ def _reconcile(conn: sqlite3.Connection, pairs: list[tuple[int, int, float]]) ->
                 (i, j, now, now),
             )
         ]
-        if len(items) != 2:
+        if len(items) != 2 or any(
+            lifecycle(row, now, config) == "deleted" for row in items
+        ):
             continue
         first, second = items
         if (
@@ -226,7 +250,7 @@ async def maintain(
     now = time.time()
     last = 0
     while True:
-        last = await db.write(lambda c, pos=last: _page(c, pos, now, config))
+        last = await db.write(lambda c, pos=last: retention_page(c, pos, now, config))
         if not last:
             break
         await asyncio.sleep(0)
@@ -264,7 +288,7 @@ async def maintain(
         if db.version != version:
             return
         if pairs:
-            _reconcile(conn, pairs)
+            _reconcile(conn, pairs, config)
         conn.execute(
             "INSERT OR REPLACE INTO maintenance VALUES('consolidated',?)",
             (str(ids[-1] if len(ids) == 20 else 0),),

@@ -172,7 +172,7 @@ withdrawal = await api.revoke_role_life_fact(
 | `unavailable` | `reason` 为 `role_changed`、`authorization_changed`、`role_or_capacity_changed`、`withdrawn` 或 `unknown_source` |
 
 - 改名或删除角色后，已知来源仍能用原 `persona_key`、`scope`、`source_world` 和 `source_id` 撤回。撤回或管理员删除会清空正文和词索引，保留版本及来源标识。该来源永久停止写入。恢复备份保留当前版本和撤回记录。
-- 归档停止召回，后续同步保留私聊限制。重载后先重新探测，持久凭据可核对重试结果。[控制台管理](#角色事实管理)
+- 后续同步保留私聊限制。重载后先重新探测，持久凭据可核对重试结果。[控制台管理](#角色事实管理)
 - 角色事实按记录本地时区和指定范围查询。仅问日记时引用日记。具体习惯从最近 14 个当地自然日每天最多取一条相关活动，预算不足跳过整条。提议、采纳、习惯和心情各需依据。
 - 角色事实有独立词索引，遵守账号、暂停、会话、隔离和联动限制。不会进入人物画像、聊天证据、图谱、用户来源查询或待办跟进。
 
@@ -245,7 +245,7 @@ if page and page["status"] == "ok" and page["next_cursor"]:
 | `plan_status` | 字符串或列表，支持 `pending`、`completed`、`cancelled`、`unknown` 和未设状态的空字符串 |
 | `event_at` | `{"start": 1800000000, "end": 1800086400}`，起点包含，终点不包含，允许单边范围。时间统一使用 Unix 秒 |
 | `ids` | 1–100 个正整数记录 ID，仍需提供精确来源 |
-| `include_dormant` | 默认关闭，开启时可包含授权范围内的休眠记录。过期、归档和被替换的版本始终排除 |
+| `include_dormant` | 默认关闭，开启时可包含授权范围内的休眠记录。到期、失效和被替换的版本始终排除 |
 | `include_participation` | 返回请求者自己的 `participation`，含 `is_owner`、`is_participant` 和可核实的发言时间 `said_at` |
 | `include_timing` | 返回 `time_precision` 和 `target_time`。可确认的计划给出 `{at, precision, timezone}`。`day` 只代表那一天，`minute` 表示具体时刻。缺少可靠时间时为 `unknown` 和 `null`，不要拿事件索引时间当提醒时间 |
 
@@ -352,7 +352,7 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 | `Identity` | 必填 `platform_id`、`adapter_id`、`bot_id`、`persona_id`、`user_id`。另有 `group_id`、`conversation_id`、`source_session_id`。每项最多 256 字 |
 | `Memory` | Identity 和 id、text、kind、scope、visibility、state、attribute、value、subject、subject_name、plan_status、source、event_at、created_at、updated_at、valid_from、valid_to（可 null）、reinforced_at、stability、reinforcements、importance、confidence、pinned（boolean）、activity、half_life（天，固定为 null）、revision |
 | `kind` | working、status、emotion、episode、preference、relation、important、core、fact、profile、plan、summary |
-| `state` | active、fading、dormant、archived、superseded、expired |
+| `state` | active、fading、dormant、superseded、expired。筛选值 `deleting` 返回未来 30 天到期的记录，条目保留实际状态 |
 | `scope` | default、persona_user、session、user、group、persona、bot、custom |
 | `visibility` | default、private、group、public、custom。由来源和范围派生 |
 | `plan_status` | 空串、pending、completed、cancelled、unknown |
@@ -392,7 +392,7 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 **`overview`** `{}`
 
 ```text
-{total, active, fading, dormant, archived, people, today_new, today_hits, avg_tokens, max_tokens, retrieval_mode, rerank_enabled,
+{total, active, fading, dormant, deleting, fading_30d, dormant_30d, people, today_new, today_hits, avg_tokens, max_tokens, retrieval_mode, rerank_enabled,
   default_scope, commands_enabled, window_sources:Identity[],
   latency_ms, cache_rate,
   db_bytes, index:Index, queue,
@@ -418,7 +418,7 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 | `memories` | [Filters](#filters) | `{items:Memory[],total,page,size,degraded:string[]}` |
 
 - **人格列表**。`slot` 是稳定标识，`name` 是最近的宿主名称。只有 `active=true` 可作目标。用 `version` 核对预览。
-- **生活事实**。`role_facts` 统计有效和已归档的角色生活事实。`role_targets` 列出当前可接续其中同一宿主来源的目标 `slot`。仅有生活事实的来源只能选列表内的其他人格。不同宿主之间绑定普通记忆时，生活事实仍归原宿主。
+- **生活事实**。`role_facts` 统计有效的角色生活事实。`role_targets` 列出当前可接续其中同一宿主来源的目标 `slot`。仅有生活事实的来源只能选列表内的其他人格。不同宿主之间绑定普通记忆时，生活事实仍归原宿主。
 - **绑定**。`source` 与 `target` 使用不同的 `slot`。若目标已有数据，包括只有角色生活事实的情况，传 `keep_separate=true`，目标旧数据保留为「未绑定」。权限、记忆和来源仍按原标识保存。预览失效需重新查询，确认仅生效一次。
 - **语义搜索**。先限定授权和筛选条件，再取最多 32 个向量近邻，合并相同条件下的本地精确命中，去重后分页。
 
@@ -462,7 +462,6 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 | action | 参数与条件 |
 | --- | --- |
 | `pin`、`unpin` | 固定、解除固定 |
-| `archive`、`restore` | 归档、恢复归档 |
 | `importance` | 传入 0–1 的 `importance` |
 | `scope` | 传入 `scope` 和 `confirm:true` |
 | `delete` | 传入 `confirm:true`，彻底删除不可撤回 |
@@ -490,10 +489,10 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 | `role_facts` | `{persona_id?,caller?,kind?,q?,after?,limit?}` | `{items,next_cursor,sources}` |
 | `role_fact_action` | `{receipt,revision,updated_at,action,confirm:true}` | `{message}` |
 
-- **查询**。只列活跃或归档记录，按发生时间和回执倒序。`kind` 选 event、work、diary，`q` 匹配标题、摘要或地点。`sources` 列出来源插件。
+- **查询**。只列活跃记录，按发生时间和回执倒序。`kind` 选 event、work、diary，`q` 匹配标题、摘要或地点。`sources` 列出来源插件。
 - **续页**。`limit` 默认 20，可设 1–100。保持筛选条件，把 `next_cursor` 作为 `after` 传回，值为 `null` 时结束。
-- **变更**。从当前行原样取 `receipt`、`revision`、`updated_at`，冲突时刷新后重试。`action` 可选 `archive` 归档、`restore` 恢复、`restrict` 限私聊、`delete` 删除。
-- **后续同步**。恢复归档和再次同步均保留私聊限制。删除会清空正文，保留阻止同一来源重新写入所需的标识。[角色生活事实](#角色生活事实)
+- **变更**。从当前行原样取 `receipt`、`revision`、`updated_at`，冲突时刷新后重试。`action` 可选 `restrict` 限私聊、`delete` 删除。
+- **后续同步**。再次同步保留私聊限制。删除会清空正文，保留阻止同一来源重新写入所需的标识。[角色生活事实](#角色生活事实)
 
 ## 人物、图谱与实验
 
@@ -547,14 +546,16 @@ async def prepare_followup(self, handle, job_id, prepare, still_active):
 **`lifecycle`** `{days?:number}`
 
 ```text
-{curves:[{kind, half_life, fading_days, dormant_days, archive_days}],
+{curves:[{kind, half_life, fading_days, dormant_days, retention_days}],
   upcoming:Memory[],
   protected:Memory[],
   jobs:Job[],
-  forecast:{active, fading, dormant, archived}}
+  historical:number, forecast:{active, fading, dormant, deleting}}
 ```
 
-默认 30 天，接口可传 0–3,650 天。活跃度为 `2^(-天数/半衰期)`，使用动态半衰期或本地模拟倍率。阈值为 0.5、0.125、0.03125。配置 `half_<kind>` 单位为天。
+默认 30 天，接口可传 0–3,650 天。活跃度为 `2^(-天数/半衰期)`，使用动态半衰期或本地模拟倍率。阈值为 0.5 和 0.125。
+
+`retention_days` 是该类型的普通保留天数，长期保护类型返回 null。条目字段 `deadline` 是实际删除期限的 Unix 秒数，受保护的记忆为 null。`historical` 为预测时仍保留的失效或已替代版本数，与 `forecast` 中四项合计为当前总数。`forecast.deleting` 是所选区间内到期的条数，`upcoming` 按截止时间列出前 12 条。概览里的 `deleting` 单列未来 30 天到期数量，`fading_30d` 和 `dormant_30d` 为第 30 天的状态预测。配置 `half_<kind>` 单位为天。
 
 **`usage`** `{start?,end?,persona_id?,model?,task?}`
 

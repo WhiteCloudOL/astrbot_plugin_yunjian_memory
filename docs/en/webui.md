@@ -62,7 +62,7 @@ Expand **模型与任务 → 模型状态** to inspect extraction, embedding, re
 | **新建记忆** | New memories follow the current default scope. Select a recent conversation or enter stable IDs. Groups need a group ID. Session scope requires the source session ID. The conversation ID is optional |
 | **编辑** | Up to 2,000 characters. Ownership stays fixed. Confirm scope changes. Reopen the record if the version has changed |
 | **实体与关系** | A text edit preserves all links, even if a merge created more than 24. An edited link list can contain up to 24 entries. **恢复原关联** restores the original oversized list |
-| **固定** or **归档** | Pinning prevents natural decay. Relevance and budgets still apply. Restore archived items with **恢复** |
+| **固定** | Pin records to prevent decay and scheduled deletion. Relevance and token budgets still apply |
 | **执行** | Select rows on one page for batch actions. Merge requires matching ownership, attribution and scope. The first record is the target |
 | **彻底删除** | Deleting any revision permanently removes the entire version chain. For 10 or more selected items, enter **删除** |
 
@@ -86,7 +86,7 @@ Group-public records remain available in their own group. Explicit restrictions 
 
 If another window changes a selected memory or profile, refresh and review the new values before saving. A version conflict cancels the entire batch.
 - [**清理记忆**](../images/cleanup.webp). Choose at least a user, persona or source session. You can narrow the selection by platform, adapter and bot. Click **预览清理范围** and verify IDs, memories, pending messages and profile counts. Preview again after changing filters. Enter **清理** to delete permanently.
-- **导出** downloads a JSON or JSONL selection or filtered results up to 64 MiB. Select semantic results explicitly. **导入** accepts 1–100 records up to 1 MiB as new entries. Preview skips archived, invalid or superseded rows and rows with no state. Check the identity and scope. Use database backups to restore original IDs, versions and evidence.
+- **导出** downloads a JSON or JSONL selection or filtered results up to 64 MiB. Select semantic results explicitly. **导入** accepts 1–100 records up to 1 MiB as new entries. Preview skips invalid or superseded rows and rows with no state. Check the identity and scope. Use database backups to restore original IDs, versions and evidence.
 
 ## People · 人物
 
@@ -126,7 +126,9 @@ Drag a node to move it or the background to pan. Zoom with the wheel, pinch gest
 
 ## Lifecycle · 生命周期
 
-Forecast 7, 30, 90, 180 or 365 days ahead. Without reinforcement, the usual thresholds for fading, dormancy and archiving are one, three and five half-lives. **查看休眠记录** and **查看全部固定** open the corresponding lists. The slider affects the example curve only. **调整半衰期** opens the actual half-life setting for review.
+Forecast the next 7, 30, 90, 180 or 365 days. Memories fade after one half-life and go dormant after three. A strong match or explicit recall can still surface a dormant record. **预计删除** counts records reaching their retention limit in the selected period. Percentages use the current total. Expired and superseded versions that will still be retained are counted separately. The slider changes the example curve. **调整半衰期** opens decay settings.
+
+The overview shows the current distribution and a 30-day forecast. **30 天内删除** opens a list of records due within 30 days. Open a record to check its next transition or pin it. Under **设置 → 数据保留与备份**, adjust the limits for transient entries (30 days), summaries (180), experiences and closed plans (365), or knowledge (3,650). Summaries age from creation. Other timers start at creation or the most recent qualifying reinforcement, whichever is later. Pins, core facts, profiles and open commitments have no scheduled deletion. Due records leave searches immediately and the next maintenance pass removes their contents and indexes.
 
 ## Usage · 用量
 
@@ -217,4 +219,4 @@ Both plugins can run independently. To share context, enable both in the same As
 2. In Yunqi, check the connection, global integration and persona memory switches. Choose same-persona recall or the current conversation. YunJian’s own scope still applies.
 3. Optionally enable **同步角色生活事实**. In YunJian, open **记忆管理 → [角色生活事实](../images/role-facts.webp)** to review the character’s activities, works and diary facts separately from user profiles.
 
-Turning integration off pauses future synchronization. Existing facts can be exported, archived, restored or restricted to private chats. Restrictions persist across updates and archive restores. Deletion blocks future writes from the same source.
+Turning integration off pauses future synchronization. Existing facts can be exported, deleted or restricted to private chats. Restrictions persist across updates. Deletion blocks future writes from the same source.

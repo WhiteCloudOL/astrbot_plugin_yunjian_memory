@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from .access import IDENTITY, Access, Identity, digest, participant_sql
 from .records import PLAN_STATES, Row
 from .write.dates import weekend_only
-from .write.lifecycle import lifecycle
+from .write.lifecycle import lifecycle, retained_sql
 from .write.types import KINDS
 
 if TYPE_CHECKING:
@@ -153,6 +153,9 @@ async def read_page(
         return [], None
     version = memory.db.version
     clause, args = access.sql()
+    retained, params = retained_sql(memory.config, now)
+    clause += f" AND {retained}"
+    args.extend(params)
     clause += " AND m.state IN ('active','fading','dormant') AND m.valid_from<=? AND (m.valid_to IS NULL OR m.valid_to>?)"
     args.extend([now, now])
     last_key = (cursor.event_at, cursor.ident) if cursor else None

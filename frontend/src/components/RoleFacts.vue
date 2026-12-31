@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
-import { Archive, Download, RefreshCw, Shield, Trash2 } from '@lucide/vue'
+import { Download, Shield, Trash2 } from '@lucide/vue'
 import { download, explain, post } from '../api'
 import { confirmAction, notify, personaOptions } from '../workspace'
 import type { RoleFact } from '../types'
@@ -137,9 +137,9 @@ async function load(append = false, refresh = false) {
     busy.value = false
   }
 }
-async function change(row: RoleFact, action: 'archive' | 'restore' | 'delete' | 'restrict') {
+async function change(row: RoleFact, action: 'delete' | 'restrict') {
   if (blocked.value) return
-  const labels = { archive: '归档', restore: '恢复', delete: '彻底删除', restrict: '限制为私聊' }
+  const labels = { delete: '彻底删除', restrict: '限制为私聊' }
   const message = [
     row.title,
     row.persona_name + ' · ' + row.caller + ' · ' + localTime(row.occurred_at, row.timezone),
@@ -234,8 +234,7 @@ onMounted(() => load())
         <div class="row wrap">
           <span class="badge indigo">{{ names[row.kind] }}</span><span class="badge">{{
             row.visibility === 'public' ? '私聊与群聊' : '私聊'
-          }}</span
-          ><span v-if="row.state === 'archived'" class="badge">已归档</span>
+          }}</span>
         </div>
       </div>
       <p class="fact-copy">{{ row.summary }}</p>
@@ -251,7 +250,9 @@ onMounted(() => load())
       </div>
       <div v-if="row.start_at != null || row.end_at != null" class="muted fact-meta">
         <span v-if="row.start_at != null">开始 {{ localTime(row.start_at, row.timezone) }}</span>
-        <span v-if="row.end_at != null"> · 完成 {{ localTime(row.end_at, row.timezone) }}</span>
+        <span v-if="row.end_at != null"
+          >{{ row.start_at != null ? ' · ' : '' }}完成 {{ localTime(row.end_at, row.timezone) }}</span
+        >
       </div>
       <details class="muted fact-meta">
         <summary>来源标识</summary>
@@ -267,16 +268,6 @@ onMounted(() => load())
           @click="change(row, 'restrict')"
         >
           <Shield />限制为私聊
-        </UiButton>
-        <UiButton
-          type="button"
-          class="btn"
-          :disabled="blocked"
-          @click="change(row, row.state === 'active' ? 'archive' : 'restore')"
-        >
-          <component :is="row.state === 'active' ? Archive : RefreshCw" />{{
-            row.state === 'active' ? '归档' : '恢复'
-          }}
         </UiButton>
         <UiButton type="button" class="btn danger" :disabled="blocked" @click="change(row, 'delete')">
           <Trash2 />删除

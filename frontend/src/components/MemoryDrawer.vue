@@ -3,8 +3,6 @@ import QQBadge from './QQBadge.vue'
 import { isQQ, qqName } from '../qq'
 import { computed, ref, watch } from 'vue'
 import {
-  Archive,
-  ArchiveRestore,
   CalendarDays,
   History,
   Info,
@@ -54,6 +52,14 @@ const editing = ref(!props.source.id)
 const dirty = ref(false)
 const title = computed(() => (editing.value ? (props.source.id ? '编辑记忆' : '新建记忆') : '记忆详情'))
 const historical = computed(() => memory.value && ['superseded', 'expired'].includes(memory.value.state))
+const nextStage = computed(() => {
+  const m = memory.value
+  if (!m?.half_life || historical.value || m.pinned || m.state === 'dormant') return
+  const fade = m.state === 'active'
+  const time = m.reinforced_at + m.half_life * (fade ? 1 : 3) * 86400
+  if ((m.deadline && time >= m.deadline) || (m.valid_to && time >= m.valid_to)) return
+  return { label: fade ? '预计淡化' : '预计休眠', time }
+})
 const scores = computed(() => {
   const m = memory.value
   return m
@@ -71,9 +77,11 @@ const chart = computed(() => {
   const half = m.pinned ? null : m.half_life
   // Match the live exponential decay using the server's effective half-life,
   // which already includes the stability multiplier and its configured cap.
-  const span = half ? horizon.value || half * 5 : 30
+  const left = m.deadline ? Math.max(0, (m.deadline - Date.now() / 1000) / 86400) : Infinity
+  const span = half ? Math.min(left, horizon.value || half * 5) : 30
   const days = Array.from({ length: 41 }, (_, i) => (span * i) / 40)
   return {
+    limited: span === left,
     labels: days.map((d) => (d ? dayText(d) : '现在')),
     values: days.map((d) => 100 * m.activity * (half ? 2 ** (-d / half) : 1)),
   }
@@ -122,8 +130,6 @@ async function apply(action: BatchAction) {
   const message = {
     pin: '已固定',
     unpin: '已解除固定',
-    archive: '已归档',
-    restore: '已恢复',
     delete: '已彻底删除',
     merge: '已合并',
     scope: '已调整范围',
@@ -293,7 +299,8 @@ async function apply(action: BatchAction) {
                 {{ n ? n + ' 天' : '全程' }}
               </UiButton>
             </div>
-            <span v-if="horizon"
+            <span v-if="chart.limited">曲线截至预计删除日</span>
+            <span v-else-if="horizon"
               >期末约 <strong>{{ percent((chart.values.at(-1) ?? 0) / 100) }}</strong></span
             >
           </div>
@@ -313,15 +320,13 @@ async function apply(action: BatchAction) {
             unit="%"
           />
           <p class="hint">
-            <template v-if="memory.pinned">固定后不自然衰减，召回仍取决于相关性和预算。</template>
+            <template v-if="memory.pinned">固定记忆持续保留，召回按相关性和预算选择</template>
+            <template v-else-if="chart.limited">曲线按当前活跃度和半衰期推算，固定后可长期保留</template>
             <template v-else
-              >按当前活跃度和半衰期推算。若不再强化，{{ dayText(memory.half_life) }}后活跃度约为
-              {{ percent(memory.activity / 2) }}。</template
+              >按当前半衰期估算，{{ dayText(memory.half_life) }}后活跃度约为
+              {{ percent(memory.activity / 2) }}</template
             >
-            <template v-if="memory.state === 'archived'">这条记忆已归档，曲线仅供参考。</template>
-            <template v-if="memory.valid_to"
-              >有效期截至 {{ stamp(memory.valid_to) }}，失效后不再召回。</template
-            >
+            <template v-if="memory.valid_to"> · 有效期至 {{ stamp(memory.valid_to) }}</template>
           </p>
         </div>
         <dl class="kv">
@@ -331,6 +336,12 @@ async function apply(action: BatchAction) {
           </template>
           <dt>强化次数</dt>
           <dd>{{ memory.reinforcements }} 次 · 稳定性 {{ numberText(memory.stability, 2) }} ×</dd>
+          <template v-if="nextStage">
+            <dt>{{ nextStage.label }}</dt>
+            <dd>{{ stamp(nextStage.time) }}</dd>
+          </template>
+          <dt>预计删除</dt>
+          <dd>{{ memory.deadline ? stamp(memory.deadline) : '持续保留' }}</dd>
           <dt>上次有效强化</dt>
           <dd>{{ stamp(memory.reinforced_at) }}</dd>
         </dl>
@@ -401,7 +412,7 @@ async function apply(action: BatchAction) {
         <div class="row between wrap">
           <h3>关联记忆</h3>
           <UiButton
-            v-if="current !== 'graph' && !historical && memory.state !== 'archived'"
+            v-if="current !== 'graph' && !historical"
             type="button"
             class="link"
             :disabled="mutation"
@@ -441,18 +452,6 @@ async function apply(action: BatchAction) {
             @click="apply(memory.pinned ? 'unpin' : 'pin')"
           >
             <PinOff v-if="memory.pinned" /><Pin v-else />{{ memory.pinned ? '解除固定' : '固定' }}
-          </UiButton>
-          <UiButton
-            v-if="memory.state === 'archived'"
-            type="button"
-            class="btn"
-            :disabled="mutation"
-            @click="apply('restore')"
-          >
-            <ArchiveRestore />恢复
-          </UiButton>
-          <UiButton v-else type="button" class="btn" :disabled="mutation" @click="apply('archive')">
-            <Archive />归档
           </UiButton>
           <UiButton type="button" class="btn primary" :disabled="mutation" @click="editing = true">
             <Pencil />编辑

@@ -525,8 +525,6 @@ watch([changed, refreshing], () => {
             choices({
               pin: '固定',
               unpin: '解除固定',
-              archive: '归档',
-              restore: '恢复',
               merge: '合并',
               scope: '调整范围',
               importance: '调整重要性',

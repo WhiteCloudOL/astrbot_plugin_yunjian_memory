@@ -20,8 +20,6 @@ const names = {
   importance: '调整重要性',
   pin: '固定',
   unpin: '解除固定',
-  archive: '归档',
-  restore: '恢复',
 }
 const initialText = props.items.map((m) => m.text).join('\n')
 const text = ref(initialText)
@@ -45,8 +43,6 @@ const issue = computed(() => {
   if (props.action === 'delete') return ''
   if (props.items.some((m) => m.state === 'superseded' || m.state === 'expired'))
     return '历史版本不能修改，请取消勾选已替代或失效的记忆'
-  if (props.action === 'restore' && props.items.some((m) => m.state !== 'archived'))
-    return '只能恢复已归档的记忆，请检查所选状态'
   if (props.action === 'scope' && scopeOptions.some((o) => o.value === scope.value && o.disabled))
     return '当前范围不适用于所有已选记忆，请重新选择'
   if (props.action !== 'merge') return ''

@@ -37,7 +37,7 @@ defineProps<{
             ><QQBadge v-if="item.group_id" :identity="item" group :size="16" /></template
           ><span v-else-if="owner" class="ellipsis">{{ memoryOwner(item) }}</span>
           <time class="soft" v-if="deadline && item.deadline"
-            >预计 {{ stamp(item.deadline, 'date') }} 归档</time
+            >预计 {{ stamp(item.deadline, 'date') }} 删除</time
           ><time v-else class="soft">{{ stamp(item[time || 'updated_at'], 'short') }}</time>
         </small>
       </span>

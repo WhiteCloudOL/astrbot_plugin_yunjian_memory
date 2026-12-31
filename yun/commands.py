@@ -7,9 +7,10 @@ import time
 from typing import Any
 
 from .access import Access, Identity, digest
+from .admin.library import state_sql
 from .intake import resolve, stamp
 from .origin import WebOrigin
-from .records import erase
+from .records import Config, erase
 from .service import Memory
 from .write import clean
 
@@ -63,7 +64,7 @@ _HELP = """云笺记忆  ·  管理员指南
 {prefix}云笺 总结  ·  提前整理待处理消息
 {prefix}云笺 总结 进度  ·  查看入库和筛选结果
 {prefix}云笺 备份  ·  保存数据库快照
-{prefix}云笺 维护  ·  执行清理与归档
+{prefix}云笺 维护  ·  更新记忆状态并清理到期记录
 {prefix}云笺 重建索引  ·  私聊确认后执行"""
 
 
@@ -172,13 +173,14 @@ def _confirm(conn: sqlite3.Connection, who: Identity, token: str, admin: bool) -
     return "已彻底删除匹配的个人记录\n旧备份按保留期轮换，恢复时会排除这些记录"
 
 
-def _mine(conn: sqlite3.Connection, access: Access) -> dict[int, str]:
+def _mine(conn: sqlite3.Connection, access: Access, config: Config) -> dict[int, str]:
     where, args = access.sql()
+    state, params = state_sql(config, time.time())
     rows = conn.execute(
         f"SELECT m.* FROM memories m WHERE {where} AND owner_id=? "
-        "AND state IN ('active','fading') AND (valid_to IS NULL OR valid_to>?) "
+        f"AND ({state}) IN ('active','fading') "
         "ORDER BY pinned DESC,updated_at DESC LIMIT 8",
-        [*args, access.identity.owner, time.time()],
+        [*args, access.identity.owner, *params],
     )
     labels = {
         "assistant": "【自身回复】",
@@ -317,7 +319,9 @@ async def command(memory: Memory, event: Any, line: str) -> str | None:
     if name == "我的记忆":
         for attempt in range(2):
             version = memory.db.version
-            items = await memory.db.read(lambda c, grant=access: _mine(c, grant))
+            items = await memory.db.read(
+                lambda c, grant=access: _mine(c, grant, memory.config)
+            )
             if not items:
                 break
             if (

@@ -11,7 +11,9 @@ from ..access import Access, participant_sql
 from ..topics import probes
 from ..write import clean, event_time
 from ..write.dates import DAY_PATTERN, calendar_zone
+from ..write.lifecycle import retained_sql
 from ..write.quality import casual
+from ..write.types import Settings
 from .text import normalize, terms
 
 _SMALL = frozenset(
@@ -51,6 +53,43 @@ _SHORT = re.compile(
     r"什么(?:颜色|材质|款式|品牌|价格|型号|尺寸|形状|口味|风格|类型|版本|季节|天气)|谁(?:跟|和|陪)我(?:一起)?的?|在(?:哪|哪里|哪儿)|什么时候|哪(?:天|一件|一年|个)|怎么样|如何)"
     r"(?:了|吗|来着|呢|啊)?"
 )
+# Limit the extra context to questions whose subject has been elided.
+# Matching a question word alone would turn "怎么煮面" into a follow-up.
+_ELLIPSIS = re.compile(
+    r"(?:那|那个|这个|这件事|它|当时|现在|再|后来|最后|最终|之后|然后|到底){0,3}"
+    r"(?:(?:是|要|该|会)?(?:怎么|如何|咋|为什么|什么时候|用什么|在哪儿?|哪里|几时)"
+    r"(?:回事|解决|处理|办|弄好?|搞定|修好?|做|操作|决定|选|说|安排|改|确定|装|能好)?"
+    r"|(?:改|换|调|挪|推迟|提前|定|安排)(?:到|成|在)(?:几点|几时|周几|哪天|什么时候|哪里|哪儿)"
+    r"|(?:原因|结果|进度|进展|办法|时间|地点|结论|效果|结局|价格|后续|情况)(?:是什么|如何|怎么样)?"
+    r"|是什么(?:原因|情况|结果|办法)|怎么样"
+    r"|(?:已经|还|钱|款)?(?:退|交|还|付|交付|入账|修好|发出|通过|搞定|办好|寄到|到手|到账|结清|结算))"
+    r"(?:了|的|没|没有|么|吗|呢|呀|啊){0,3}"
+)
+_TOPIC_SWITCH = re.compile(
+    r"换个|另外|还有个|说起|说到|问个|题外|别的|转到|顺便|改聊|@|https?://|[<>]"
+)
+_QUESTION_WORD = re.compile(
+    r"谁|哪位|哪一|哪个|什么|哪里|多少|几时|如何|怎么|为何|哪天"
+)
+_UNITS = "位个名种件家张条次岁本套只箱支辆台所间亩米升斤克公里年月日点分秒小时人份场万千百颗顿盏队包款组双架顶幅瓶对吨元天针剂页轮趟杯块样枝把笔节副门"
+_COUNT = re.compile(
+    rf"多少(?!钱|次|天前|年前)|(?<![这那前近头最])几[{_UNITS}](?<!过几[年月日天时分秒])"
+)
+_COUNT_VALUE = (
+    rf"\d|[零〇一二两三四五六七八九十百千万半几多]+[余来多]?[{_UNITS}]"
+    r"|(?:数量|总数|共计|合计)[为是有约了共：: ]{0,4}[零〇一二两三四五六七八九十百千万]+"
+    r"|没有|为零|不清楚|不知道|尚未|未定|暂无|未统计"
+)
+_PEOPLE = r"(?:成员|队员|同学|员工|参与者|参加者|用户|嘉宾|观众|选手)"
+_HEADCOUNT = re.compile(
+    rf"人数.{{0,5}}(?:多少|几)|(?:多少|几)个?(?:人(?!民币)|位|名(?!次)|{_PEOPLE})"
+)
+_PEOPLE_VALUE = (
+    r"(?:\d+|[零〇一二两三四五六七八九十百千万半几多]+)[余来多]?(?:万|千|百)?\s*"
+    rf"(?:个?人(?!民币)|名(?!次)|位|个?{_PEOPLE})"
+    r"|(?:人数|规模|共计|合计|总数)[为是有约了共：: ]{0,4}[\d零〇一二两三四五六七八九十百千万]+"
+    r"|无人|没人|没有人|全员|独自|不清楚|不知道|尚未|未定|未统计"
+)
 _HABITUAL = re.compile(
     r"课(?:程)?表|排班|时刻表|作息|日程表|每个?|平常|平时|常常|通常|定期|截图|图里"
 )
@@ -66,7 +105,8 @@ _QUESTION_LEAD = re.compile(
 )
 _NAMED_SUBJECT = re.compile(
     r"^([\u3400-\u9fffa-z][\u3400-\u9fffa-z0-9·_-]{0,15}?)"
-    r"(?=(?:的|平时|一般|通常|以前|现在|还|有|最|能|会|不|常|爱|有什么|有哪些){0,3}"
+    r"(?=的[\u3400-\u9fffa-z0-9-]{1,10}?(?:是|用的|用)?(?:什么|哪个|啥)(?:品牌|牌子|型号|颜色|版本)"
+    r"|(?:的|平时|一般|通常|以前|现在|还|有|最|能|会|不|常|爱|有什么|有哪些){0,3}"
     r"(?:喜欢|偏好|讨厌|吃|喝|忌口|口味|住在|生日|家乡|职业|爱好|习惯|常用))"
 )
 _HINT = re.compile(
@@ -91,6 +131,7 @@ _COMPARE = re.compile(
 )
 _MULTI = re.compile(
     r"分别|一共|总共|之间|先后|按时间|一系列|梳理|综合|汇总|总结|哪些|哪几|"
+    r"(?:有人|有的|一边).{1,40}[，,、](?:还|也|另)?(?:有人|有的|一边)|"
     r"(?:什么|叫什么|哪里|谁|哪天)[，,？?].{0,10}(?:之后|后来|还|然后|又|同时)|"
     r"几次|都有哪些|共同|关联|之[前后]又|然后又|几件|how many|timeline|"
     r"(?:名称|名字|语言|地址|生日|口味|颜色|类型|地点|时间|角色|方式)(?:和|以及|还有|并且|跟).{2,12}"
@@ -148,7 +189,27 @@ _RELATION = re.compile(
 # A close embedding can identify an event without supplying the requested
 # value. Only constrain unambiguous, single-field questions. Keep the value
 # patterns broad enough to cover alternate units and natural wording.
+_BRAND_QUERY = re.compile(
+    r"(?:是|用的|用)?(?:哪(?:个|一?家)|什么|啥)(?:品牌|牌子)|(?:牌子|品牌)(?:是|叫)(?:什么|啥)"
+)
+_BRAND_VALUE = (
+    r"品牌|牌子|牌的|型号|厂商|出品|制造|旗下|[a-z]{2,}|[「“《]|"
+    r"(?:用的是|选的是|来自|产自|认准|牌为|牌是)[\u3400-\u9fff]{2,}|"
+    r"(?:换成|选用|买了|入手|购入|用|是)(?:了|一[台个把双支])?[\u3400-\u9fff]{2,8}的"
+)
 _VALUE_HINTS = (
+    (
+        r"(?:哪个|什么|啥)型号|型号(?:是|叫)(?:什么|啥)",
+        r"型号|款式|系列|[a-z]+[- ]?\d+|\d+[- ]?[a-z]+|[「“《]",
+    ),
+    (
+        r"(?:哪(?:一)?[趟次班]|几号)(?:航班|列车|火车|高铁|动车)|航班号|车次号?",
+        r"(?:航班|列车|车次|高铁|动车|班机|航线)|[a-z\d]{1,3}[- ]?\d{2,5}",
+    ),
+    (
+        r"哪(?:一)?(?:家|所)(?:医院|诊所)|在哪(?:里|儿)?就诊",
+        r"医院|门诊|诊所|卫生院|就医|就诊|看病|急诊|入院|住院|治疗",
+    ),
     (
         r"(?:多大|多少|几(?:百|千))(?:的|钱的?)?(?:红包|礼金|份子钱|奖金|补贴|定金|押金)|"
         r"(?:红包|礼金|份子钱|奖金|补贴|定金|押金).{0,5}(?:多大|多少|几(?:百|千))",
@@ -345,7 +406,7 @@ _GENERIC = frozenset(
     聊天 故事 图片 照片 截图 图里 说法 说了 参加 完成 之前 当时 约好 安排 目前
     饮食 称呼 城市 开发 承诺 还没 待办 习惯 相关 还喝 编程 程语 语言
     结果 名字 任务 打算 口味 现在 地方 一种 窗口 选 一杯 饮品 饮料 处理 办法 解决
-    恢复 设置 调整 操作 使用 添加 更新 修改 提交 发送""".split()
+    恢复 设置 调整 操作 使用 添加 更新 修改 提交 发送 变成 分享 群友 成员 准备 进展 问题 一般 提供""".split()
 )
 
 
@@ -367,7 +428,6 @@ class Query:
     historical: bool
     third_party: bool
     topic: str
-    archive: bool
     compare: bool
     complex: bool
     raw: bool
@@ -392,12 +452,14 @@ class Query:
     field_terms: tuple[str, ...] = ()
     topic_keys: tuple[tuple[bytes, str], ...] = ()
     participant: str = ""
+    multiple_questions: bool = False
 
-    def where(self, access: Access, now: float) -> tuple[str, list]:
+    def where(self, access: Access, now: float, config: Settings) -> tuple[str, list]:
         """Produce one parameterized visibility filter shared by all retrieval paths."""
         grant, args = access.sql()
-        clauses = [grant, "m.valid_from<=?", "m.state<>'deleted'"]
-        args.append(now)
+        retained, params = retained_sql(config, now)
+        clauses = [grant, "m.valid_from<=?", "m.state<>'deleted'", retained]
+        args.extend([now, *params])
         if self.group_id:
             # A source filter only intersects the normal grant, including the
             # requester list. Never use the privileged plugin lookup for tools.
@@ -474,8 +536,6 @@ class Query:
                 ]
             )
             args.append(now)
-        if not self.archive:
-            clauses.append("m.state<>'archived'")
         for op, bound in ((">=", self.start), ("<", self.end)):
             if bound is None:
                 continue
@@ -775,10 +835,18 @@ def analyze(
     )
     explicit = explicit or bool(_HINT.search(value))
     raw = bool(_RAW.search(value))
-    complex_query = compare or bool(
-        _MULTI.search(value)
-        or _DETAIL.search(value)
-        or re.search(r"[?？][^?？]*\w[^?？]*[?？]", original)
+    multiple_questions = bool(
+        re.search(r"[，、,；;]|以及|还|同时|分别", original)
+        and len(_QUESTION_WORD.findall(original)) >= 2
+    )
+    complex_query = (
+        compare
+        or multiple_questions
+        or bool(
+            _MULTI.search(value)
+            or _DETAIL.search(value)
+            or re.search(r"[?？][^?？]*\w[^?？]*[?？]", original)
+        )
     )
     personal = explicit or history or bool(_PERSONAL.search(value))
     third_party = bool(_THIRD.search(value) or (literal and _THIRD.search(literal)))
@@ -821,6 +889,15 @@ def analyze(
                 "它",
                 "比较",
                 "经常",
+                "大家",
+                "这次",
+                "那次",
+                "以前",
+                "之前",
+                "上次",
+                "现在",
+                "当时",
+                "最新",
             }
         ):
             named_subject = candidate
@@ -860,7 +937,18 @@ def analyze(
             ("episode",),
             "episode.address",
         )
-    elif _PLAN.search(value):
+    elif (
+        "安排" in value
+        and re.search(r"一般|平时|平常|常常|通常|每天|每周|日常|定期", value)
+        and not _PLAN.search(value.replace("安排", ""))
+        and re.search(r"时间|几时|几点|什么时候|如何|怎么|哪天", value)
+    ):
+        # Routines describe recurring behavior, not pending commitments.
+        intent, cap = "日常安排", 500
+        topic = topic or r"日程|时刻表|时间表|安排|作息|排班|每天|平时|通常|工作日"
+    elif _PLAN.search(value) and not (
+        complex_query and not _PLAN.search(re.sub("进度|进展", "", value))
+    ):
         intent, cap, kinds = "约定与计划", 500, ("plan",)
         if timed and re.fullmatch(
             r"(?:我|我们)?(?:都|还)?(?:有)?(?:什么|啥|哪些)?安排(?:吗|呢)?", short
@@ -978,8 +1066,27 @@ def analyze(
     required_value = ""
     reference_number = ""
     identifiers = frozenset()
+    question_text = normalize(original)
+    # A single total needs a quantity. A timeline or a list of events may
+    # instead be answered by several records, each describing one occurrence.
+    if (
+        not (history or timed or raw or browse or multiple_questions or compare)
+        and (not complex_query or re.search(r"一共|总共", question_text))
+        and _COUNT.search(question_text)
+    ):
+        required_value = (
+            _PEOPLE_VALUE if _HEADCOUNT.search(question_text) else _COUNT_VALUE
+        )
+    if not (complex_query or browse or recap) and re.search(
+        r"(?:用|买|选|换|戴|穿|是)(?:的|了|的是)?哪(?:一)?款", question_text
+    ):
+        # A photograph or screenshot can be the subject of a product question.
+        # A mention of the media alone says nothing about the product.
+        required_value = (
+            r"型号|品牌|款式|系列|[a-z]+[- ]?\d+|\d+[- ]?[a-z]+|[「“《]|"
+            r"(?:用|选|换|买|戴|穿|配)(?:的|了|的是)?[\w -]{2,18}"
+        )
     if not (complex_query or browse or recap or raw):
-        question_text = normalize(original)
         if not re.search(r"或|还是|对比|区分|分别|、|\bor\b", literal or question_text):
             identifiers = frozenset(IDENTIFIER.findall(question_text))
             if literal and len(asked_codes := IDENTIFIER.findall(literal)) == 1:
@@ -993,8 +1100,18 @@ def analyze(
                 specific = frozenset(words) - _GENERIC
         required_value = next(
             (pattern for ask, pattern in _VALUE_HINTS if re.search(ask, question_text)),
-            "",
+            required_value,
         )
+        if brand := _BRAND_QUERY.search(question_text):
+            required_value = _BRAND_VALUE
+            # Chinese product names often carry the brand directly before the noun.
+            product = question_text[: brand.start()].rsplit("的", 1)[-1].strip()
+            if 1 <= len(product) <= 12:
+                required_value += (
+                    r"|(?:用|选|买|换|入手|购入|戴|穿|配)(?:了|的|上|成|一[台部副把件双只]){0,3}"
+                    r"(?!新的|新款|这个|这款|旧的)[\u3400-\u9fff]{2,8}(?:的)?"
+                    + re.escape(product)
+                )
         if not (attribute or anchors or follow or required_value) and (
             field := _FIELD.search(question_text)
         ):
@@ -1003,6 +1120,69 @@ def analyze(
                 for term in terms(field["object"] or field["property"])
                 if len(term) > 1 and term not in _GENERIC and term not in _SKIP
             )
+    if (
+        cap > 0
+        and recent
+        and not follow
+        and enhanced == original
+        and len(compact) <= 12
+        and (
+            _ELLIPSIS.fullmatch(compact)
+            or (compact.endswith("的") and _SHORT.fullmatch(compact[:-1]))
+        )
+        and not (
+            first_person
+            or speaker
+            or named_subject
+            or group_only
+            or anchors
+            or attribute
+            or identifiers
+            or own_reply
+            or timed
+            or other_sessions
+        )
+    ):
+        # Only borrow search terms from the immediate, authorized turn. It
+        # must not enable a historical read or change the requested source.
+        prior = clean(recent[-1])[:160].strip()
+        if (
+            len(prior) >= 5
+            and not _TOPIC_SWITCH.search(original + prior)
+            and not _ELLIPSIS.fullmatch(re.sub(r"[\W_]+", "", normalize(prior)))
+        ):
+            context = analyze(
+                prior,
+                recent=(),
+                now=now,
+                limit=limit,
+                explicit=False,
+                start=None,
+                end=None,
+                zone=zone,
+            )
+            if (
+                context.budget
+                and len(context.specific) >= 2
+                and not (
+                    context.start
+                    or context.end
+                    or context.own_reply
+                    or context.group_only
+                )
+            ):
+                enhanced = prior + " " + original
+                words = tuple(dict.fromkeys((*context.words, *words)))[:18]
+                specific = frozenset(words) - _GENERIC
+                first_person, named_subject = (
+                    context.first_person,
+                    context.named_subject,
+                )
+                third_party = context.third_party
+                anchors = context.anchors
+                identifiers = context.identifiers
+                reference_number = context.reference_number
+                intent, cap = "短句追问", max(500, cap)
     return Query(
         original=original,
         text=enhanced,
@@ -1020,7 +1200,7 @@ def analyze(
         named_subject=named_subject,
         first_person=first_person,
         topic=topic,
-        archive=history or explicit or raw,
+        multiple_questions=multiple_questions,
         compare=compare,
         complex=complex_query,
         raw=raw and not summaries_only,

@@ -163,8 +163,9 @@ const warnings = computed(() => {
     )
   )
     messages.push('访问范围或工具权限将变化')
-  if (groups.includes('retention') || groups.includes('forgetting'))
-    messages.push('下一轮维护按新保留期限清理暂存消息、来源标识、摘要和备份')
+  if (groups.includes('forgetting')) messages.push('半衰期影响淡化和休眠时间，保留期单独计算')
+  if (groups.includes('retention'))
+    messages.push('到期记录会退出检索，下一轮维护将按新保留期限删除到期数据')
   if (groups.some((g) => ['models', 'retrieval', 'limits'].includes(g)))
     messages.push('模型和检索参数将影响请求量与索引更新')
   return messages

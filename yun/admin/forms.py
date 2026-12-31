@@ -128,9 +128,7 @@ class Import(Form):
 class Batch(Form):
     ids: list[RecordID] = Field(min_length=1, max_length=100)
     revisions: list[RecordID] | None = Field(default=None, min_length=1, max_length=100)
-    action: Literal[
-        "pin", "unpin", "archive", "restore", "delete", "merge", "scope", "importance"
-    ]
+    action: Literal["pin", "unpin", "delete", "merge", "scope", "importance"]
     confirm: bool = False
     scope: Scope | None = None
     importance: Ratio | None = None
@@ -206,7 +204,7 @@ class Filters(People, Window):
     scope: Scope | None = None
     visibility: Literal["default", "private", "group", "public", "custom"] | None = None
     state: (
-        Literal["active", "fading", "dormant", "archived", "superseded", "expired"]
+        Literal["active", "fading", "dormant", "deleting", "superseded", "expired"]
         | None
     ) = None
     min_importance: Ratio = 0
@@ -314,7 +312,7 @@ class RoleFactAction(Form):
     receipt: Short
     revision: RecordID
     updated_at: float
-    action: Literal["archive", "restore", "delete", "restrict"]
+    action: Literal["delete", "restrict"]
     confirm: bool
 
 

@@ -259,7 +259,7 @@ def install(conn: sqlite3.Connection) -> None:
         kind TEXT NOT NULL, visibility TEXT NOT NULL, restricted INTEGER NOT NULL DEFAULT 0,
         occurred_at INTEGER NOT NULL, start_at INTEGER, end_at INTEGER, timezone TEXT NOT NULL,
         title TEXT NOT NULL, summary TEXT NOT NULL, location TEXT NOT NULL,
-        state TEXT NOT NULL CHECK(state IN ('active','archived','revoked','deleted')),
+        state TEXT NOT NULL CHECK(state IN ('active','revoked','deleted')),
         updated_at REAL NOT NULL,
         UNIQUE(caller,persona_id,source_world,source_id)
     )""")
@@ -277,6 +277,11 @@ def install(conn: sqlite3.Connection) -> None:
     )
     conn.execute("""CREATE TRIGGER IF NOT EXISTS role_life_unindex AFTER UPDATE OF state ON role_life
         WHEN new.state<>'active' BEGIN DELETE FROM role_life_terms WHERE receipt=new.receipt; END""")
+    conn.execute(
+        "UPDATE role_life SET state='deleted',digest='',title='',summary='',location='',"
+        "occurred_at=0,start_at=NULL,end_at=NULL,timezone='',updated_at=? WHERE state='archived'",
+        (time.time(),),
+    )
 
 
 def index(conn: sqlite3.Connection, receipt: str) -> None:
@@ -746,7 +751,7 @@ def listing(
     after: str = "",
     limit: int = 20,
 ) -> dict:
-    where = ["state IN ('active','archived')"]
+    where = ["state='active'"]
     args: list[Any] = []
     for field, value in (
         ("persona_id", persona_id),
@@ -791,7 +796,7 @@ def listing(
         "sources": [
             r[0]
             for r in conn.execute(
-                "SELECT DISTINCT caller FROM role_life WHERE state IN ('active','archived') ORDER BY caller LIMIT 1000"
+                "SELECT DISTINCT caller FROM role_life WHERE state='active' ORDER BY caller LIMIT 1000"
             )
         ],
     }
@@ -805,7 +810,7 @@ def administer(
     action: str,
 ) -> dict:
     row = conn.execute(
-        "SELECT * FROM role_life WHERE receipt=? AND state IN ('active','archived')",
+        "SELECT * FROM role_life WHERE receipt=? AND state='active'",
         (receipt,),
     ).fetchone()
     if not row or row["revision"] != revision or row["updated_at"] != updated_at:
@@ -816,17 +821,6 @@ def administer(
             "UPDATE role_life SET state='deleted',digest='',title='',summary='',location='',occurred_at=0,start_at=NULL,end_at=NULL,timezone='',updated_at=? WHERE receipt=?",
             (now, receipt),
         )
-    elif action == "archive":
-        conn.execute(
-            "UPDATE role_life SET state='archived',updated_at=? WHERE receipt=?",
-            (now, receipt),
-        )
-    elif action == "restore":
-        conn.execute(
-            "UPDATE role_life SET state='active',updated_at=? WHERE receipt=?",
-            (now, receipt),
-        )
-        index(conn, receipt)
     elif action == "restrict":
         conn.execute(
             "UPDATE role_life SET visibility='character',restricted=1,updated_at=? WHERE receipt=?",
